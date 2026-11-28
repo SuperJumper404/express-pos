@@ -71,6 +71,81 @@ const testStepPriceUpdate = async () => {
 };
 
 const calls = [];
+const testStepChoiceLimits = async () => {
+  const writes = [];
+  let blockingProduct = null;
+  let archivedChoices = false;
+  const connection = {
+    async query(sql, params) {
+      if (/SELECT step\.id FROM customization_steps step/.test(sql)) {
+        return [[{ id: 10 }]];
+      }
+      if (/SELECT[\s\S]*step\.id AS step_id/.test(sql)) {
+        return [[55, 56].map((choice_id) => ({
+          step_id: 10, step_name: "Boissons", step_active: 1, choice_id, choice_active: 1,
+          ...(archivedChoices && { choice_type: "linked_product", linked_archived: 1 }),
+        }))];
+      }
+      if (/HAVING COUNT/.test(sql)) {
+        assert.deepStrictEqual(params, [[55, 56], 10, 7, 1]);
+        return [blockingProduct ? [blockingProduct] : []];
+      }
+      if (/UPDATE customization_steps/.test(sql)) {
+        assert.match(sql, /default_minimum_choices = \?, default_maximum_choices = \?/);
+        assert.deepStrictEqual(params.slice(-4), [1, 2, 10, 7]);
+      } else {
+        assert.match(sql, /UPDATE product_customization_steps product_step/);
+        assert.match(sql, /SET product_step\.minimum_choices = \?, product_step\.maximum_choices = \?/);
+        assert.deepStrictEqual(params, [1, 2, 10, 7]);
+      }
+      writes.push(sql);
+      return [{ affectedRows: 1 }];
+    },
+  };
+  const update = (minimum_choices, maximum_choices) => updateCustomizationStep({
+    shopId: 7, stepId: 10, data: { minimum_choices, maximum_choices }, connection,
+  });
+  await update(1, 2);
+  assert.equal(writes.length, 2);
+  await assert.rejects(update(2, 1), { code: "CUSTOMIZATION_LIMITS_INVALID" });
+  blockingProduct = { id: 40, name: "Burger" };
+  await assert.rejects(update(1, 2), {
+    code: "CUSTOMIZATION_PRODUCT_MINIMUM_UNAVAILABLE", product_id: 40,
+  });
+  archivedChoices = true;
+  await assert.rejects(update(1, 2), { code: "CUSTOMIZATION_STEP_MINIMUM_UNAVAILABLE" });
+  assert.equal(writes.length, 2);
+};
+
+const testStaleProductLimits = async () => {
+  const connection = {
+    async query(sql) {
+      if (/SELECT p\.id/.test(sql)) return [[{ id: 18 }]];
+      if (/SELECT step\.id/.test(sql)) return [[{ id: 20 }]];
+      if (/SELECT[\s\S]*choice\.linked_product_id/.test(sql)) {
+        return [[{ id: 55, step_id: 20, choice_type: "simple", choice_active: 1 }]];
+      }
+      if (/SELECT step_id, minimum_choices, maximum_choices/.test(sql)) {
+        return [[{ step_id: 20, minimum_choices: 1, maximum_choices: 4 }]];
+      }
+      throw new Error("No writes expected for an incompatible draft");
+    },
+  };
+  const save = (overrides) => replaceProductConfiguration({
+    shopId: 7, productId: 18, connection,
+    steps: [{
+      step_id: 20,
+      minimum_choices: 0,
+      maximum_choices: 3,
+      keep_minimum_choices: true,
+      choices: [{ step_choice_id: 55, active: false }],
+      ...overrides,
+    }],
+  });
+  await assert.rejects(save(), { code: "CUSTOMIZATION_STEP_MINIMUM_UNAVAILABLE" });
+  await assert.rejects(save({ expected_maximum_choices: 2 }), { code: "CUSTOMIZATION_LIMITS_CHANGED", status: 409 });
+};
+
 const testStepChoiceOrder = async () => {
   const updates = [];
   const connection = {
@@ -121,8 +196,9 @@ const testPreservesUneditedProductPrice = async () => {
     steps: [{
       step_id: 20,
       minimum_choices: 0,
-      maximum_choices: 1,
+      maximum_choices: 2,
       keep_choice_order: true,
+      keep_minimum_choices: true,
       choices: [
         { step_choice_id: 55, extra_price: "1.00", keep_extra_price: true },
         { step_choice_id: 56, extra_price: "4.00" },
@@ -142,8 +218,15 @@ const testPreservesUneditedProductPrice = async () => {
             { step_choice_id: 56, extra_price: "3.00", position: 1 },
           ]];
         }
+        if (/SELECT step_id, minimum_choices, maximum_choices/.test(sql)) {
+          assert.deepStrictEqual(params, [18, [20]]);
+          return [[{ step_id: 20, minimum_choices: 1, maximum_choices: 5 }]];
+        }
         if (/DELETE FROM/.test(sql)) return [{ affectedRows: 1 }];
-        if (/INSERT INTO product_customization_steps/.test(sql)) return [{ insertId: 1 }];
+        if (/INSERT INTO product_customization_steps/.test(sql)) {
+          assert.deepStrictEqual(params, [18, 20, 0, 1, 2, 1]);
+          return [{ insertId: 1 }];
+        }
         if (/INSERT INTO product_customization_step_choices/.test(sql)) {
           inserts.push(params);
           return [{ affectedRows: 1 }];
@@ -163,11 +246,12 @@ const testAppendProductSteps = async () => {
     append: true,
     steps: [20, 30].map((step_id) => ({
       step_id, minimum_choices: 0, maximum_choices: 1, active: true, choices: [],
+      ...(step_id === 20 ? { inherit_maximum_choices: true } : {}),
     })),
     connection: {
       async query(sql, params) {
         if (/SELECT p\.id/.test(sql)) return [[{ id: 18 }]];
-        if (/SELECT step\.id/.test(sql)) return [[{ id: 20 }, { id: 30 }]];
+        if (/SELECT step\.id/.test(sql)) return [[{ id: 20, default_maximum_choices: 4 }, { id: 30 }]];
         if (/SELECT step_id, position/.test(sql)) {
           assert.deepStrictEqual(params, [18]);
           return [[{ step_id: 10, position: 7 }]];
@@ -181,7 +265,7 @@ const testAppendProductSteps = async () => {
     },
   });
   assert.deepStrictEqual(inserts, [
-    [18, 20, 8, 0, 1, 1],
+    [18, 20, 8, 0, 4, 1],
     [18, 30, 9, 0, 1, 1],
   ]);
 };
@@ -201,6 +285,8 @@ const connection = {
 
 (async () => {
   await testStepPriceUpdate();
+  await testStepChoiceLimits();
+  await testStaleProductLimits();
   await testStepChoiceOrder();
   await testAppendProductSteps();
   await testPreservesUneditedProductPrice();

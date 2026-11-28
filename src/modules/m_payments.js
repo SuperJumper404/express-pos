@@ -250,6 +250,19 @@ const sqlRepository = {
     [now],
   ),
 
+  findPendingStripePayments: ({ connection }) => queryResult(
+    connection,
+    `SELECT orders.id AS order_id,
+            orders.shopid AS shop_id,
+            orders.stripe_payment_intent_id
+     FROM orders
+     WHERE orders.payment_provider = 'stripe'
+       AND orders.payment_status = 'requires_payment'
+       AND orders.stripe_payment_intent_id IS NOT NULL
+     ORDER BY orders.id
+     LIMIT 500`,
+  ),
+
   updatePaymentSucceeded: ({
     paymentIntentId, chargeId, paymentMethod, timestamp, connection,
   }) => queryResult(
@@ -576,6 +589,8 @@ const buildPaymentModule = ({
     repository.findExpiredStripePayments({ now: normalizeSqlTimestamp(currentTimestamp) })
   );
 
+  const findPendingStripePayments = () => repository.findPendingStripePayments({});
+
   const getStripeOrderForCancellation = (orderId, shopId) => (
     repository.findOrderById({ orderId, shopId })
   );
@@ -607,18 +622,6 @@ const buildPaymentModule = ({
       }
       if (order.payment_status === "paid") return { alreadyPaid: true };
       if (order.payment_status !== "requires_payment") return { ignored: true };
-
-      try {
-        await settleReservations({
-          orderId: order.id,
-          status: "committed",
-          operator: order.operator || order.customerID,
-          connection,
-        });
-      } catch (error) {
-        if (isReservationTransitionError(error)) return { ignored: true };
-        throw error;
-      }
 
       const paymentMethod = resolveStripePaymentMethod({ paymentIntent, charge });
       const currentTimestamp = timestamp();
@@ -1331,6 +1334,7 @@ const buildPaymentModule = ({
     cancelProvisionalStripeOrder,
     createPaymentRecord,
     findExpiredStripePayments,
+    findPendingStripePayments,
     getPaidOrderForRefund,
     getPendingStripeOrderForCounter,
     getStripeOrderForCancellation,

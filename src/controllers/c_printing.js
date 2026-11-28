@@ -20,7 +20,7 @@ function setMultiple(key, value) {
   values.push(value);
   printingCache.set(key, values);
 }
-function getAndPopOldest(key, ticketType) {
+function getAndPopPrintingJob(key, ticketType, oldestFirst = false) {
   const values = printingCache.get(key);
   // console.log(
   //   " JOB TO POP key =",
@@ -32,9 +32,10 @@ function getAndPopOldest(key, ticketType) {
   // );
   if (!Array.isArray(values) || values.length === 0) return undefined;
 
-  // CAS SPÉCIAL : ALL → on prend le plus ancien
-  if (ticketType === "all") {
-    const item = values.shift(); // FIFO
+  if (ticketType === "all" || oldestFirst) {
+    const index = ticketType === "all" ? 0 : values.findIndex((job) => job.ticketType === ticketType);
+    if (index < 0) return undefined;
+    const [item] = values.splice(index, 1);
     printingCache.set(key, values);
     return item;
   }
@@ -66,7 +67,7 @@ exports.addPrintingJob = async (req, res) => {
     //   console.log("OrderDetails =", orderDetails);
     // }
     console.log("AddPrintingJob for shopId =", shopId, " XML =", xml);
-    if (!xml) {
+    if (typeof xml !== "string" || !xml.trim()) {
       return failed(res, "Données d'impression manquantes.", "Missing XML in request.", 400);
     }
     setMultiple(shopId, { shopId, ticketType, xml });
@@ -86,7 +87,15 @@ exports.getPrintingJob = async (req, res) => {
     const ticketType = params.get("Name");
 
     if (shopId) {
-      let printJob = getAndPopOldest(shopId, ticketType);
+      if (req.query?.mode === "epson-kitchen") {
+        // Acknowledgements must not remove the next job from the queue.
+        const job = params.get("ConnectionType") === "GetRequest"
+          ? getAndPopPrintingJob(shopId, "commande", true)
+          : undefined;
+        const xml = job?.xml.replace("<PrintRequestInfo>", '<PrintRequestInfo Version="1.00">');
+        return res.type("text/xml").send(xml || "");
+      }
+      const printJob = getAndPopPrintingJob(shopId, ticketType);
       if (printJob) {
         res.send(printJob.xml);
         return;

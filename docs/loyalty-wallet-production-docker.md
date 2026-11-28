@@ -1,5 +1,19 @@
 # Apple Wallet : production Docker
 
+## Déploiement depuis le dépôt
+
+Le `Dockerfile` installe OpenSSL. Docker Compose construit cette image pour le backend et le point d’entrée versionné prépare les certificats. Aucun wrapper propre à la machine n’est requis.
+
+Ajoutez les contenus PEM encodés en base64 dans `APPLE_WALLET_CERTIFICATE_BASE64`, `APPLE_WALLET_KEY_BASE64` et `APPLE_WALLET_WWDR_BASE64` dans le fichier d’environnement de la cible. Chiffrez ce fichier avec Dotenvx avant de le committer. Si la clé PEM est protégée, renseignez aussi `APPLE_WALLET_KEY_PASSPHRASE`. Les réglages Wallet existants (identifiants et URL) doivent aussi être dans ce fichier. Le conteneur décode les PEM dans un répertoire privé au démarrage.
+
+`pass.pem` et la clé privée signent les passes Apple. `wwdr.pem` fournit le certificat intermédiaire qui accompagne la signature. La [racine publique Apple](../certificates/apple-wallet/apple-root.pem) sert à vérifier la chaîne et reste versionnée séparément.
+
+Pour Google Wallet, `GOOGLE_WALLET_PRIVATE_KEY_BASE64` permet de charger la clé du compte de service depuis le fichier Dotenvx. Cette clé sert à authentifier les appels Google et à signer le lien d’ajout à Wallet. L’identifiant d’émetteur et l’adresse du compte de service restent nécessaires.
+
+Pour changer de machine, restaurez MySQL et le volume `public_uploads`, notamment son dossier `apple-wallet`. Si les visuels étaient montés depuis un ancien dossier, copiez son contenu dans ce dossier du volume en conservant les sous-dossiers ou réutilisez la source du montage via `compose.wallet-artwork.yml`. SmartEat régénère les fichiers `.pkpass` à partir de ces données et visuels.
+
+## Ancienne installation
+
 Configuration installée et vérifiée le 10 novembre 2026 pour
 `https://caisse.smarteat.fr`. Le frontend et le backend ont été déployés avec
 Docker sur staging puis en production. Les jobs PM2 n'ont pas été exécutés.

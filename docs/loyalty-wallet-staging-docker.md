@@ -1,5 +1,7 @@
 # Apple Wallet sur staging avec Docker
 
+Le déploiement versionné utilise désormais le `Dockerfile` du backend et les variables Wallet de `.env.staging`. Voir [la procédure actuelle](loyalty-wallet-production-docker.md#déploiement-depuis-le-dépôt). Les chemins ci-dessous décrivent l’ancienne installation.
+
 Configuration installée le 1 novembre 2026 sur le serveur Docker staging `192.168.1.99`, conteneur `express_pos_app_staging`, projet Compose `backend`. La production et le serveur PM2 n'ont pas été modifiés.
 
 ## Emplacement protégé

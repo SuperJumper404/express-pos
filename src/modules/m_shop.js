@@ -153,6 +153,12 @@ const mUpdateShopInfo = (data, id) =>
       return reject(new Error("Les donnees ou l'ID sont manquants"));
     }
 
+    const kitchenPrinterValues = data.kitchen_printer_mode === undefined
+      ? []
+      : [data.kitchen_printer_mode, data.kitchen_printer_ip];
+    const kitchenPrinterAssignments = kitchenPrinterValues.length
+      ? ", kitchen_printer_mode = ?, kitchen_printer_ip = ?"
+      : "";
     const sql = `
       UPDATE shop
       SET shop_name = ?, shop_description = ?, shop_phone = ?, shop_adress = ?,
@@ -164,7 +170,7 @@ const mUpdateShopInfo = (data, id) =>
           kitchen_closed = ?, shop_printer_ip = ?, smart_print_app = ?,
           auto_print_order_tickets = ?, qr_payment_mode = ?, stripe_commission_percent = ?,
           stripe_account_id = ?, stripe_onboarding_complete = ?, stripe_charges_enabled = ?,
-          stripe_payouts_enabled = ?
+          stripe_payouts_enabled = ?${kitchenPrinterAssignments}
       WHERE id = ?`;
     const values = [
       data.shop_name,
@@ -195,6 +201,7 @@ const mUpdateShopInfo = (data, id) =>
       data.stripe_onboarding_complete,
       data.stripe_charges_enabled,
       data.stripe_payouts_enabled,
+      ...kitchenPrinterValues,
       id,
     ];
 

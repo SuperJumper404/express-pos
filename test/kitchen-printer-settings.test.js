@@ -1,0 +1,107 @@
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+
+const shopId = 42;
+const shop = { kitchen_printer_mode: "smartprint", kitchen_printer_ip: "192.168.1.20" };
+const writes = [];
+const mock = (path, exports) => { require.cache[require.resolve(path)] = { exports }; };
+mock("../src/config/db", {
+  query(sql, values, callback) {
+    if (sql.startsWith("SELECT")) return callback(null, [shop]);
+    assert.equal((sql.match(/\?/g) || []).length, values.length);
+    writes.push({ sql, values });
+    callback(null, { affectedRows: 1 });
+  },
+});
+mock("../src/modules/m_servicePoints", { findSystemPoint: async () => null });
+mock("../src/modules/m_orders", {});
+const { getShopInfoClickAndCollect, updateShopInfo } = require("../src/controllers/c_shop");
+const { addPrintingJob, getPrintingJob } = require("../src/controllers/c_printing");
+
+function response() {
+  return {
+    status(code) { this.statusCode = code; return this; },
+    json(payload) { this.payload = payload; return this; },
+    type(value) { this.contentType = value; return this; },
+    send(payload) { this.payload = payload; return this; },
+  };
+}
+
+test("saves the validated kitchen destination on the authenticated shop", async () => {
+  const res = response();
+  await updateShopInfo({ shopid: shopId, body: {
+    kitchen_printer_mode: "smartprint",
+    kitchen_printer_ip: " 10.0.0.5 ",
+  } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.match(writes.at(-1).sql, /kitchen_printer_mode = \?, kitchen_printer_ip = \?/);
+  assert.deepEqual(writes.at(-1).values.slice(-3), ["smartprint", "10.0.0.5", shopId]);
+
+  const cloud = response();
+  await updateShopInfo({ shopid: shopId, body: { kitchen_printer_mode: "cloud" } }, cloud);
+  assert.equal(cloud.statusCode, 200);
+  assert.deepEqual(writes.at(-1).values.slice(-3), ["cloud", null, shopId]);
+
+  const status = response();
+  await updateShopInfo({ shopid: shopId, body: { kitchen_closed: 1 } }, status);
+  assert.equal(status.statusCode, 200);
+  assert.doesNotMatch(writes.at(-1).sql, /kitchen_printer_mode/);
+});
+
+test("rejects localhost, public or malformed IPs and unknown modes", async () => {
+  const writeCount = writes.length;
+  for (const ip of ["", "127.0.0.1", "8.8.8.8", "192.168.1.02", "192.168.1.5:8989", "10.0.0.256"]) {
+    const res = response();
+    await updateShopInfo({ shopid: shopId, body: {
+      kitchen_printer_mode: "smartprint", kitchen_printer_ip: ip,
+    } }, res);
+    assert.equal(res.statusCode, 400, ip);
+  }
+  const res = response();
+  await updateShopInfo({ shopid: shopId, body: { kitchen_printer_mode: "invalid" } }, res);
+  assert.equal(res.statusCode, 400);
+  assert.equal(writes.length, writeCount);
+});
+
+test("only matching staff and service point sessions receive the shared IP", async () => {
+  for (const session of [
+    { shopid: shopId, sessionSubject: "staff" },
+    { shopid: shopId, sessionSubject: "service_point" },
+    { shopid: 43, sessionSubject: "staff" },
+    {},
+  ]) {
+    const res = response();
+    await getShopInfoClickAndCollect({ ...session, params: { shopid: String(shopId) } }, res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.payload.data.kitchen_printer_ip,
+      session.shopid === shopId ? shop.kitchen_printer_ip : undefined);
+  }
+});
+
+test("Epson polls for kitchen XML and acknowledgements leave the queue intact", async () => {
+  const xml = "<PrintRequestInfo><ePOSPrint/></PrintRequestInfo>";
+  for (const ticketType of ["caisse", "commande"]) {
+    await addPrintingJob({ shopid: shopId, body: { requete: xml, ticketType } }, response());
+  }
+  await addPrintingJob({ shopid: shopId, body: {
+    requete: "<PrintRequestInfo><ePOSPrint>Commande suivante</ePOSPrint></PrintRequestInfo>",
+    ticketType: "commande",
+  } }, response());
+  const poll = async (ConnectionType) => {
+    const res = response();
+    await getPrintingJob({
+      query: { mode: "epson-kitchen" },
+      body: { ID: String(shopId), ConnectionType },
+    }, res);
+    assert.equal(res.contentType, "text/xml");
+    return res.payload;
+  };
+  assert.equal(await poll("SetResponse"), "");
+  assert.equal(await poll("GetRequest"), '<PrintRequestInfo Version="1.00"><ePOSPrint/></PrintRequestInfo>');
+  assert.match(await poll("GetRequest"), /Commande suivante/);
+  assert.equal(await poll("GetRequest"), "");
+
+  const legacy = response();
+  await getPrintingJob({ body: { ID: String(shopId), Name: "caisse" } }, legacy);
+  assert.equal(legacy.payload, xml);
+});

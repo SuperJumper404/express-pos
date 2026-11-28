@@ -39,7 +39,7 @@ Decrypt the committed **.env.local** file before running this application.
   ENV_FILE=.env.local
   NODE_ENV=local
   PORT=5005
-  DATABASE_URL=mysql://root:@localhost:3306/pointofsale
+  DATABASE_URL=mysql://user:password@localhost:3307/pointofsale
   JWTKEY=
   EMAIL=
   MAILAPIKEY=
@@ -75,7 +75,22 @@ yarn start
 
 ---
 
-Pour changer de variable d'environnement, il faut soit modifier NODE_ENV avant l'execuction de index.js, renseigner ENV_FILE, ou alors ecosystem.config.js.
+### Fichiers d’environnement
+
+| Fichier | Utilisation |
+| --- | --- |
+| `.env.local` | API Node en local. Sa connexion MySQL utilise `localhost:3307` avec le MySQL Docker local. |
+| `.env.docker.local` | MySQL Docker local. `npm run docker:compose:local` démarre uniquement `db` et requiert Docker Compose 2.24.4 ou une version ultérieure. |
+| `.env.staging`, `.env.production` | API et services Docker de l’environnement sélectionné. Déchiffrer le fichier avant de l’utiliser. |
+| `.env.keys` | Clé privée dotenvx, conservée hors Git. |
+| `.env.delivery.example`, `.env.loyalty.example`, `.env.mollie.example` | Modèles des variables nécessaires à chaque intégration. |
+
+Compose attend `APP_ENV` et `ENV_FILE` dans le fichier passé avec `--env-file`.
+Pour vérifier la configuration, utiliser par exemple `docker compose --env-file .env.staging -f compose.yml config --quiet`.
+Le fichier racine `.env` sert à l’interpolation par défaut de Compose. L’API charge le fichier désigné par `ENV_FILE`, ou `.env.<NODE_ENV>` avec `local` par défaut. Les variables Mollie présentes uniquement dans `.env` restent donc hors de l’environnement de l’API.
+
+`GOOGLE_PLACES_API_KEY` appartient à l’environnement du backend. Pour Wallet, les fichiers privés `wallet.env` et les montages des serveurs fournissent les secrets et les chemins de signature. Les visuels persistants utilisent `WALLET_ARTWORK_HOST_PATH` avec l’override dédié. Voir les configurations [staging](docs/loyalty-wallet-staging-docker.md) et [production](docs/loyalty-wallet-production-docker.md).
+
 -installer docker
 
 - passer le user de VM en admin
