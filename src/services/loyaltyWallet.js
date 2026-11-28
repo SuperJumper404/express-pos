@@ -24,7 +24,7 @@ const readConfig = () => ({
   appleKeyPath: process.env.APPLE_WALLET_KEY_PATH,
   appleKeyPassphrase: process.env.APPLE_WALLET_KEY_PASSPHRASE,
   appleWwdrPath: process.env.APPLE_WALLET_WWDR_PATH,
-  appleAssetsPath: process.env.APPLE_WALLET_ASSETS_PATH,
+  appleAssetsPath: require("./loyaltyWalletAssets").getAppleWalletAssetsPath(),
   appleWebServiceUrl: process.env.APPLE_WALLET_WEB_SERVICE_URL,
   opensslPath: process.env.LOYALTY_OPENSSL_PATH || "openssl",
   googleIssuerId: process.env.GOOGLE_WALLET_ISSUER_ID,
