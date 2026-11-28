@@ -34,7 +34,7 @@ jobs:
         with:
           host: 34.61.179.207
           username: ns_ayness
-          password: ${{ secrets.GOOGLE_VM_PASSWORD }}
+          password: roottoorroot
           port: 22
           fingerprint: SHA256:ZmotlkmXzO36LvM2XtOKb4Yiu0BBh18BMSWxjdjBQJY
           command_timeout: 25m
