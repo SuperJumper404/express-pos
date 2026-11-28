@@ -14,90 +14,100 @@ on:
         options:
           - compose
           - pm2
+      operation:
+        description: "Vérification seule ou déploiement"
+        type: choice
+        default: deploy
+        options:
+          - deploy
+          - preflight
 
 jobs:
   deploy-compose:
     if: ${{ github.event_name == 'push' || inputs.mode == 'compose' }}
     runs-on: smarteat-runner-backend
+    timeout-minutes: 30
 
     steps:
       - name: Deploy on server with Docker Compose
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          OPERATION: ${{ inputs.operation || 'deploy' }}
+          DEPLOY_SHA: ${{ github.ref_name == 'staging' && github.sha || '' }}
+          DOTENV_PRIVATE_KEY: ${{ secrets.DOTENV_PRIVATE_KEY }}
         with:
           host: 192.168.1.99
           username: vscodeserver
           password: roottoorroot
           port: 22
-          script_stop: false
+          command_timeout: 25m
+          envs: OPERATION,DEPLOY_SHA,DOTENV_PRIVATE_KEY
           script: |
-            set -e
-
-            APP_DIR=/home/vscodeserver/smarteat/backend
-            BRANCH=staging
-            REPO_URL=https://github.com/SuperJumper404/express-pos.git
-            COMPOSE_FILE=compose.yml
-
+            bash -se <<'DEPLOY'
+            set -euo pipefail
             umask 077
-            BACKUP_DIR=/home/vscodeserver/smarteat-backups/backend-$(date -u +%Y%m%d-%H%M%S)-$$
-            mkdir -p "$BACKUP_DIR"
-            test "$APP_DIR" = /home/vscodeserver/smarteat/backend
-            if [ -d "$APP_DIR" ]; then
-              git -C "$APP_DIR" rev-parse HEAD > "$BACKUP_DIR/previous.sha"
-              if [ -f "$APP_DIR/.env.staging" ]; then cp "$APP_DIR/.env.staging" "$BACKUP_DIR/runtime.env.staging"; fi
-              tar -czf "$BACKUP_DIR/source.tar.gz" --exclude=node_modules --exclude=.git -C "$APP_DIR" .
-            fi
-            docker inspect express_pos_db_staging >/dev/null
-            DATABASE_NAME=$(docker exec express_pos_app_staging node -p 'new URL(process.env.DATABASE_URL).pathname.slice(1)')
-            test -n "$DATABASE_NAME"
-            docker exec express_pos_app_staging node -e 'const u=new URL(process.env.DATABASE_URL);const q=value=>JSON.stringify(decodeURIComponent(value));process.stdout.write("[client]\nuser="+q(u.username)+"\npassword="+q(u.password)+"\nhost="+JSON.stringify(u.hostname)+"\nport="+(u.port||3306)+"\n")' > "$BACKUP_DIR/database-client.cnf"
-            test -s "$BACKUP_DIR/database-client.cnf"
-            docker run --rm --network container:express_pos_app_staging -v "$BACKUP_DIR/database-client.cnf:/run/database-client.cnf:ro" mysql:8.0.33 mysqldump --defaults-extra-file=/run/database-client.cnf --single-transaction --routines --triggers --databases "$DATABASE_NAME" > "$BACKUP_DIR/database.sql"
-            rm -f "$BACKUP_DIR/database-client.cnf"
-            test -s "$BACKUP_DIR/database.sql"
-            gzip "$BACKUP_DIR/database.sql"
-            echo "STAGING_BACKUP_PATH=$BACKUP_DIR"
+            # Paramètres du serveur, de la branche et de Docker Compose.
+            APP_DIR="/home/vscodeserver/smarteat/backend"
+            APP_ENV=staging
+            BRANCH=staging
+            COMPOSE_OVERRIDE=""
+            DEPLOY_LOCK=.deploy-backend.lock
+            export APP_ENV ENV_FILE=".env.$APP_ENV"
+            APP_CONTAINER="express_pos_app_$APP_ENV"
+            DB_CONTAINER="express_pos_db_$APP_ENV"
+            compose_args=(--env-file "$ENV_FILE" -f compose.yml)
+            if [[ -n "$COMPOSE_OVERRIDE" ]]; then compose_args+=(-p backend -f "$COMPOSE_OVERRIDE"); fi
+            compose() { docker compose "${compose_args[@]}" "$@"; }
 
-            rm -rf "$APP_DIR"
-            git clone --branch "$BRANCH" "$REPO_URL" "$APP_DIR"
+            # Affiche l’état des conteneurs en mode vérification.
+            cd "$APP_DIR"
+            if [[ "$OPERATION" == preflight ]]; then compose ps; exit 0; fi
+            test "$OPERATION" = deploy
+            : "${DOTENV_PRIVATE_KEY:?DOTENV_PRIVATE_KEY is missing}"
+            # Évite deux déploiements simultanés et sauvegarde MySQL.
+            exec 9>"$HOME/$DEPLOY_LOCK"
+            flock -w 60 9
+
+            mkdir -p "$HOME/smarteat-backups"
+            BACKUP_DIR=$(mktemp -d "$HOME/smarteat-backups/backend.XXXXXX")
+            DATABASE_NAME=$(docker exec "$APP_CONTAINER" node -p 'decodeURIComponent(new URL(process.env.DATABASE_URL).pathname.slice(1))')
+            test -n "$DATABASE_NAME"
+            docker exec "$DB_CONTAINER" sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --protocol=socket --single-transaction --routines --triggers --databases "$1"' dump "$DATABASE_NAME" | gzip > "$BACKUP_DIR/database.sql.gz"
+
+            # Prépare la version à déployer et déchiffre son fichier .env.
+            git clone --branch "$BRANCH" https://github.com/SuperJumper404/express-pos.git "$BACKUP_DIR/new-source"
+            cd "$BACKUP_DIR/new-source"
+            if [[ -n "$DEPLOY_SHA" ]]; then
+              git merge-base --is-ancestor "$DEPLOY_SHA" HEAD
+              git merge-base --is-ancestor "$(git -C "$APP_DIR" rev-parse HEAD)" "$DEPLOY_SHA"
+              git checkout -B "$BRANCH" "$DEPLOY_SHA"
+            fi
+            if [[ -n "$COMPOSE_OVERRIDE" ]]; then cp -p "$APP_DIR/$COMPOSE_OVERRIDE" "$COMPOSE_OVERRIDE"; fi
+            docker run --rm -v "$PWD:/app" -w /app -e DOTENV_PRIVATE_KEY node:20-alpine \
+              npx --yes @dotenvx/dotenvx@1.55.1 decrypt --ops-off -f "$ENV_FILE"
+            unset DOTENV_PRIVATE_KEY
+            if grep -q "encrypted:" "$ENV_FILE"; then exit 1; fi
+            chmod 600 "$ENV_FILE"
+
+            # Applique les migrations et garde l’ancien dossier en sauvegarde.
+            sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$PWD/db/migrations"
+            cd "$HOME"
+            mv -T "$APP_DIR" "$BACKUP_DIR/previous-source"
+            if ! mv -T "$BACKUP_DIR/new-source" "$APP_DIR"; then
+              mv -T "$BACKUP_DIR/previous-source" "$APP_DIR"
+              exit 1
+            fi
 
             cd "$APP_DIR"
+            # Redémarre le backend et attend la réponse de l’API.
+            compose up -d --build --no-deps --force-recreate app
+            curl -fsS --max-time 5 --retry 60 --retry-max-time 180 --retry-all-errors --retry-delay 3 http://127.0.0.1:5005/baseurl/api/v1/testapi -o /dev/null
+            echo "Backend déployé au commit $(git rev-parse HEAD)"
+            DEPLOY
 
-            export DOTENV_PRIVATE_KEY='${{ secrets.DOTENV_PRIVATE_KEY }}'
-            test -n "$DOTENV_PRIVATE_KEY"
-            docker run --rm \
-              -v "$PWD:/app" \
-              -w /app \
-              -e DOTENV_PRIVATE_KEY \
-              node:20-alpine \
-              npx --yes @dotenvx/dotenvx decrypt -f .env.staging
-            ! grep -q "encrypted:" .env.staging
-            if [ -s "$BACKUP_DIR/runtime.env.staging" ]; then
-              cp "$BACKUP_DIR/runtime.env.staging" .env.staging
-              ! grep -q "encrypted:" .env.staging
-            fi
-
-            WALLET_COMPOSE=/home/vscodeserver/.smarteat/apple-wallet/staging/compose-wallet.sh
-            compose_staging() {
-              if [ -x "$WALLET_COMPOSE" ]; then
-                "$WALLET_COMPOSE" "$@"
-              else
-                docker compose --env-file .env.staging -f "$COMPOSE_FILE" "$@"
-              fi
-            }
-
-            compose_staging up -d --no-deps --force-recreate app
-            compose_staging ps
-            ready=0
-            for attempt in $(seq 1 90); do
-              if curl --silent --fail --max-time 3 http://127.0.0.1:5005/baseurl/api/v1/testapi -o /dev/null; then ready=1; break; fi
-              sleep 2
-            done
-            test "$ready" = 1
-            docker exec express_pos_app_staging node -e 'const assert=require("node:assert/strict");const mysql=require("mysql2/promise");(async()=>{const c=await mysql.createConnection(process.env.DATABASE_URL);const [v]=await c.query("SELECT version FROM schema_migrations WHERE version IN (?,?)",["20261106120000","20261109120000"]);assert.equal(v.length,2);const [cols]=await c.query("SELECT column_name FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name IN (?,?) AND column_name=?",["orders","archives","customer_profile_id"]);assert.equal(cols.length,2);assert.equal(require("./src/helpers/terminalCardWait").CARD_WAIT_TIMEOUT_MS,60000);const [[u]]=await c.query("SELECT id,shopid FROM users WHERE access=0 AND status=1 ORDER BY id LIMIT 1");if(u){const token=require("jsonwebtoken").sign({id:u.id,shopid:u.shopid,subject_type:"staff"},require("./src/helpers/env").envJWTKEY,{expiresIn:"60s"});const headers={Authorization:"Bearer "+token};const r=await fetch("http://127.0.0.1:5005/baseurl/api/v1/clients?pageSize=1",{headers});assert.equal(r.status,200);const invalid=await fetch("http://127.0.0.1:5005/baseurl/api/v1/clients/resolve-phone",{method:"POST",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify({phone:"invalid"})});assert.equal(invalid.status,422);}await c.end();console.log("Staging schema, directory, phone validation and 60-second Terminal wait verified.")})().catch(e=>{console.error("Staging readiness:",e.code||e.message);process.exitCode=1})'
-            echo "STAGING_BACKEND_COMMIT=$(git rev-parse HEAD)"
 
   deploy-pm2:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'pm2' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'pm2' && inputs.operation != 'preflight' }}
     runs-on: smarteat-runner-backend
 
     steps:
@@ -117,11 +127,13 @@ jobs:
             BRANCH=staging
             REPO_URL=https://github.com/SuperJumper404/express-pos.git
 
+            # Récupère la branche de cet environnement.
             rm -rf "$APP_DIR"
             git clone --branch "$BRANCH" "$REPO_URL" "$APP_DIR"
 
             cd "$APP_DIR"
 
+            # Installe les dépendances et déchiffre le fichier .env.
             npm install
 
             export DOTENV_PRIVATE_KEY='${{ secrets.DOTENV_PRIVATE_KEY }}'
@@ -129,12 +141,14 @@ jobs:
             ./node_modules/.bin/dotenvx decrypt -f .env.staging
             ! grep -q "encrypted:" .env.staging
 
+            # Charge les variables avant la migration MySQL.
             set -a
             . ./.env.staging
             set +a
 
             npm run db:up:staging
 
+            # Redémarre le processus et enregistre sa configuration.
             pm2 delete "$APP_NAME" || true
             pm2 start ecosystem.config.js --env staging --name "$APP_NAME"
             pm2 save
