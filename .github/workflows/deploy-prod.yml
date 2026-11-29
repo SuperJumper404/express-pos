@@ -95,6 +95,8 @@ jobs:
             # Retrouve, sans l'afficher, le mot de passe root qui a initialisé le volume MySQL.
             DB_ROOT_PASSWORD=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$DB_CONTAINER" | sed -n 's/^MYSQL_ROOT_PASSWORD=//p' | tail -n 1)
             if ! docker exec -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "$DB_CONTAINER" mysql -uroot --protocol=socket -Nse 'SELECT 1' >/dev/null 2>&1; then
+              # Fetch the current branch so the encrypted environment file is available.
+              git -C "$APP_DIR" fetch --quiet origin "$BRANCH:refs/remotes/origin/$BRANCH"
               CANDIDATE_DIR=$(mktemp -d "$HOME/.mysql-auth-candidates.XXXXXX")
               trap 'rm -f "$CANDIDATE_DIR"/*.env; rmdir "$CANDIDATE_DIR" 2>/dev/null || true' EXIT
               while IFS= read -r commit; do
