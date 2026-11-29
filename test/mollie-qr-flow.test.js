@@ -158,6 +158,24 @@ test('a server-confirmed failed bank payment releases inventory without creating
   assert.deepEqual(calls.requests.map(([path]) => path), ['/v2/payments/tr_scope']);
 });
 
+test('Mollie closes an abandoned open bank payment after two minutes but follows a payment in progress', async t => {
+  const { qr, row, payment, calls } = harness(t);
+  row.bank_method = 'paybybank';
+  row.payment_id = payment.id;
+  payment.method = 'paybybank';
+  payment.createdAt = new Date(Date.now() - 121000).toISOString();
+  payment.isCancelable = true;
+  assert.equal((await qr.reconcile({ ...row })).state, 'awaiting_payment');
+  assert.equal(calls.requests.some(([, options]) => options.method === 'DELETE'), false);
+  row.state = 'open';
+  row.payment_status = 'open';
+  payment.status = 'open';
+  calls.cancelPayment = () => ({ ...payment, status: 'canceled' });
+  assert.equal((await qr.reconcile({ ...row })).state, 'canceled');
+  assert.equal(calls.requests.filter(([, options]) => options.method === 'DELETE').length, 1);
+  assert.deepEqual(calls.stock, ['release']);
+});
+
 test('completed session recovers its paid payment on a later profile page without a webhook', async t => {
   const { qr, row, session, payment, calls, paymentPages } = harness(t);
   await qr.reconcile({ ...row });

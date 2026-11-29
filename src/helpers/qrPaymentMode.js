@@ -4,6 +4,7 @@ const QR_PAYMENT_MODES = {
 };
 
 const VALID_QR_PAYMENT_MODES = Object.values(QR_PAYMENT_MODES);
+const QR_PAYMENT_WINDOW_MS = 2 * 60 * 1000;
 
 const normalizeQrPaymentMode = (mode) => {
   if (VALID_QR_PAYMENT_MODES.includes(mode)) {
@@ -23,6 +24,7 @@ const isStripePaymentAllowed = (mode) =>
   ].includes(normalizeQrPaymentMode(mode));
 
 module.exports = {
+  QR_PAYMENT_WINDOW_MS,
   QR_PAYMENT_MODES,
   normalizeQrPaymentMode,
   isStripePaymentAllowed,

@@ -3,7 +3,35 @@ const assert = require('node:assert/strict');
 require.cache[require.resolve('../src/config/db')] = {
   exports: { query: () => { throw new Error('Unexpected legacy DB query'); } },
 };
-const { buildMarkQrTablePaymentAtCounter } = require('../src/controllers/c_stripe');
+const { buildMarkQrTablePaymentAtCounter, buildGetStripeQrPaymentStatus } = require('../src/controllers/c_stripe');
+
+test('Stripe QR status distinguishes a retryable decline and a payment in progress', async () => {
+  const payment = { id: 'pi_qr', status: 'requires_payment_method', created: 900, last_payment_error: { code: 'card_declined' } };
+  const handler = buildGetStripeQrPaymentStatus({
+    findOrder: async () => ({ order_source: 'table_qr', service_point_id: 5, client_order_token: 'checkout',
+      payment_provider: 'stripe', stripe_payment_intent_id: 'pi_qr' }),
+    getStripeClient: () => ({ paymentIntents: { retrieve: async () => payment } }),
+    now: () => 1000000,
+  });
+  const req = { params: { orderId: '42' }, shopid: 7, servicePointId: 5, orderSource: 'table_qr',
+    sessionSubject: 'service_point', get: () => 'checkout' };
+  const result = {};
+  const res = { set() {}, status(code) { result.status = code; return this; }, json(body) { result.data = body.data; } };
+  await handler(req, res);
+  assert.equal(result.data.state, 'open');
+  assert.equal(result.data.canRestart, true);
+  assert.equal(result.data.deadline, 1020000);
+  payment.status = 'processing';
+  await handler(req, res);
+  assert.equal(result.data.state, 'awaiting_payment');
+  assert.equal(result.data.canRestart, false);
+  payment.status = 'requires_action';
+  payment.created = 100;
+  await handler(req, res);
+  assert.equal(result.data.canRestart, false);
+  await handler({ ...req, get: () => 'another-attempt' }, res);
+  assert.equal(result.status, 404);
+});
 
 async function counter(statuses, cancel) {
   const result = { transitions: 0 };

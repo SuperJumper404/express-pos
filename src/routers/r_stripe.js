@@ -56,6 +56,11 @@ routers
     requireCustomerCsrfIfPresent,
     stripe.createQrTablePaymentIntent,
   )
+  .get(
+    "/stripe/payment-intents/qr-table/:orderId",
+    authentication,
+    stripe.getStripeQrPaymentStatus,
+  )
   .post(
     "/stripe/payment-intents/qr-table/:orderId/cancel",
     authentication,

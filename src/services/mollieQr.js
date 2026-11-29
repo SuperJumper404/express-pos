@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const pool = require('../config/dbPool');
 const { withTransaction } = require('../helpers/withTransaction');
 const DomainError = require('../helpers/domainError');
-const { isStripeRequiredBeforeOrder } = require('../helpers/qrPaymentMode');
+const { isStripeRequiredBeforeOrder, QR_PAYMENT_WINDOW_MS } = require('../helpers/qrPaymentMode');
 const { finalizeReservations } = require('../modules/m_checkout');
 const { buildLoyalty } = require('../modules/m_loyalty');
 const { sessionBody, trustedUrl, verifyResource, transitionForSession, bankPaymentBody, bankCheckoutUrl } = require('./mollieQrDomain');
@@ -140,6 +140,10 @@ function verifyBankPayment(attempt, payment, paymentId) {
 
 const canCancelBankPayment = (payment) =>
   ['open', 'pending'].includes(payment.status) && payment.isCancelable === true;
+const bankPaymentDeadline = (payment) => {
+  const createdAt = Date.parse(payment.createdAt);
+  return Number.isFinite(createdAt) ? createdAt + QR_PAYMENT_WINDOW_MS : null;
+};
 
 async function recordBankPayment(attempt, payment, action) {
   const result = await withTransaction(async connection => {
@@ -166,6 +170,7 @@ async function recordBankPayment(attempt, payment, action) {
   return {
     ...result,
     canPayAtCounter,
+    ...(!complete(result.state) && { deadline: bankPaymentDeadline(payment) }),
     ...(result.state === 'open' && action === 'refresh' ? { checkoutUrl: bankCheckoutUrl(payment) } : {}),
   };
 }
@@ -186,7 +191,10 @@ async function reconcileBankPayment(attempt, action) {
     throw error;
   }
   verifyBankPayment(attempt, payment, attempt.payment_id);
-  if (action !== 'refresh' && canCancelBankPayment(payment)) {
+  const deadline = bankPaymentDeadline(payment);
+  const timedOut = payment.status === 'open' && attempt.state !== 'awaiting_payment' &&
+    deadline !== null && deadline <= Date.now();
+  if ((action !== 'refresh' || timedOut) && canCancelBankPayment(payment)) {
     try {
       payment = verifyBankPayment(attempt, await request(attempt, '/v2/payments/' + payment.id, { method: 'DELETE' }), payment.id);
     } catch (error) {
@@ -288,7 +296,10 @@ async function reconcile(attempt, action = 'refresh') {
     }
     await connection.query(`UPDATE mollie_qr_attempts SET state=?, session_id=?, next_check_at=DATE_ADD(UTC_TIMESTAMP(), INTERVAL 2 MINUTE)
       WHERE order_id=?`, [state, session.id, row.order_id]);
-    return response({ ...row, state }, session.clientAccessToken);
+    return {
+      ...response({ ...row, state }, session.clientAccessToken),
+      ...(!complete(state) && { deadline: Date.parse(session.expiresAt) || null }),
+    };
   });
 }
 

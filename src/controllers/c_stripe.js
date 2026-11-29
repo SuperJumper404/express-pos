@@ -11,6 +11,7 @@ const { custom, failed, success } = require("../helpers/response");
 const {
   isStripePaymentAllowed,
   isStripeRequiredBeforeOrder,
+  QR_PAYMENT_WINDOW_MS,
 } = require("../helpers/qrPaymentMode");
 const {
   buildDestinationPaymentIntentParams,
@@ -504,6 +505,49 @@ const isPositiveOrderId = (value) => {
 const isReleasedStripeOrder = (order) => order
   && order.payment_provider === "stripe"
   && ["canceled", "failed"].includes(order.payment_status);
+
+const ownsStripeQrAttempt = (req, order) => req.sessionSubject === "service_point" &&
+  req.orderSource === "table_qr" && Boolean(req.servicePointId) && order?.order_source === "table_qr" &&
+  Number(req.servicePointId) === Number(order.service_point_id) &&
+  Boolean(order.client_order_token) && req.get("X-Checkout-Token") === order.client_order_token;
+
+const isStripeAwaitingPayment = (intent) => ["processing", "requires_capture"].includes(intent.status);
+const canAutomaticallyCancelStripeQr = (intent) =>
+  ["requires_payment_method", "requires_confirmation", "canceled"].includes(intent.status);
+
+const buildGetStripeQrPaymentStatus = ({
+  findOrder = getStripeOrderForCancellation,
+  getStripeClient = getStripe,
+  now = Date.now,
+} = {}) => async (req, res) => {
+  const orderId = Number(req.params.orderId);
+  if (!isPositiveOrderId(req.params.orderId)) return custom(res, 404, "Paiement introuvable.");
+  try {
+    const order = await findOrder(orderId, req.shopid);
+    if (!ownsStripeQrAttempt(req, order) || order.payment_provider !== "stripe" || !order.stripe_payment_intent_id) {
+      return custom(res, 404, "Paiement introuvable.");
+    }
+    const intent = await getStripeClient().paymentIntents.retrieve(order.stripe_payment_intent_id);
+    if (intent?.id !== order.stripe_payment_intent_id) return custom(res, 502, "Impossible de vérifier le paiement.");
+    const deadline = Number.isSafeInteger(intent.created) ? intent.created * 1000 + QR_PAYMENT_WINDOW_MS : null;
+    const paid = intent.status === "succeeded";
+    const canceled = intent.status === "canceled";
+    const awaiting = isStripeAwaitingPayment(intent);
+    res.set("Cache-Control", "no-store");
+    return success(res, "Statut du paiement.", null, {
+      orderId,
+      state: paid ? "paid" : canceled ? "canceled" : awaiting ? "awaiting_payment" : "open",
+      deadline,
+      canRestart: !paid && canAutomaticallyCancelStripeQr(intent) &&
+        (canceled || Boolean(intent.last_payment_error) || (deadline !== null && deadline <= now())),
+    });
+  } catch (_) {
+    return custom(res, 502, "Impossible de vérifier le paiement.");
+  }
+};
+
+exports.buildGetStripeQrPaymentStatus = buildGetStripeQrPaymentStatus;
+exports.getStripeQrPaymentStatus = buildGetStripeQrPaymentStatus();
 const canceledStripeResponse = (res, orderId, idempotentReplay) => custom(
   res,
   200,
@@ -547,7 +591,14 @@ const buildCancelQrTablePaymentIntentController = ({
     });
   }
 
-  if (isReleasedStripeOrder(order)) {
+  if (req.body?.onlyUnprocessed === true && !ownsStripeQrAttempt(req, order) &&
+      !(order.payment_status === "canceled" && req.sessionSubject === "service_point" &&
+        req.orderSource === "table_qr" && order.order_source === "table_qr" &&
+        req.servicePointId && Number(req.servicePointId) === Number(order.service_point_id))) {
+    return custom(res, 404, "Paiement introuvable.");
+  }
+
+  if (isReleasedStripeOrder(order) && (req.body?.onlyUnprocessed !== true || order.payment_status === "canceled")) {
     return canceledStripeResponse(res, orderId, true);
   }
 
@@ -573,6 +624,11 @@ const buildCancelQrTablePaymentIntentController = ({
     if (paymentIntent.status === "succeeded") {
       return custom(res, 409, "Le paiement est deja confirme par Stripe.", null, {
         code: "STRIPE_PAYMENT_ALREADY_SUCCEEDED",
+      });
+    }
+    if (req.body?.onlyUnprocessed === true && !canAutomaticallyCancelStripeQr(paymentIntent)) {
+      return custom(res, 409, "La banque vérifie encore le paiement.", null, {
+        code: "STRIPE_QR_PAYMENT_IN_PROGRESS",
       });
     }
   } catch (error) {
