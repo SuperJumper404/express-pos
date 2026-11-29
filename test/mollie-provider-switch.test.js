@@ -137,3 +137,51 @@ test("activates Mollie only with a verified profile, card payments and all requi
   assert.deepEqual(changes, [{ provider: "mollie", testMode: false }]);
   assert.equal(requests.length, 12);
 });
+
+test("lists profiles available in test mode when the default Mollie list is empty", async () => {
+  const { buildPaymentProviderController } = require("../src/controllers/c_paymentProvider");
+  const configuration = { checkoutConfigured: true, testMode: true };
+  const profile = { id: "pfl_test", name: "Profil de test", status: "unverified" };
+  const calls = [];
+  const controller = buildPaymentProviderController({
+    getSettings: async () => ({ mollie: { organizationId: "org_demo" } }),
+    getMollieConfig: () => configuration,
+    mollie: async (shopId, path, options) => {
+      assert.equal(shopId, 7);
+      assert.equal(path, "/v2/profiles");
+      assert.equal(options.organizationId, "org_demo");
+      calls.push(Boolean(options.testMode));
+      return { _embedded: { profiles: options.testMode ? [profile] : [] } };
+    },
+  });
+  const response = { status: status => ({ json: value => ({ status, value }) }) };
+  assert.deepEqual((await controller.profiles({ shopid: 7 }, response)).value.data, [profile]);
+  assert.deepEqual(calls, [false, true]);
+  configuration.testMode = false;
+  calls.length = 0;
+  assert.deepEqual((await controller.profiles({ shopid: 7 }, response)).value.data, []);
+  assert.deepEqual(calls, [false]);
+});
+
+test("verifies a test-only Mollie profile against the original merchant before saving it", async () => {
+  const { buildPaymentProviderController } = require("../src/controllers/c_paymentProvider");
+  const attempts = [];
+  const saves = [];
+  const controller = buildPaymentProviderController({
+    getSettings: async () => ({ mollie: { organizationId: "org_demo" } }),
+    getMollieConfig: () => ({ testMode: true }),
+    mollie: async (shopId, path, options) => {
+      assert.equal(path, "/v2/profiles/pfl_test");
+      assert.equal(options.organizationId, "org_demo");
+      attempts.push(Boolean(options.testMode));
+      if (!options.testMode) throw Object.assign(new Error("Unknown profile"), { providerStatus: 404 });
+      return { id: "pfl_test", status: "unverified" };
+    },
+    saveProfile: async value => saves.push(value),
+  });
+  const response = { status: status => ({ json: value => ({ status, value }) }) };
+  const result = await controller.changeProfile({ shopid: 7, body: { profileId: "pfl_test" } }, response);
+  assert.equal(result.status, 200);
+  assert.deepEqual(attempts, [false, true]);
+  assert.deepEqual(saves, [{ shopId: 7, profileId: "pfl_test", organizationId: "org_demo" }]);
+});
