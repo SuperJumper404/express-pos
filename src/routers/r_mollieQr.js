@@ -95,7 +95,7 @@ function owned(action) {
     }
     const result = await qr.reconcile(row, action);
     if (action === 'cancel' && result.state !== 'canceled' || action === 'counter' && result.state !== 'counter') {
-      throw qr.pending();
+      throw qr.pending(row.bank_method && action === 'counter' ? result : undefined);
     }
     return result;
   });

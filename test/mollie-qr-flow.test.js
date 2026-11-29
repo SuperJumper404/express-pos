@@ -62,6 +62,7 @@ function harness(t) {
     assert.equal(opts.testMode, true);
     assert.equal(opts.organizationId, 'org_shop');
     calls.requests.push([path, opts]);
+    if (opts.method === 'DELETE') return calls.cancelPayment();
     if (path === '/v2/payments' && opts.method !== 'POST') return paymentPages.get(opts.query.from) || { _embedded: { payments: [] }, _links: { next: null } };
     if (path === '/v2/payments') return { ...payment };
     return { ...(path.startsWith('/v2/payments/') ? payment : session) };
@@ -105,13 +106,44 @@ test('a bank checkout publishes one verified Mollie URL, resumes pending, and se
   assert.equal(calls.requests[0][1].idempotencyKey, row.attempt_key);
   assert.equal(row.payment_id, payment.id);
   payment.status = 'pending';
-  assert.equal((await qr.reconcile({ ...row }, 'counter')).state, 'awaiting_payment');
+  const pending = await qr.reconcile({ ...row }, 'counter');
+  assert.equal(pending.state, 'awaiting_payment');
+  assert.equal(pending.canPayAtCounter, false);
   assert.deepEqual(calls.stock, []);
   payment.status = 'paid';
   await qr.webhook(row.attempt_key, payment.id);
   assert.equal((await qr.reconcile({ ...row })).state, 'paid');
   assert.deepEqual(calls.stock, ['commit']);
   assert.equal(calls.requests.filter(([path]) => path === '/v2/payments').length, 1);
+});
+
+test('counter checkout cancels a bank payment Mollie marks cancelable and waits for confirmation', async t => {
+  const { qr, row, payment, calls } = harness(t);
+  row.bank_method = 'paybybank';
+  row.payment_id = payment.id;
+  payment.method = 'paybybank';
+  payment.isCancelable = true;
+  assert.equal((await qr.reconcile({ ...row })).canPayAtCounter, true);
+  calls.cancelPayment = () => ({ ...payment, status: 'canceled', isCancelable: false });
+  assert.equal((await qr.reconcile({ ...row }, 'counter')).state, 'counter');
+  assert.deepEqual(calls.requests.map(([, options]) => options.method || 'GET'), ['GET', 'GET', 'DELETE']);
+  assert.deepEqual(calls.stock, ['commit']);
+  assert.equal(calls.loyalty.length, 0);
+});
+
+test('counter checkout preserves a bank payment that became paid during cancellation', async t => {
+  const { qr, row, payment, calls } = harness(t);
+  row.bank_method = 'bancontact';
+  row.payment_id = payment.id;
+  payment.method = 'bancontact';
+  payment.isCancelable = true;
+  calls.cancelPayment = () => {
+    payment.status = 'paid';
+    throw Object.assign(new Error('Payment cannot be canceled'), { code: 'MOLLIE_API_ERROR', providerStatus: 422 });
+  };
+  assert.equal((await qr.reconcile({ ...row }, 'counter')).state, 'paid');
+  assert.deepEqual(calls.requests.map(([, options]) => options.method || 'GET'), ['GET', 'DELETE', 'GET']);
+  assert.deepEqual(calls.loyalty, ['mollie:tr_scope']);
 });
 
 test('a server-confirmed failed bank payment releases inventory without creating another payment', async t => {

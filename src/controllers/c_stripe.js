@@ -659,6 +659,7 @@ exports.cancelQrTablePaymentIntent = buildCancelQrTablePaymentIntentController()
 const buildMarkQrTablePaymentAtCounter = ({
   getShopInfo = mGetShopInfo,
   getPendingStripeOrderForCounter: findPendingOrder = getPendingStripeOrderForCounter,
+  getStripeOrderForCancellation: findOrder = getStripeOrderForCancellation,
   getStripe: getStripeClient = getStripe,
   markStripeOrderPayAtCounter: markPayAtCounter = markStripeOrderPayAtCounter,
 } = {}) => async (req, res) => {
@@ -686,25 +687,46 @@ const buildMarkQrTablePaymentAtCounter = ({
       req.shopid,
     );
     if (!pendingOrders.length) {
+      if (req.sessionSubject === "service_point" && req.orderSource === "table_qr" && req.servicePointId) {
+        const order = await findOrder(orderId, req.shopid);
+        const ownTableOrder = order?.order_source === "table_qr" && Number(order.service_point_id) === Number(req.servicePointId);
+        const ownAttempt = ownTableOrder && order.client_order_token && req.get("X-Checkout-Token") === order.client_order_token;
+        if (ownAttempt && order.payment_provider === "stripe" && order.payment_status === "paid") {
+          return custom(res, 409, "Le paiement a déjà été confirmé.", null, { orderId, state: "paid" });
+        }
+        if (ownAttempt && !order.payment_provider && order.payment_status === "unpaid" && order.payment === "Paiement au comptoir") {
+          return success(res, "Commande envoyée. Paiement au comptoir.", null, { orderId, state: "counter" });
+        }
+        if (ownTableOrder && order.payment_provider === "stripe" && order.payment_status === "canceled") {
+          return custom(res, 409, "La tentative de paiement est terminée.", null, { orderId, state: "canceled" });
+        }
+      }
       return custom(res, 404, "Commande Stripe en attente introuvable.", null, null);
     }
 
     const stripe = getStripeClient();
     const paymentIntentId = pendingOrders[0].stripe_payment_intent_id;
-    const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
-
-    if (paymentIntent.status === "succeeded") {
-      return custom(
-        res,
-        409,
-        "Le paiement est deja confirme par Stripe.",
-        null,
-        null,
-      );
+    let paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
+    if (paymentIntent?.id !== paymentIntentId) {
+      return custom(res, 502, "Impossible de vérifier le paiement Stripe.");
     }
-
+    if (!["succeeded", "canceled"].includes(paymentIntent.status)) {
+      try {
+        paymentIntent = await stripe.paymentIntents.cancel(paymentIntentId);
+      } catch (_) {
+        paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
+      }
+    }
+    if (paymentIntent?.id !== paymentIntentId) {
+      return custom(res, 502, "Impossible de vérifier le paiement Stripe.");
+    }
+    if (paymentIntent.status === "succeeded") {
+      return custom(res, 409, "Le paiement a déjà été confirmé.", null, { orderId, state: "paid" });
+    }
     if (paymentIntent.status !== "canceled") {
-      await stripe.paymentIntents.cancel(paymentIntentId);
+      return custom(res, 409, "Le paiement peut encore aboutir.", null, {
+        code: "STRIPE_PAYMENT_NOT_SETTLED", orderId, state: "awaiting_payment", canPayAtCounter: false,
+      });
     }
 
     const transition = await markPayAtCounter(orderId, req.shopid, paymentIntentId);
@@ -719,14 +741,10 @@ const buildMarkQrTablePaymentAtCounter = ({
     }
 
     success(res, "Commande envoyee. Paiement au comptoir a la fin.", null, {
-      orderId,
+      orderId, state: "counter",
     });
   } catch (error) {
-    failed(
-      res,
-      "Erreur lors de l'envoi de la commande sans paiement.",
-      error.message,
-    );
+    return custom(res, 502, "Impossible de vérifier le paiement en ligne. Réessayez.");
   }
 };
 

@@ -10,8 +10,8 @@ const { sessionBody, trustedUrl, verifyResource, transitionForSession, bankPayme
 const tokenHash = token => crypto.createHash('sha256').update(token).digest('hex');
 const complete = state => ['paid', 'counter', 'canceled'].includes(state);
 const missing = () => new DomainError(404, 'MOLLIE_QR_NOT_FOUND', 'Tentative de paiement introuvable.');
-const pending = () => new DomainError(409, 'MOLLIE_QR_IN_PROGRESS',
-  'Le paiement Mollie peut encore aboutir. Réessayez après sa confirmation ou son expiration.');
+const pending = (payment) => new DomainError(409, 'MOLLIE_QR_IN_PROGRESS',
+  'Le paiement Mollie peut encore aboutir. Réessayez après sa confirmation ou son expiration.', payment);
 const urls = () => ({ returnUrl: process.env.MOLLIE_QR_RETURN_URL, webhookBase: process.env.MOLLIE_QR_WEBHOOK_BASE_URL });
 const api = () => require('./mollieApi');
 const query = async (db, sql, params) => (await db.query(sql, params))[0];
@@ -138,6 +138,9 @@ function verifyBankPayment(attempt, payment, paymentId) {
   return payment;
 }
 
+const canCancelBankPayment = (payment) =>
+  ['open', 'pending'].includes(payment.status) && payment.isCancelable === true;
+
 async function recordBankPayment(attempt, payment, action) {
   const result = await withTransaction(async connection => {
     const row = await lockedAttempt(connection, attempt.attempt_key);
@@ -159,10 +162,12 @@ async function recordBankPayment(attempt, payment, action) {
       next_check_at=DATE_ADD(UTC_TIMESTAMP(), INTERVAL 2 MINUTE) WHERE order_id=?`, [payment.id, payment.status, state, row.order_id]);
     return response({ ...row, state });
   });
-  if (result.state === 'open' && action === 'refresh') {
-    return { ...result, checkoutUrl: bankCheckoutUrl(payment) };
-  }
-  return result;
+  const canPayAtCounter = ['open', 'awaiting_payment'].includes(result.state) && canCancelBankPayment(payment);
+  return {
+    ...result,
+    canPayAtCounter,
+    ...(result.state === 'open' && action === 'refresh' ? { checkoutUrl: bankCheckoutUrl(payment) } : {}),
+  };
 }
 
 async function reconcileBankPayment(attempt, action) {
@@ -181,7 +186,7 @@ async function reconcileBankPayment(attempt, action) {
     throw error;
   }
   verifyBankPayment(attempt, payment, attempt.payment_id);
-  if (action !== 'refresh' && payment.status === 'open' && payment.isCancelable === true) {
+  if (action !== 'refresh' && canCancelBankPayment(payment)) {
     try {
       payment = verifyBankPayment(attempt, await request(attempt, '/v2/payments/' + payment.id, { method: 'DELETE' }), payment.id);
     } catch (error) {
