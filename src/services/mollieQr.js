@@ -139,7 +139,7 @@ function verifyBankPayment(attempt, payment, paymentId) {
 }
 
 async function recordBankPayment(attempt, payment, action) {
-  return withTransaction(async connection => {
+  const result = await withTransaction(async connection => {
     const row = await lockedAttempt(connection, attempt.attempt_key);
     if (row.payment_id && row.payment_id !== payment.id) throw pending();
     if (complete(row.state)) {
@@ -157,8 +157,12 @@ async function recordBankPayment(attempt, payment, action) {
     }
     await connection.query(`UPDATE mollie_qr_attempts SET payment_id=?, payment_status=?, state=?,
       next_check_at=DATE_ADD(UTC_TIMESTAMP(), INTERVAL 2 MINUTE) WHERE order_id=?`, [payment.id, payment.status, state, row.order_id]);
-    return { ...response({ ...row, state }), ...(state === 'open' ? { checkoutUrl: bankCheckoutUrl(payment) } : {}) };
+    return response({ ...row, state });
   });
+  if (result.state === 'open' && action === 'refresh') {
+    return { ...result, checkoutUrl: bankCheckoutUrl(payment) };
+  }
+  return result;
 }
 
 async function reconcileBankPayment(attempt, action) {

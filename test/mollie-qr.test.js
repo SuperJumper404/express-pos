@@ -32,11 +32,13 @@ test('session completion waits for payment verification and only expired session
   assert.equal(transitionForSession('open', 'failed'), 'open');
 });
 
-test('bank redirect must point to a Mollie HTTPS host', () => {
+test('a Mollie checkout link can point to a payment partner over HTTPS', () => {
   const { bankCheckoutUrl } = require('../src/services/mollieQrDomain');
   const payment = href => ({ _links: { checkout: { href } } });
   assert.equal(bankCheckoutUrl(payment('https://www.mollie.com/checkout/7')), 'https://www.mollie.com/checkout/7');
-  for (const url of ['https://mollie.com.example/checkout/7', 'https://mollie.com@example.com/checkout/7', 'http://mollie.com/checkout/7']) {
+  assert.equal(bankCheckoutUrl(payment('https://bank.example/consent/7')), 'https://bank.example/consent/7');
+  for (const url of ['https://mollie.com@example.com/checkout/7', 'http://mollie.com/checkout/7',
+    'https://127.0.0.1/checkout/7', 'https://localhost/checkout/7', 'https://bank.local/checkout/7']) {
     assert.throws(() => bankCheckoutUrl(payment(url)));
   }
 });

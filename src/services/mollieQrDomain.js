@@ -1,4 +1,5 @@
 const DomainError = require('../helpers/domainError');
+const { isIP } = require('node:net');
 
 function trustedUrl(value) {
   try {
@@ -44,7 +45,9 @@ function bankPaymentBody(attempt, urls) {
 
 function bankCheckoutUrl(payment) {
   const url = trustedUrl(payment._links?.checkout?.href);
-  if (url.port || !/(^|\.)mollie\.com$/.test(url.hostname)) {
+  // The authenticated Mollie payment response can point directly to its banking partner.
+  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (url.port || isIP(host) || !host.includes('.') || /\.(localhost|local|internal)$/.test(host)) {
     throw new DomainError(502, 'MOLLIE_QR_CHECKOUT_URL_INVALID', 'Le lien de paiement Mollie est invalide.');
   }
   return url.toString();
