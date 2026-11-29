@@ -90,7 +90,8 @@ jobs:
           chmod 600 "$ENV_FILE"
 
           # Applique les migrations et garde l’ancien dossier en sauvegarde.
-          sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$PWD/db/migrations"
+          docker exec "$DB_CONTAINER" sh -ec 'printf "%s\n" "${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is missing}"' |
+            sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$PWD/db/migrations"
           cd "$HOME"
           mv -T "$APP_DIR" "$BACKUP_DIR/previous-source"
           if ! mv -T "$BACKUP_DIR/new-source" "$APP_DIR"; then
