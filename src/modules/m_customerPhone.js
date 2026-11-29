@@ -24,10 +24,26 @@ const buildSqlCustomerPhoneRepository = ({ pool = require('../config/dbPool') } 
     lockShop: directory.lockShop,
     createContact: directory.createContact,
     saveLink: directory.saveLink,
+    async findPreviousName({ shopId, phone, connection }) {
+      const variants = [phone, `00${phone.slice(1)}`];
+      if (phone.startsWith('+33')) variants.push(`0${phone.slice(3)}`);
+      const [rows] = await connection.query(`SELECT customer,phone FROM archives WHERE shopid=?
+        AND customer_account_id IS NULL AND customer_profile_id IS NULL AND COALESCE(hidden_from_history,0)=0
+        AND TRIM(customer) <> '' AND REGEXP_REPLACE(TRIM(phone),'[[:space:]().-]','') IN (?)
+        ORDER BY created DESC,id DESC LIMIT 10`, [shopId, variants]);
+      return rows.find(row => candidatePhone(row.phone) === phone)?.customer?.trim().slice(0, 255) || '';
+    },
+    fillContact({ shopId, customerId, name, phone, email, connection }) {
+      return connection.query(`UPDATE customers
+        SET name=CASE WHEN COALESCE(TRIM(name),'')='' THEN ? ELSE name END,
+          contact_phone=CASE WHEN COALESCE(TRIM(contact_phone),'')='' THEN ? ELSE contact_phone END,
+          contact_email=CASE WHEN COALESCE(TRIM(contact_email),'')='' THEN ? ELSE contact_email END
+        WHERE shopid=? AND id=?`, [name, phone, email, shopId, customerId]);
+    },
     async loadSources({ shopId, connection }) {
       // Current locking reads matter when checkout already established a repeatable-read snapshot.
       // Always acquire the shop lock before these customer/member/binding locks.
-      const [customers] = await connection.query(`SELECT CAST(c.id AS CHAR) AS id,c.shopid,c.name,c.contact_phone,c.contact_email
+      const [customers] = await connection.query(`SELECT CAST(c.id AS CHAR) AS id,c.shopid,c.name,c.contact_phone,c.contact_email,c.global_customer_id
         FROM customers c WHERE c.shopid=? ORDER BY c.id FOR UPDATE`, [shopId]);
       // A locking outer SELECT does not make correlated EXISTS queries current reads.
       // Read protection sources explicitly after locking the customers so an earlier
@@ -70,9 +86,10 @@ const buildSqlCustomerPhoneRepository = ({ pool = require('../config/dbPool') } 
 
 const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepository(), runInTransaction = require('../helpers/withTransaction').withTransaction } = {}) => {
   const service = {
-    async resolve({ shopId, phone, countryCode = 'FR', name = '', connection } = {}) {
+    async resolve({ shopId, phone, countryCode = 'FR', name = '', email = '', verifiedPhoneLogin = false, connection } = {}) {
       const normalized = normalize(phone, countryCode);
-      if (!validShop(shopId) || typeof name !== 'string' || name.length > 255 || /[\x00-\x1f\x7f]/.test(name)) throw invalid();
+      const validContact = (value, limit) => typeof value === 'string' && value.length <= limit && !/[\x00-\x1f\x7f]/.test(value);
+      if (!validShop(shopId) || !validContact(name, 255) || !validContact(email, 254)) throw invalid();
       const work = async connection => {
         await repository.lockShop({ shopId, connection });
         const loaded = await repository.loadSources({ shopId, connection });
@@ -99,10 +116,23 @@ const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepositor
         for (const i of sources.identities) if (i.verified_at && ['sms', 'whatsapp', 'phone'].includes(i.channel) && candidatePhone(i.destination) === normalized) add(i.customer_id);
         for (const m of sources.members) if (candidatePhone(m.phone_e164) === normalized) add(m.customer_id);
         if (candidates.size > 1) return ambiguous();
-        let customerId = [...candidates][0], created = false;
+        let customerId = [...candidates][0], created = false, knownFromHistory = false;
+        if (customerId && verifiedPhoneLogin) {
+          const verified = sources.identities.filter(identity => identity.verified_at && String(identity.customer_id) === customerId);
+          const ownsPhone = verified.some(identity => ['sms', 'whatsapp', 'phone'].includes(identity.channel) && candidatePhone(identity.destination) === normalized);
+          if (!ownsPhone && (profiles.get(customerId).global_customer_id || verified.length)) return ambiguous();
+        }
         if (!customerId) {
-          customerId = String(await repository.createContact({ shopId, name: name.trim(), phone: normalized, connection }));
+          const previousName = !name.trim() && repository.findPreviousName
+            ? await repository.findPreviousName({ shopId, phone: normalized, connection }) : '';
+          knownFromHistory = Boolean(previousName);
+          customerId = String(await repository.createContact({ shopId, name: name.trim() || previousName, phone: normalized, email: email.trim(), connection }));
           created = true;
+        } else {
+          const current = profiles.get(customerId);
+          if (!current.contact_phone?.trim() || (name.trim() && !current.name?.trim()) || (email.trim() && !current.contact_email?.trim())) {
+            await repository.fillContact({ shopId, customerId, name: name.trim(), phone: normalized, email: email.trim(), connection });
+          }
         }
         if (!previous || String(previous.customer_id) !== customerId) {
           await repository.saveLink({ shopId, contactKey, customerId, sourceCustomerId: previous?.source_customer_id || (created ? customerId : null),
@@ -110,7 +140,7 @@ const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepositor
         }
         const result = summary(await repository.readSummary({ shopId, customerId, connection, currentRead: true }));
         if (!result) throw new DomainError(503, 'CUSTOMER_PHONE_UNAVAILABLE', 'La fiche client est indisponible.');
-        return { status: 'resolved', phone: normalized, created, ...result };
+        return { status: 'resolved', phone: normalized, created, ...(knownFromHistory && { knownFromHistory }), ...result };
       };
       return connection ? work(connection) : runInTransaction(work);
     },

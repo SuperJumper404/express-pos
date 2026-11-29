@@ -18,7 +18,7 @@ const buildCustomerPhoneController = ({ service = require('../modules/m_customer
       if (staff) {
         if (!user || user.access == null || ![0,1,4,5].includes(Number(user.access)) || Number(user.status) !== 1
           || String(user.id) !== String(req.id) || String(user.shopid) !== String(req.shopid)
-          || (Number(user.access) !== 0 && !(parseModulePermissions(user.module_permissions, user.access) || []).some(key => ['orders', 'cashregister'].includes(key)))) throw forbidden();
+          || (Number(user.access) !== 0 && !(parseModulePermissions(user.module_permissions, user.access) || []).some(key => ['orders', 'cashregister', 'delivery'].includes(key)))) throw forbidden();
         await access.lookupQuota({ shopId, actorKey: `staff:${req.id}`, audience: 'staff' });
       } else {
         if (req.sessionSubject !== 'service_point' || req.orderSource !== 'table_qr') throw forbidden();

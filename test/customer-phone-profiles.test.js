@@ -10,7 +10,13 @@ const fixture = (extra = {}) => {
   const repository = {
     lockShop: async scope => { calls.push(['shop', scope]); },
     loadSources: async scope => { calls.push(['sources', scope]); return data; },
-    createContact: async scope => { calls.push(['create', scope]); const id = String(100 + data.customers.length); data.customers.push(customer(id, { shopid: scope.shopId, name: scope.name, contact_phone: scope.phone, contact_email: '' })); return id; },
+    createContact: async scope => { calls.push(['create', scope]); const id = String(100 + data.customers.length); data.customers.push(customer(id, { shopid: scope.shopId, name: scope.name, contact_phone: scope.phone, contact_email: scope.email })); return id; },
+    fillContact: async scope => {
+      const row = data.customers.find(c => Number(c.shopid) === scope.shopId && String(c.id) === scope.customerId);
+      if (!row.name) row.name = scope.name;
+      if (!row.contact_phone) row.contact_phone = scope.phone;
+      if (!row.contact_email) row.contact_email = scope.email;
+    },
     saveLink: async scope => { calls.push(['link', scope]); data.links.push({ shopid: scope.shopId, contact_key: scope.contactKey, customer_id: scope.customerId, source_customer_id: scope.sourceCustomerId, match_kind: scope.matchKind }); },
     readSummary: async ({ shopId, customerId }) => ({ customer: data.customers.find(c => Number(c.shopid) === shopId && String(c.id) === customerId), member: data.members.find(m => Number(m.shopid) === shopId && String(m.customer_id) === customerId) }),
   };
@@ -44,9 +50,31 @@ test('a unique local, global verified or member phone reuses its same-shop profi
       members: [{ id: 'card', shopid: 7, customer_id: '9007199254740993', phone_e164: source === 'member' ? '+33612345678' : null, card_number: '1234567890123456', balance: 50, reserved: 12 }] });
     const result = await f.service.resolve({ shopId: 7, phone: '+33 6 12 34 56 78', name: 'Overwrite' });
     assert.equal(result.customer.id, '9007199254740993'); assert.equal(result.customer.name, 'Alice'); assert.equal(result.customer.email, 'alice@example.test');
+    if (source !== 'contact') assert.equal(result.customer.phone, '+33612345678');
     assert.deepEqual(result.loyalty, { id: 'card', cardNumber: '1234567890123456', balance: 50, reserved: 12, available: 38 });
     assert.equal(f.calls.some(c => c[0] === 'create'), false);
   }
+});
+test('historic phone identification and later checkout fill the same customer fiche', async () => {
+  const f = fixture();
+  f.repository.findPreviousName = async () => 'Ancien client';
+  const first = await f.service.resolve({ shopId: 7, phone: '0612345678' });
+  assert.equal(first.created, true);
+  assert.equal(first.knownFromHistory, true);
+  assert.equal(first.customer.name, 'Ancien client');
+  const next = await f.service.resolve({ shopId: 7, phone: '+33612345678', name: 'New spelling', email: 'client@example.test' });
+  assert.equal(next.customer.id, first.customer.id);
+  assert.equal(next.customer.name, first.customer.name);
+  assert.equal(next.customer.email, 'client@example.test');
+  assert.equal(f.data.customers.length, 1);
+});
+test('a verified phone does not take over an account protected by a different identity', async () => {
+  const f = fixture({ customers: [customer('1')], identities: [
+    { shopid: 7, customer_id: '1', channel: 'email', destination: 'signed-in@example.test', verified_at: '2026-01-01' },
+  ] });
+  assert.equal((await f.service.resolve({ shopId: 7, phone: '0612345678', verifiedPhoneLogin: true })).status, 'ambiguous');
+  assert.equal(f.calls.some(c => ['create', 'link'].includes(c[0])), false);
+  assert.equal((await f.service.resolve({ shopId: 7, phone: '0612345678' })).customer.id, '1');
 });
 test('manual binding and imported canonical aliases are reused; incompatible protected candidates remain ambiguous', async () => {
   const binding = { shopid: 7, contact_key: key('+33612345678'), customer_id: '2', source_customer_id: '1', match_kind: 'manual' };

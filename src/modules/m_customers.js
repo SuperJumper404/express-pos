@@ -23,6 +23,10 @@ const addressView = (row, customer) => ({ id: row.id, customerId: row.customer_i
   addressSnapshot: typeof row.address_snapshot === "string" ? JSON.parse(row.address_snapshot) : row.address_snapshot });
 
 const buildSqlCustomersRepository = ({ pool = require("../config/dbPool") } = {}) => ({
+  resolvePhone: scope => {
+    const { buildCustomerPhoneService, buildSqlCustomerPhoneRepository } = require("./m_customerPhone");
+    return buildCustomerPhoneService({ repository: buildSqlCustomerPhoneRepository({ pool }) }).resolve(scope);
+  },
   async getCustomer({ shopId, customerId, connection }) {
     const [[row]] = await connection.query(`SELECT ${customerColumns} FROM customers WHERE shopid = ? AND id = ? FOR UPDATE`, [shopId, customerId]);
     return row;
@@ -48,8 +52,14 @@ const buildSqlCustomersRepository = ({ pool = require("../config/dbPool") } = {}
   deleteAddress: ({ shopId, customerId, addressId, connection }) => connection.query("DELETE FROM customer_addresses WHERE shopid = ? AND customer_id = ? AND id = ?", [shopId, customerId, addressId]),
   async searchProfiles({ shopId, query }) {
     const pattern = `%${query.replace(/[!%_]/g, value => `!${value}`)}%`;
+    const digits = query.replace(/[\s().-]/g, '').replace(/^00/, '+');
+    const phoneQuery = /^\+?\d{3,}$/.test(digits);
+    const alternate = /^0[1-9]/.test(digits) ? `+33${digits.slice(1)}`
+      : digits.startsWith('+33') ? `0${digits.slice(3)}` : digits;
+    const phoneFilter = phoneQuery ? " OR REGEXP_REPLACE(TRIM(contact_phone),'[[:space:]().-]','') LIKE ? OR REGEXP_REPLACE(TRIM(contact_phone),'[[:space:]().-]','') LIKE ?" : "";
     const [rows] = await pool.query(`SELECT ${customerColumns} FROM customers WHERE shopid = ? AND
-      (name LIKE ? ESCAPE '!' OR contact_phone LIKE ? ESCAPE '!' OR contact_email LIKE ? ESCAPE '!') ORDER BY id DESC LIMIT 50`, [shopId, pattern, pattern, pattern]);
+      (name LIKE ? ESCAPE '!' OR contact_phone LIKE ? ESCAPE '!' OR contact_email LIKE ? ESCAPE '!'${phoneFilter}) ORDER BY id DESC LIMIT 50`,
+    [shopId, pattern, pattern, pattern, ...(phoneQuery ? [`%${digits}%`, `%${alternate}%`] : [])]);
     return rows;
   },
   async insertProfile({ shopId, name, contactPhone, contactEmail, connection }) {
@@ -80,6 +90,16 @@ const buildCustomers = ({ repository = buildSqlCustomersRepository(), runInTrans
       const profile = { shopId, name: text(name, 255), contactPhone: text(contactPhone, 255), contactEmail: text(contactEmail, 254) };
       if (!profile.name && !profile.contactPhone && !profile.contactEmail) throw invalid();
       return runInTransaction(async connection => {
+        if (profile.contactPhone && repository.resolvePhone) {
+          try {
+            const result = await repository.resolvePhone({ shopId, phone: profile.contactPhone, name: profile.name,
+              email: profile.contactEmail, connection });
+            if (result.status === "ambiguous") throw new DomainError(409, "CUSTOMER_PHONE_AMBIGUOUS", "Plusieurs fiches correspondent à ce numéro.");
+            return profileView(await owned({ shopId, customerId: result.customer.id, connection }));
+          } catch (error) {
+            if (!(error instanceof DomainError) || error.code !== "CUSTOMER_PHONE_INVALID") throw error;
+          }
+        }
         const customerId = await repository.insertProfile({ ...profile, connection });
         return profileView(await owned({ shopId, customerId, connection }));
       });
@@ -88,6 +108,8 @@ const buildCustomers = ({ repository = buildSqlCustomersRepository(), runInTrans
       validateShop(shopId);
       return (await repository.searchProfiles({ shopId, query: text(query, 255) })).map(profileView);
     },
+    getProfile: ({ shopId, customerId }) => runInTransaction(async connection =>
+      profileView(await owned({ shopId, customerId, connection }))),
     listAddresses: ({ shopId, customerId }) => runInTransaction(async connection => {
       const customer = await owned({ shopId, customerId, connection });
       return (await repository.listAddresses({ shopId, customerId, connection })).map(row => addressView(row, customer));

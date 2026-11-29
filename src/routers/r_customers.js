@@ -22,6 +22,7 @@ const buildCustomersRouter = ({ controller = require("../controllers/c_customers
   router.post("/customer-auth/logout", requireCustomerSession, requireCustomerCsrf, customerAuthController.logout);
   router.post("/customer-auth/link/challenges", requireCustomerSession, requireCustomerCsrf, customerAuthController.requestLinkChallenge);
   router.post("/customer-auth/link/verify", requireCustomerSession, requireCustomerCsrf, customerAuthController.verifyLink);
+  router.get("/customer/profile", requireCustomerSession, personalController.getProfile);
   router.get("/customer/addresses", requireCustomerSession, personalController.listAddresses);
   router.post("/customer/addresses", requireCustomerSession, requireCustomerCsrf, personalController.saveAddress);
   router.patch("/customer/addresses/:addressId", requireCustomerSession, requireCustomerCsrf, personalController.saveAddress);

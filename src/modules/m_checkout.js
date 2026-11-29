@@ -933,13 +933,15 @@ const buildCheckoutModule = ({
     }
     const payloadHash = canonicalPayloadHash(checkout);
     const isDelivery = checkout.fulfillmentType === "delivery";
+    const publicWeb = checkout.sessionSubject === "service_point" && checkout.orderSource === "web";
     const deliveryReplay = connection => deliveryOrders.findCheckoutReplay({
       shopId: checkout.shopId, token: checkout.clientOrderToken, requestHash: payloadHash, connection,
     });
     const transactionWork = async (connection) => {
       const qrOnline = !isDelivery && checkout.sessionSubject === 'service_point' && checkout.orderSource === 'table_qr'
         && ['stripe', 'mollie'].includes(checkout.paymentMode.toLowerCase()) && repository === sqlRepository;
-      if (qrOnline || checkout.loyaltyMemberId) await queryResult(connection, 'SELECT id FROM shop WHERE id=? FOR UPDATE', [checkout.shopId]);
+      const guestPickup = customerPhone && publicWeb && !isDelivery && !checkout.verifiedCustomer;
+      if (qrOnline || checkout.loyaltyMemberId || guestPickup) await queryResult(connection, 'SELECT id FROM shop WHERE id=? FOR UPDATE', [checkout.shopId]);
       if (isDelivery) {
         await queryResult(connection, "SELECT id FROM shop WHERE id=? FOR UPDATE", [checkout.shopId]);
         if (checkout.paymentMode.toLowerCase().startsWith(COUNTER_PAY_BEFORE_PREFIX)) {
@@ -1091,10 +1093,16 @@ const buildCheckoutModule = ({
       }
       const staffPermissions = actor && require('../helpers/staffPermissions').parseModulePermissions(actor.module_permissions, actor.access);
       const profileCashier = checkout.sessionSubject === 'staff' && actor && Number(actor.status) === 1 && isOrderTakerAccess(actor.access)
-        && (Number(actor.access) === 0 || (staffPermissions || []).some(key => ['orders', 'cashregister'].includes(key)))
+        && (Number(actor.access) === 0 || (staffPermissions || []).some(key => ['orders', 'cashregister'].includes(key)
+          || (isDelivery && key === 'delivery')))
         && servicePoint.type !== 'kiosk' && checkout.orderSource !== 'borne';
       const profileTable = checkout.sessionSubject === 'service_point' && checkout.orderSource === 'table_qr' && servicePoint.type === 'table';
-      const phoneProfile = customerPhone && !isDelivery && (profileCashier || profileTable)
+      const profileWeb = publicWeb && servicePoint.type === 'click_collect';
+      // A signed-in web/delivery customer can supply a different recipient's phone.
+      // Keep that order on the authenticated account without adopting the recipient's fiche.
+      const profileByPhone = profileTable || (profileCashier && !isDelivery)
+        || (!checkout.verifiedCustomer && (profileWeb || profileCashier));
+      const phoneProfile = customerPhone && profileByPhone
         ? await customerPhone.resolveForCheckout({ shopId: checkout.shopId, phone: checkout.customer.phone,
           name: checkout.customer.name, connection }) : null;
       if (phoneProfile && checkout.verifiedCustomer && String(phoneProfile.customer.id) !== String(checkout.verifiedCustomer.customerId)) {

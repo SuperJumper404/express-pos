@@ -34,8 +34,9 @@ const buildSqlClientDirectoryRepository = ({ pool = require('../config/dbPool') 
     const [[shop]] = await connection.query('SELECT id FROM shop WHERE id=? FOR UPDATE', [shopId]);
     if (!shop) throw missing();
   },
-  async createContact({ shopId, name, phone, connection }) {
-    await connection.query('INSERT INTO customers (shopid,name,contact_phone) VALUES (?,?,?)', [shopId, name.slice(0, 255), phone.slice(0, 255)]);
+  async createContact({ shopId, name, phone, email = '', connection }) {
+    await connection.query('INSERT INTO customers (shopid,name,contact_phone,contact_email) VALUES (?,?,?,?)',
+      [shopId, name.slice(0, 255), phone.slice(0, 255), email.slice(0, 254)]);
     const [[row]] = await connection.query('SELECT CAST(LAST_INSERT_ID() AS CHAR) AS id');
     return row.id;
   },

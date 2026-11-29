@@ -106,6 +106,11 @@ const buildPersonalCustomersController = ({ customers, quotes,
   };
   const scope = req => ({ shopId: req.customerSession.shopId, customerId: req.customerSession.customerId });
   return {
+    getProfile: endpoint(async req => {
+      if (Object.keys(req.query || {}).some(key => key !== "shopId")) throw new DomainError(400, "CUSTOMER_REQUEST_INVALID", "Invalid customer request");
+      const { id, shopId, name, contactPhone } = await service(req).getProfile(scope(req));
+      return { id, shopId, name, contactPhone };
+    }),
     listAddresses: endpoint(req => service(req).listAddresses(scope(req))),
     saveAddress: endpoint(req => service(req).saveAddress({ ...scope(req), addressId: req.params.addressId || null,
       ...bodyFields(req, ["addressResolutionToken", "complement", "instructions", "makeDefault"]) })),

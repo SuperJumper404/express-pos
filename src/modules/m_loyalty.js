@@ -277,6 +277,11 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
     lookup: ({ shopId, audience, ...input }) => transaction({ shopId }, async connection => {
       const lookup = normalizeLoyaltyLookup(input);
       if (lookup.kind === 'qr') return view(await memberFor({ shopId, qr: lookup.value, connection }), connection, audience);
+      if (lookup.kind === 'phone' && audience === 'staff' && customerPhone) {
+        const profile = await customerPhone.resolve({ shopId, phone: lookup.value, connection });
+        if (profile.status !== 'resolved') throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Multiple profiles match this contact');
+        return view(await memberFor({ shopId, customerId: profile.customer.id, connection }), connection, audience);
+      }
       const matches = await repository.lookupMembers({ shopId, ...lookup, connection });
       if (!matches.length) throw missing();
       if (matches.length > 1) throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Multiple memberships match this contact');
