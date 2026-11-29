@@ -258,7 +258,9 @@ const buildPendingStripeOrderSync = ({
 const buildDetailOrderController = ({ archived = false, findIdentity = findLegacyReadIdentity,
   readDetails = archived ? mDetailArchivedOrder : mDetailOrder,
   syncPendingStripeOrder = buildPendingStripeOrderSync(),
-  customerPhone = require('../modules/m_customerPhone').buildCustomerPhoneService() } = {}) => async (req, res) => {
+  customerPhone = require('../modules/m_customerPhone').buildCustomerPhoneService(),
+  readDelivery = require('../modules/m_deliveryOrders').resolveDeliveryOrder,
+  addressViews = require('../services/deliveryAddressViews').buildDeliveryAddressViews() } = {}) => async (req, res) => {
   const id = req.params.id;
   try {
     const identity = await findIdentity({ id, shopId: req.shopid, ...(archived && { archived: true }) });
@@ -277,18 +279,35 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
       rows = await readDetails(id, req.shopid);
     }
     const account = req.currentUser;
+    const shopId = Number(req.shopid);
+    const sameShop = String(identity.shopid) === String(req.shopid) && rows.every(row => String(row.shopid) === String(req.shopid));
     const permissions = account && require('../helpers/staffPermissions').parseModulePermissions(account.module_permissions, account.access);
     const profileAllowed = req.sessionSubject === 'staff' && account && Number(account.status) === 1
       && String(account.id) === String(req.id) && String(account.shopid) === String(req.shopid)
       && [0, 1, 4, 5].includes(Number(account.access))
       && (Number(account.access) === 0 || (permissions || []).some(key => ['orders', 'cashregister'].includes(key)))
-      && String(identity.shopid) === String(req.shopid) && rows.every(row => String(row.shopid) === String(req.shopid));
+      && sameShop;
     const first = rows[0];
-    const clientProfile = profileAllowed && first.customer_profile_id
-      ? await customerPhone.getSummary({ shopId: Number(req.shopid), customerId: String(first.customer_profile_id) }) : null;
-    const response = rows.map(row => {
+    const profileRead = profileAllowed && (first.customer_profile_id
+      ? customerPhone.getSummary({ shopId, customerId: String(first.customer_profile_id) })
+      : first.phone && customerPhone.findExisting({ shopId, phone: first.phone }));
+    const readDestination = async () => {
+      if (!sameShop || !trustedDeliveryStaff(req) || first.delivery_id == null) return null;
+      const context = await readDelivery({ shopId, deliveryId: String(first.delivery_id) });
+      const stored = context?.delivery?.address_snapshot;
+      if (!stored) return null;
+      const { addressSnapshot } = await addressViews.hydrate({ shopId, addressSnapshot: typeof stored === 'string' ? JSON.parse(stored) : stored });
+      const fields = ['street', 'postalCode', 'city', 'complement', 'building', 'floor', 'intercom', 'instructions'];
+      const destination = Object.fromEntries(fields.filter(key => typeof addressSnapshot?.[key] === 'string' && addressSnapshot[key].trim())
+        .map(key => [key, addressSnapshot[key]]));
+      if (addressSnapshot?.provider === 'google_places' && destination.street) destination.provider = 'google_places';
+      return destination;
+    };
+    const [clientProfile, deliveryAddress] = await Promise.all([profileRead, readDestination()]);
+    const response = rows.map((row, index) => {
       const result = req.sessionSubject === "service_point" ? serializePublicOrder(row) : withoutInternalCustomerProfile(row);
       if (clientProfile) result.clientProfile = clientProfile;
+      if (index === 0 && deliveryAddress) result.deliveryAddress = deliveryAddress;
       return result;
     });
     return success(res, "Détail de la commande récupéré.", null, response);

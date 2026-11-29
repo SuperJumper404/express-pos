@@ -55,6 +55,21 @@ test('a unique local, global verified or member phone reuses its same-shop profi
     assert.equal(f.calls.some(c => c[0] === 'create'), false);
   }
 });
+test('order detail phone lookup reads only existing unambiguous profiles in the shop', async () => {
+  const f = fixture({ customers: [customer('1'), customer('2', { shopid: 8 })],
+    members: [{ id: 'card', shopid: 7, customer_id: '1', balance: 42, reserved: 4 }] });
+  const before = structuredClone(f.data);
+  const match = await f.service.findExisting({ shopId: 7, phone: '+33 6 12 34 56 78' });
+  assert.equal(match.customer.id, '1');
+  assert.equal(match.loyalty.available, 38);
+  assert.equal(await f.service.findExisting({ shopId: 7, phone: '0612345600' }), null);
+  assert.equal(await f.service.findExisting({ shopId: 7, phone: '0612' }), null);
+  assert.deepEqual(f.data, before);
+  f.data.customers.push(customer('3'));
+  assert.equal(await f.service.findExisting({ shopId: 7, phone: '0612345678' }), null);
+  assert.deepEqual(f.calls.map(([call]) => call), ['transaction', 'sources', 'transaction', 'sources', 'transaction', 'sources']);
+  assert(f.calls.filter(([call]) => call === 'sources').every(([, scope]) => scope.readOnly));
+});
 test('historic phone identification and later checkout fill the same customer fiche', async () => {
   const f = fixture();
   f.repository.findPreviousName = async () => 'Ancien client';
