@@ -100,6 +100,8 @@ const buildOrderCollectionDiscountFields = (order = {}, discount = {}) => {
   };
 };
 
+const { isMolliePayment, assertMollieOrderSettled } = require("../helpers/mollieOrderPayment");
+
 const hasPendingStripePayment = (order = {}) =>
   order.payment_provider === "stripe" &&
   order.payment_status === "requires_payment" &&
@@ -135,6 +137,7 @@ const buildPendingStripeArchiveSync = ({
   markStripeOrderPayAtCounter: commitPayAtCounter = markStripeOrderPayAtCounter,
   findOrderById = mFindOrderById,
 } = {}) => async (order) => {
+  assertMollieOrderSettled(order);
   if (!shouldCancelPendingStripePayment(order)) {
     if (order.payment_provider === "stripe" && order.payment_status !== "paid") {
       throw new Error("Commande Stripe annulee ou echouee non encaissable");
@@ -514,6 +517,10 @@ exports.collectOrderPayment = async (req, res) => {
       return custom(res, 404, "Commande introuvable.", null, null);
     }
 
+    assertMollieOrderSettled(orders[0]);
+    if (isMolliePayment(orders[0])) {
+      throw new DomainError(409, "MOLLIE_PAYMENT_ALREADY_HANDLED", "Cette commande est gérée par son paiement Mollie.");
+    }
     deliveryOrder = orders[0].delivery_id != null || orders[0].fulfillment_type === "delivery";
     if (deliveryOrder) requireDeliveryStaff(req, true);
     const result = deliveryOrder ? await collectDeliveryOrderPayment({
@@ -587,7 +594,7 @@ const buildArchiveOrderController = ({
       if (error instanceof DomainError) return custom(res, error.status, error.message, null, { code: error.code });
       return failed(res, "Impossible d'archiver la commande payee sur le terminal.");
     }
-    if (error instanceof DomainError && error.code === "STRIPE_PAYMENT_NOT_SETTLED") {
+    if (error instanceof DomainError && ["STRIPE_PAYMENT_NOT_SETTLED", "MOLLIE_PAYMENT_NOT_SETTLED"].includes(error.code)) {
       return custom(res, error.status, error.message, null, { code: error.code });
     }
     if (String(error.message || "").includes("Moyen de paiement requis")) {

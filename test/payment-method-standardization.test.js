@@ -27,4 +27,11 @@ assert.deepStrictEqual(CANONICAL_PAYMENT_METHODS, [
   "Ticket restaurant",
 ]);
 
+assert.strictEqual(normalizePaymentMethod("Apple Pay", "mollie"), "Mollie");
+assert.strictEqual(normalizePaymentMethod("Mollie"), "Mollie");
+const { buildCashReconciliation } = require("../src/helpers/cashReconciliation");
+assert.strictEqual(buildCashReconciliation({ payments_summary: [
+  { payment: "TPE Mollie", total: 10 }, { payment: "Mollie", total: 20 },
+] }).expected_card_cents, 1000);
+
 console.log("payment method standardization tests passed");

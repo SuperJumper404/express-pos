@@ -18,6 +18,7 @@ const normalizePaymentMethod = (payment, provider) => {
   const paymentKey = foldPaymentText(payment);
   const providerKey = foldPaymentText(provider);
 
+  if (providerKey === "mollie_terminal" || paymentKey.includes("tpe mollie")) return "TPE Mollie";
   if (
     providerKey.includes("stripe terminal")
     || providerKey.includes("stripe_terminal")
@@ -27,6 +28,7 @@ const normalizePaymentMethod = (payment, provider) => {
   ) {
     return "TPE Stripe";
   }
+  if (providerKey === "mollie" || paymentKey === "mollie") return "Mollie";
   if (providerKey.includes("stripe") || paymentKey.includes("stripe")) {
     return "Stripe";
   }

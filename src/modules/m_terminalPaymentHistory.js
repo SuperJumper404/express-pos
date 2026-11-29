@@ -65,13 +65,19 @@ const historyPaymentProjection = `SELECT p.*, cashier.username AS cashier_name, 
 const archiveProjection = `SELECT a.*, CAST(a.delivery_id AS CHAR) AS delivery_id,
   CAST(a.customer_account_id AS CHAR) AS customer_account_id, sp.name AS service_point_name,
   sp.name AS username,
-  CASE WHEN a.payment_provider = 'stripe_terminal' AND terminal_payment.status = 'succeeded'
+  CASE WHEN a.payment_provider IN ('stripe_terminal','mollie_terminal') AND terminal_payment.status = 'succeeded'
     THEN ROUND(a.subtotal * 100) ELSE NULL END AS stripe_terminal_amount_cents,
-  CASE WHEN a.payment_provider = 'stripe_terminal' AND terminal_payment.status = 'succeeded'
+  CASE WHEN a.payment_provider IN ('stripe_terminal','mollie_terminal') AND terminal_payment.status = 'succeeded'
     THEN terminal_payment.stripe_charge_id ELSE NULL END AS stripe_terminal_charge_id,
-  CASE WHEN a.payment_provider = 'stripe_terminal' AND terminal_payment.status = 'succeeded'
+  CASE WHEN a.payment_provider IN ('stripe_terminal','mollie_terminal') AND terminal_payment.status = 'succeeded'
     THEN terminal_payment.card_receipt_details ELSE NULL END AS stripe_terminal_card_receipt_details,
-  terminal_payment.reader_label AS terminal_reader_label
+  terminal_payment.mollie_payment_id AS provider_payment_id, terminal_payment.mollie_terminal_id AS provider_terminal_id,
+  terminal_payment.reader_label AS terminal_reader_label,
+  COALESCE(
+    (SELECT original.order_id FROM stripe_terminal_payment_orders original WHERE original.shopid=a.shopid
+       AND original.mollie_archive_id=a.id),
+    (SELECT attempt.order_id FROM mollie_qr_attempts attempt WHERE attempt.shop_id=a.shopid AND attempt.archive_id=a.id)
+  ) AS payment_order_id
   FROM archives a ${archiveJoins}
   LEFT JOIN stripe_terminal_payments terminal_payment ON terminal_payment.id = a.stripe_terminal_payment_id
     AND terminal_payment.shopid = a.shopid`;

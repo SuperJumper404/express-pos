@@ -22,7 +22,7 @@ const buildCashReconciliation = (snapshot, declaration) => {
   const expectedCash = cash
     ? Number(cash.register_cash_sales_cents || 0) + Number(cash.received_cents || 0) - Number(cash.cash_refunded_by_register_cents || 0)
     : totals['Espèces'] || 0;
-  const expectedCard = (totals['Carte bancaire'] || 0) + (totals['TPE Stripe'] || 0);
+  const expectedCard = (totals['Carte bancaire'] || 0) + (totals['TPE Stripe'] || 0) + (totals['TPE Mollie'] || 0);
   return {
     expected_cash_cents: expectedCash, expected_card_cents: expectedCard,
     declared_cash_cents: declared ? declared.declared_cash_cents : null,

@@ -26,6 +26,7 @@ const isCashRegisterOrderDueAndArchivable = (order = {}) => {
     return isTemporaryCounterPayment(order);
   }
   if (order.payment_status !== PAYMENT_STATUSES.REQUIRES_PAYMENT) return false;
+  if (["mollie", "mollie_terminal"].includes(order.payment_provider)) return false;
   return !(order.payment_provider === "stripe"
     && order.stock_reservation_status === "released");
 };
@@ -34,6 +35,7 @@ const CASH_REGISTER_DUE_AND_ARCHIVABLE_SQL = `(
   orders.payment_status = 'unpaid'
   OR (
     orders.payment_status = 'requires_payment'
+    AND COALESCE(orders.payment_provider, '') NOT IN ('mollie', 'mollie_terminal')
     AND NOT (
       COALESCE(orders.payment_provider, '') = 'stripe'
       AND COALESCE(stock_reservations.stock_reservation_status, '') = 'released'
@@ -110,13 +112,15 @@ const buildCashRegisterArchiveFields = ({ order = {}, paymentMethod } = {}) => {
     if (order.payment_status !== PAYMENT_STATUSES.PAID) {
       throw new DomainError(409, "TERMINAL_PAYMENT_NOT_SETTLED", "Le paiement terminal ne peut pas etre archive.");
     }
+    const mollie = order.payment_provider === "mollie_terminal";
+    const terminalLabel = mollie ? "Carte bancaire - TPE Mollie" : TERMINAL_PAYMENT_METHOD;
     return {
-      payment: TERMINAL_PAYMENT_METHOD,
+      payment: terminalLabel,
       payment_status: PAYMENT_STATUSES.PAID,
-      payment_provider: "stripe_terminal",
+      payment_provider: mollie ? "mollie_terminal" : "stripe_terminal",
       stripe_payment_intent_id: order.stripe_payment_intent_id || null,
       stripe_terminal_payment_id: order.stripe_terminal_payment_id,
-      used_payment_method: TERMINAL_PAYMENT_METHOD,
+      used_payment_method: terminalLabel,
     };
   }
 
@@ -128,8 +132,10 @@ const buildCashRegisterArchiveFields = ({ order = {}, paymentMethod } = {}) => {
   }
 
   if (isPaymentAlreadyCollected(order)) {
+    const payment = order.payment_provider === "mollie" ? order.payment || "Mollie"
+      : normalizePaymentMethod(order.payment, order.payment_provider) || "Carte bancaire";
     return {
-      payment: normalizePaymentMethod(order.payment, order.payment_provider) || "Carte bancaire",
+      payment,
       payment_status: PAYMENT_STATUSES.PAID,
       payment_provider: order.payment_provider || null,
       stripe_payment_intent_id: order.stripe_payment_intent_id || null,

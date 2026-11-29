@@ -1,0 +1,139 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
+const { encryptCredentials } = require("../src/services/mollieOAuth");
+const { buildMollieApi } = require("../src/services/mollieApi");
+const { getActivePaymentProvider, ensurePaymentProvider, buildProviderSwitcher } = require("../src/modules/m_paymentProvider");
+
+test("existing shops use Stripe unless an explicit provider is selected", async () => {
+  let current;
+  const db = { execute: async (_sql, params) => {
+    assert.deepEqual(params, [7]);
+    return [[{ active_payment_provider: current }]];
+  } };
+  assert.equal(await getActivePaymentProvider(7, db), "stripe");
+  await ensurePaymentProvider(7, "stripe", db);
+  current = "mollie";
+  await ensurePaymentProvider(7, "mollie", db);
+  await assert.rejects(() => ensurePaymentProvider(7, "stripe", db), { code: "PAYMENT_PROVIDER_CHANGED" });
+});
+
+test("an activation with unavailable target terminals leaves the previous provider running", async () => {
+  const saved = [];
+  let coverage = false;
+  const switchProvider = buildProviderSwitcher({
+    load: async () => ({ activeProvider: "stripe", mollie: { organizationId: "org_t", profileId: "pfl_a" } }),
+    checkMollie: async () => {},
+    apply: async (change) => {
+      if (!coverage) return false;
+      saved.push(change.provider);
+      return true;
+    },
+  });
+  await assert.rejects(() => switchProvider(7, "mollie"), { code: "PAYMENT_TERMINALS_NOT_READY" });
+  assert.deepEqual(saved, []);
+  assert.equal(await switchProvider(7, "stripe"), "stripe");
+  coverage = true;
+  assert.equal(await switchProvider(7, "mollie"), "mollie");
+  assert.deepEqual(saved, ["mollie"]);
+});
+
+test("refreshes a shop's OAuth token under lock and sends testmode only for its request", async () => {
+  const config = { encryptionKey: createHash("sha256").update("test").digest(), clientId: "app_demo", clientSecret: "fixture", testMode: true };
+  const now = 900000;
+  let row = {
+    organization_id: "org_t",
+    profile_id: "pfl_a",
+    encrypted_tokens: encryptCredentials(config, { accessToken: "old", refreshToken: "refresh", expiresAt: now - 1 }, 7, "org_t"),
+  };
+  let locks = 0;
+  const fakeDb = { execute: async (sql, params) => {
+    if (/SELECT/.test(sql)) {
+      if (/FOR UPDATE/.test(sql)) locks++;
+      assert.deepEqual(params, [7]);
+      return [[{ ...row }]];
+    }
+    assert.match(sql, /UPDATE mollie_connections/);
+    assert.deepEqual(params.slice(1), [7, "org_t"]);
+    row.encrypted_tokens = params[0];
+    return [{ affectedRows: 1 }];
+  } };
+  const calls = [];
+  const api = buildMollieApi({
+    db: fakeDb,
+    transaction: async (work) => work(fakeDb),
+    getConfig: () => config,
+    now: () => now,
+    fetcher: async (url, options) => {
+      calls.push({ url: String(url), options });
+      return { ok: true, json: async () => String(url).endsWith("/tokens")
+        ? { access_token: "new", refresh_token: "rotated", expires_in: 3600 }
+        : { id: "tr_q" } };
+    },
+  });
+  assert.deepEqual(await api.getMollieConnection(7), { organizationId: "org_t", profileId: "pfl_a", testMode: true });
+  assert.equal(locks, 0);
+  const payment = await api.requestMollie(7, "/v2/payments", { method: "POST", body: { profileId: "pfl_a" }, testMode: true, idempotencyKey: "stable" });
+  assert.equal(payment.id, "tr_q");
+  assert.equal(locks, 1);
+  assert.equal(calls[0].options.body.get("refresh_token"), "refresh");
+  assert.equal(calls[1].options.headers.Authorization, "Bearer new");
+  assert.equal(calls[1].options.headers["Idempotency-Key"], "stable");
+  assert.deepEqual(JSON.parse(calls[1].options.body), { profileId: "pfl_a", testmode: true });
+  await api.requestMollie(7, "/v2/payments/tr_q", { testMode: true });
+  assert.match(calls[2].url, /testmode=true$/);
+  assert.equal(locks, 1);
+  await assert.rejects(() => api.requestMollie(7, "https://not-mollie.example/v2/payments"), /Mollie API path/);
+});
+
+test("activates Mollie only with a verified profile, card payments and all required grants", async () => {
+  const { buildPaymentProviderController } = require("../src/controllers/c_paymentProvider");
+  const grantIds = ["payments.read", "payments.write", "sessions.read", "sessions.write",
+    "terminals.read", "terminals.write", "refunds.read", "refunds.write"];
+  let haveRefunds = false;
+  let payoutsReady = false;
+  const changes = [];
+  const requests = [];
+  const controller = buildPaymentProviderController({
+    getSettings: async () => ({
+      activeProvider: "stripe",
+      mollie: { organizationId: "org_demo", profileId: "pfl_demo" },
+    }),
+    getMollieConfig: () => ({ checkoutConfigured: true, testMode: false }),
+    mollie: async (shopId, path, options) => {
+      assert.equal(shopId, 7);
+      assert.equal(options.organizationId, "org_demo");
+      requests.push(path);
+      if (path === "/v2/permissions") {
+        return { _embedded: { permissions: grantIds.map((id) => ({
+          id, granted: id !== "refunds.write" || haveRefunds,
+        })) } };
+      }
+      if (path === "/v2/profiles/pfl_demo") return { id: "pfl_demo", status: "verified" };
+      if (path === "/v2/methods") {
+        assert.equal(options.query.profileId, "pfl_demo");
+        return { _embedded: { methods: [{ id: "creditcard" }] } };
+      }
+      if (path === "/v2/onboarding/me") return { canReceivePayments: true, canReceiveSettlements: payoutsReady };
+      assert.fail(path);
+    },
+    apply: async ({ provider, testMode }) => {
+      changes.push({ provider, testMode });
+      return true;
+    },
+  });
+  const activate = () => controller.change({ shopid: 7, body: { provider: "mollie" } }, {
+    status(status) { return { json: (value) => ({ status, value }) }; },
+  });
+  const missingGrant = await activate();
+  assert.equal(missingGrant.status, 409);
+  assert.equal(missingGrant.value.data.code, "MOLLIE_REAUTHORIZE");
+  haveRefunds = true;
+  const missingPayouts = await activate();
+  assert.equal(missingPayouts.value.data.code, "MOLLIE_PROFILE_NOT_READY");
+  assert.deepEqual(changes, []);
+  payoutsReady = true;
+  assert.deepEqual((await activate()).value.data, { activeProvider: "mollie" });
+  assert.deepEqual(changes, [{ provider: "mollie", testMode: false }]);
+  assert.equal(requests.length, 12);
+});

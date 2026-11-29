@@ -114,7 +114,7 @@ const repository = {
       CASE WHEN r.id IS NULL THEN u.terminal_requested_at END AS terminalRequestedAt,
       r.label AS terminalLabel,
       (SELECT COUNT(*) FROM deliveries d WHERE d.shopid = u.shopid AND d.courier_id = u.id AND d.delivery_status IN ('assigned','in_transit','issue')) AS missionCount
-      FROM users u LEFT JOIN stripe_terminal_readers r ON r.shopid=u.shopid AND r.active_assigned_user_id=u.id
+      FROM users u LEFT JOIN stripe_terminal_readers r ON r.shopid=u.shopid AND r.active_assigned_user_id=u.id AND r.provider='stripe'
       WHERE u.shopid = ? AND u.access = 6 ORDER BY u.id`, [shopId]),
   listFinancialHolders: ({ shopId, connection }) => query(connection,
     `SELECT u.id,u.username,u.status,(u.access=6) AS currentCourier FROM users u WHERE u.shopid=? AND

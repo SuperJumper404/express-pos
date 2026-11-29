@@ -107,6 +107,10 @@ const resolveCheckoutPaymentState = (paymentMode) => {
   const comparablePaymentMode = normalizedPaymentMode.toLowerCase();
   if (comparablePaymentMode === 'loyalty_zero_total') return { payment: 'Récompense fidélité', payment_status: 'paid', payment_provider: 'loyalty' };
 
+  if (comparablePaymentMode === "mollie") {
+    return { payment: "Mollie", payment_status: "requires_payment", payment_provider: "mollie" };
+  }
+
   if (comparablePaymentMode === "stripe") {
     return {
       payment: "Stripe",
@@ -115,11 +119,12 @@ const resolveCheckoutPaymentState = (paymentMode) => {
     };
   }
 
-  if (comparablePaymentMode === "stripe_terminal_kiosk") {
+  if (["stripe_terminal_kiosk", "mollie_terminal_kiosk"].includes(comparablePaymentMode)) {
+    const mollie = comparablePaymentMode === "mollie_terminal_kiosk";
     return {
-      payment: "Carte bancaire - TPE Stripe",
+      payment: mollie ? "Carte bancaire - TPE Mollie" : "Carte bancaire - TPE Stripe",
       payment_status: "requires_payment",
-      payment_provider: "stripe_terminal",
+      payment_provider: mollie ? "mollie_terminal" : "stripe_terminal",
     };
   }
 
@@ -451,6 +456,10 @@ const sqlRepository = {
        AND reservations.expires_at <= ?
        AND NOT (
          COALESCE(orders.payment_provider, '') = 'stripe'
+         AND COALESCE(orders.payment_status, '') = 'requires_payment'
+       )
+       AND NOT (
+         COALESCE(orders.payment_provider, '') IN ('mollie', 'mollie_terminal')
          AND COALESCE(orders.payment_status, '') = 'requires_payment'
        )
        AND NOT (
@@ -888,13 +897,23 @@ const buildCheckoutModule = ({
 
   const createCheckout = async (input) => {
     const checkout = validateCheckoutInput(input);
+    if (checkout.paymentMode.toLowerCase() === "mollie_terminal_kiosk" && (input.mollieTerminalCheckout !== true ||
+      checkout.sessionSubject !== "service_point" || checkout.orderSource !== "borne" || checkout.fulfillmentType === "delivery")) {
+      throw invalidRequest("payment_mode");
+    }
+    if (checkout.paymentMode.toLowerCase() === 'mollie' && (typeof input.reserveMollieAttempt !== 'function'
+      || checkout.sessionSubject !== 'service_point' || checkout.orderSource !== 'table_qr' || checkout.fulfillmentType === 'delivery')) {
+      throw invalidRequest('payment_mode');
+    }
     const payloadHash = canonicalPayloadHash(checkout);
     const isDelivery = checkout.fulfillmentType === "delivery";
     const deliveryReplay = connection => deliveryOrders.findCheckoutReplay({
       shopId: checkout.shopId, token: checkout.clientOrderToken, requestHash: payloadHash, connection,
     });
     const transactionWork = async (connection) => {
-      if (checkout.loyaltyMemberId) await queryResult(connection, 'SELECT id FROM shop WHERE id=? FOR UPDATE', [checkout.shopId]);
+      const qrOnline = !isDelivery && checkout.sessionSubject === 'service_point' && checkout.orderSource === 'table_qr'
+        && ['stripe', 'mollie'].includes(checkout.paymentMode.toLowerCase()) && repository === sqlRepository;
+      if (qrOnline || checkout.loyaltyMemberId) await queryResult(connection, 'SELECT id FROM shop WHERE id=? FOR UPDATE', [checkout.shopId]);
       if (isDelivery) {
         await queryResult(connection, "SELECT id FROM shop WHERE id=? FOR UPDATE", [checkout.shopId]);
         if (checkout.paymentMode.toLowerCase().startsWith(COUNTER_PAY_BEFORE_PREFIX)) {
@@ -926,6 +945,14 @@ const buildCheckoutModule = ({
         return replayResult(existing);
       }
 
+      if (qrOnline) {
+        await require('./m_paymentProvider').ensurePaymentProvider(checkout.shopId, checkout.paymentMode.toLowerCase(), connection);
+      }
+
+      if (repository === sqlRepository && ["stripe_terminal_kiosk", "mollie_terminal_kiosk"].includes(checkout.paymentMode)) {
+        const provider = checkout.paymentMode === "mollie_terminal_kiosk" ? "mollie" : "stripe";
+        await require("./m_paymentProvider").ensurePaymentProvider(checkout.shopId, provider, connection);
+      }
       if (checkout.verifiedCustomer && isDelivery) {
         await queryResult(connection, "SELECT id FROM shop WHERE id=? FOR SHARE", [checkout.shopId]);
         const [owner] = await queryResult(connection, "SELECT CAST(id AS CHAR) AS id FROM customers WHERE shopid=? AND id=? FOR SHARE",
@@ -941,7 +968,7 @@ const buildCheckoutModule = ({
         const web = checkout.sessionSubject === "service_point" && checkout.orderSource === "web" && point && point.type === "click_collect" && Number(point.is_active) === 1;
         if ((!staff && !web) || (!staff && checkout.discountType !== "none")
           || (!staff && resolveCheckoutPaymentState(checkout.paymentMode).payment_status === "paid")
-          || checkout.paymentMode === "stripe_terminal_kiosk") throw new DomainError(403, "DELIVERY_FORBIDDEN", "Delivery checkout is not authorized");
+          || ["stripe_terminal_kiosk", "mollie_terminal_kiosk"].includes(checkout.paymentMode)) throw new DomainError(403, "DELIVERY_FORBIDDEN", "Delivery checkout is not authorized");
         deliveryActor = { subject: checkout.sessionSubject, id: checkout.actorId || checkout.servicePointId, shopId: checkout.shopId, access: actor && actor.access };
         deliveryPricing = await quoteDeliveryOrder({ checkout, connection, deliveryQuotes, allowFeeOverride: Boolean(staff), quoteItems: quoteOrderItems });
       }
@@ -994,7 +1021,7 @@ const buildCheckoutModule = ({
       const timestampDate = now();
       const timestamp = formatDate(timestampDate);
       const paymentState = resolveCheckoutPaymentState(checkout.paymentMode);
-      const pendingExternalPayment = ["stripe", "stripe_terminal"].includes(paymentState.payment_provider);
+      const pendingExternalPayment = ["stripe", "mollie", "stripe_terminal", "mollie_terminal"].includes(paymentState.payment_provider);
       const actor = checkout.actorId && typeof repository.findUserById === "function"
         ? await repository.findUserById({
           userId: checkout.actorId,
@@ -1224,8 +1251,11 @@ const buildCheckoutModule = ({
         }
         total = applied.totalCents / 100;
       }
+      if (paymentState.payment_provider === 'mollie') {
+        await input.reserveMollieAttempt({ connection, checkout, orderId, total });
+      }
       if (checkout.paymentMode === 'loyalty_zero_total' && total !== 0) throw invalidRequest('loyalty_zero_total');
-      if (checkout.loyaltyMemberId && checkout.paymentMode === 'stripe_terminal_kiosk' && cents(total) < 50) {
+      if (checkout.loyaltyMemberId && ['stripe_terminal_kiosk', 'mollie_terminal_kiosk'].includes(checkout.paymentMode) && cents(total) < 50) {
         throw new DomainError(409, 'LOYALTY_COUNTER_PAYMENT_REQUIRED', 'Use counter payment for this amount');
       }
       if (loyalty && paymentState.payment_status === 'paid') await loyalty.settlePaidOrder({ connection,

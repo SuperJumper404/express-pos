@@ -139,10 +139,13 @@ const buildCashClosureSnapshot = ({
     if (first && (!bounds.opened_at || timestampSortKey(first) < timestampSortKey(bounds.opened_at))) bounds.opened_at = first;
   }
   const payments = buildPaymentSummary(periodOrders);
-  if (standalone.count) {
-    let terminal = payments.find(row => row.payment === 'TPE Stripe');
-    if (!terminal) { terminal = { payment: 'TPE Stripe', orders_count: 0, total: 0 }; payments.push(terminal); }
-    terminal.total = roundMoney(terminal.total + standalone.total);
+  for (const provider of ['stripe', 'mollie']) {
+    const summary = standalonePaymentSummary((standalonePayments || []).filter(row => (row.provider || 'stripe') === provider));
+    if (!summary.count) continue;
+    const label = provider === 'mollie' ? 'TPE Mollie' : 'TPE Stripe';
+    let terminal = payments.find(row => row.payment === label);
+    if (!terminal) { terminal = { payment: label, orders_count: 0, total: 0 }; payments.push(terminal); }
+    terminal.total = roundMoney(terminal.total + summary.total);
   }
 
   return {

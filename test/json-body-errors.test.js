@@ -27,6 +27,7 @@ const loadApp = (mode, logs) => {
     "./src/helpers/waitForDatabase": { waitForDatabase: () => new Promise(() => {}) },
     "./src/services/stripePaymentMaintenance": { buildNonOverlappingRunner: () => () => {}, runStripePaymentMaintenance: () => {} },
     "./src/routers/r_stripe": { routers: routes, webhookRouter },
+    "./src/routers/r_mollieTerminal": { routers: express.Router(), webhookRouter: express.Router() },
   };
   vm.runInNewContext(fs.readFileSync(indexPath, "utf8"), {
     require: (name) => {

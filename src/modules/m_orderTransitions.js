@@ -1,5 +1,6 @@
 const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
+const { isMolliePayment, assertMollieOrderSettled } = require("../helpers/mollieOrderPayment");
 const { ORDER_STATUSES } = require("../helpers/orderStatus");
 const { isStaffAccess } = require("../helpers/staffAccess");
 const { withTransaction } = require("../helpers/withTransaction");
@@ -82,6 +83,10 @@ const buildOrderTransitionModule = ({
       }
       if (order.delivery_id != null && Number(nextStatus) === ORDER_STATUSES.CANCELED) {
         throw new DomainError(409, "DELIVERY_TRANSITION_NOT_ALLOWED", "Delivery cancellation requires its explicit commercial workflow");
+      }
+      assertMollieOrderSettled(order);
+      if (Number(nextStatus) === ORDER_STATUSES.CANCELED && isMolliePayment(order) && order.payment_status === "paid") {
+        throw new DomainError(409, "MOLLIE_REFUND_REQUIRED", "Cette commande doit être remboursée depuis SmartEat.");
       }
       assertOrderStatusTransition(order, nextStatus);
       if (Number(nextStatus) === ORDER_STATUSES.CANCELED) assertTerminalOrderCanBeDiscarded(order);

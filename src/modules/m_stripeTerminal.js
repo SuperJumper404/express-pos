@@ -25,10 +25,16 @@ const first = (rows) => rows[0] || null;
 const activePaymentStatus = (payment) => ["creating", "processing"].includes(payment.status);
 const staleCreatingPaymentSeconds = 120;
 
-const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = null }) => {
+const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = null, provider = "stripe" }) => {
   if (!connection || typeof connection.query !== "function") {
     throw new Error("A database connection is required");
   }
+  if (!["stripe", "mollie"].includes(provider)) throw new Error("Invalid terminal provider");
+  const mollie = provider === "mollie";
+  const paymentIdColumn = mollie ? "mollie_payment_id" : "stripe_payment_intent_id";
+  const refundIdColumn = mollie ? "mollie_refund_id" : "stripe_refund_id";
+  const orderProvider = mollie ? "mollie_terminal" : "stripe_terminal";
+  const paymentLabel = mollie ? "Carte bancaire - TPE Mollie" : "Carte bancaire - TPE Stripe";
   const query = (sql, params) => queryWith(connection, sql, params);
   const loyaltyConnection = { query: async (sql, values) => [await query(sql, values)] };
 
@@ -47,7 +53,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
         if (reusable) return null;
         throw new Error("Terminal payment lock unavailable");
       }
-      const store = buildStripeTerminalModule({ connection: dedicated, lockContext: context, loyalty });
+      const store = buildStripeTerminalModule({ connection: dedicated, lockContext: context, loyalty, provider });
       store.withTransaction = async (transactionWork) => {
         try {
           await dedicated.beginTransaction();
@@ -115,7 +121,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
         throw error;
       }
       return await work({
-        terminalStore: buildStripeTerminalModule({ connection: dedicated, loyalty }),
+        terminalStore: buildStripeTerminalModule({ connection: dedicated, loyalty, provider }),
         staffStore: {
           findUserByIdAndShop: async ({ id, shopId: userShopId }) => first(await queryWith(
             dedicated,
@@ -175,7 +181,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     requireShopId(shopId);
     return query(
       `SELECT r.* FROM stripe_terminal_readers r
-       WHERE r.shopid = ? ORDER BY r.id`,
+       WHERE r.provider = '${provider}' AND r.shopid = ? ORDER BY r.id`,
       [shopId],
     );
   };
@@ -184,7 +190,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     requireShopId(shopId);
     return first(await query(
       `SELECT r.* FROM stripe_terminal_readers r
-       WHERE r.shopid = ? AND r.id = ? LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
+       WHERE r.provider = '${provider}' AND r.shopid = ? AND r.id = ? LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [shopId, readerId],
     ));
   };
@@ -194,7 +200,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     return first(await query(
       `SELECT r.* FROM stripe_terminal_readers r
        JOIN users u ON u.id = r.assigned_user_id AND u.shopid = r.shopid
-       WHERE r.shopid = ? AND r.assigned_user_id = ?
+       WHERE r.provider = '${provider}' AND r.shopid = ? AND r.assigned_user_id = ?
          AND r.is_active = 1 AND u.status = 1
        LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [shopId, userId],
@@ -207,7 +213,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
       `SELECT r.* FROM stripe_terminal_readers r
        JOIN service_points sp ON sp.id = r.assigned_service_point_id
          AND sp.shopid = r.shopid
-       WHERE r.shopid = ? AND r.assigned_service_point_id = ?
+       WHERE r.provider = '${provider}' AND r.shopid = ? AND r.assigned_service_point_id = ?
          AND r.is_active = 1 AND sp.is_active = 1 AND sp.type = 'kiosk'
        LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [shopId, servicePointId],
@@ -246,7 +252,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     if (!updates.length) throw new Error("No reader fields to update");
     return query(
       `UPDATE stripe_terminal_readers SET ${updates.join(", ")}
-       WHERE shopid = ? AND id = ?`,
+       WHERE shopid = ? AND id = ? AND provider = '${provider}'`,
       [...params, shopId, readerId],
     );
   };
@@ -256,7 +262,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     await query(
       `UPDATE stripe_terminal_payments
        SET status = 'failed', failure_code = ?, failure_message = ?
-       WHERE shopid = ? AND terminal_reader_id = ?
+       WHERE provider = 'stripe' AND shopid = ? AND terminal_reader_id = ?
          AND status = 'creating' AND stripe_payment_intent_id IS NULL
          AND payment_kind = 'order'
          AND created_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`,
@@ -270,7 +276,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     );
     return first(await query(
       `SELECT p.* FROM stripe_terminal_payments p
-       WHERE p.shopid = ? AND p.terminal_reader_id = ?
+       WHERE p.provider = '${provider}' AND p.shopid = ? AND p.terminal_reader_id = ?
          AND p.status IN ('creating', 'processing')
        LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [shopId, readerId],
@@ -289,7 +295,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
        SELECT r.shopid, r.id, r.label, u.id, ?, ?, ?, ?, ?, ?, ?, 'creating'
        FROM stripe_terminal_readers r
        JOIN users u ON u.id = r.assigned_user_id AND u.shopid = r.shopid
-       WHERE r.shopid = ? AND r.id = ? AND r.assigned_user_id = ?
+       WHERE r.provider = '${provider}' AND r.shopid = ? AND r.id = ? AND r.assigned_user_id = ?
          AND r.is_active = 1 AND u.status = 1`,
       [idempotencyKey, connectedAccountId, amountCents, applicationFeeAmount, currency,
         discountType, discountValue, shopId, readerId, cashierUserId],
@@ -309,7 +315,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
        FROM stripe_terminal_readers r
        JOIN service_points sp ON sp.id = r.assigned_service_point_id
          AND sp.shopid = r.shopid
-       WHERE r.shopid = ? AND r.id = ? AND r.assigned_service_point_id = ?
+       WHERE r.provider = '${provider}' AND r.shopid = ? AND r.id = ? AND r.assigned_service_point_id = ?
          AND r.is_active = 1 AND sp.is_active = 1 AND sp.type = 'kiosk'`,
       [idempotencyKey, connectedAccountId, amountCents, applicationFeeAmount,
         currency, shopId, readerId, servicePointId],
@@ -328,7 +334,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
        SELECT r.shopid, r.id, r.label, u.id, ?, ?, ?, ?, 'eur', 'creating', 'standalone'
        FROM stripe_terminal_readers r
        JOIN users u ON u.id = r.assigned_user_id AND u.shopid = r.shopid
-       WHERE r.shopid = ? AND r.id = ? AND r.assigned_user_id = ?
+       WHERE r.provider = '${provider}' AND r.shopid = ? AND r.id = ? AND r.assigned_user_id = ?
          AND r.is_active = 1 AND u.status = 1`,
       [idempotencyKey, connectedAccountId, amountCents, applicationFeeAmount, shopId, readerId, cashierUserId],
     );
@@ -347,7 +353,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     requireShopId(shopId);
     return first(await query(
       `SELECT p.* FROM stripe_terminal_payments p
-       WHERE p.shopid = ? AND p.id = ? LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
+       WHERE p.provider = '${provider}' AND p.shopid = ? AND p.id = ? LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [shopId, paymentId],
     ));
   };
@@ -356,7 +362,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     requireShopId(shopId);
     return first(await query(
       `SELECT p.* FROM stripe_terminal_payments p
-       WHERE p.shopid = ? AND p.stripe_payment_intent_id = ?
+       WHERE p.provider = '${provider}' AND p.shopid = ? AND p.stripe_payment_intent_id = ?
        LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [shopId, stripePaymentIntentId],
     ));
@@ -366,7 +372,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     requireShopId(shopId);
     return first(await query(
       `SELECT p.* FROM stripe_terminal_payments p
-       WHERE p.shopid = ? AND p.idempotency_key = ? LIMIT 1`,
+       WHERE p.provider = '${provider}' AND p.shopid = ? AND p.idempotency_key = ? LIMIT 1`,
       [shopId, idempotencyKey],
     ));
   };
@@ -390,7 +396,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
        JOIN stripe_terminal_payment_orders a ON a.terminal_payment_id = p.id
          AND a.shopid = p.shopid
        JOIN orders o ON o.id = a.order_id AND o.shopid = a.shopid
-       WHERE p.shopid = ? AND a.order_id = ? AND o.service_point_id = ?
+       WHERE p.provider = '${provider}' AND p.shopid = ? AND a.order_id = ? AND o.service_point_id = ?
          AND p.status IN ('creating', 'processing', 'succeeded')
        LIMIT 1`,
       [shopId, orderId, servicePointId],
@@ -423,7 +429,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     if (!updates.length) throw new Error("No payment fields to update");
     return query(
       `UPDATE stripe_terminal_payments SET ${updates.join(", ")}
-       WHERE shopid = ? AND id = ? AND status <> 'succeeded'`,
+       WHERE shopid = ? AND id = ? AND provider = '${provider}' AND status <> 'succeeded'`,
       [...params, shopId, paymentId],
     );
   };
@@ -544,11 +550,18 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
        ORDER BY o.id FOR UPDATE`,
       [shopId, ...orderIds],
     ) : [];
-    // Only settled deliveries can have moved to archives. Keep every commercial
-    // lock before the payment lock, and retain original IDs for allocations.
+    // Locate archived allocations by their durable commercial link. Keep order
+    // locks before the payment lock and retain the original order IDs.
     if (allocations.some(allocation => allocation.terminal_payment_status === "succeeded")) {
       for (const orderId of orderIds) {
         if (orders.some(order => order.id === orderId)) continue;
+        if (mollie) {
+          const archived = first(await query(`SELECT ar.*, ar.id AS archive_id FROM archives ar
+            JOIN stripe_terminal_payment_orders a ON a.mollie_archive_id=ar.id AND a.shopid=ar.shopid
+            WHERE a.shopid=? AND a.order_id=? AND a.terminal_payment_id=? FOR UPDATE`, [shopId, orderId, paymentId]));
+          if (archived) orders.push({ ...archived, id: orderId });
+          continue;
+        }
         const archived = await resolveCommercialOrder({ shopId, orderId, connection, forUpdate: true });
         if (archived && archived.archive_id != null) orders.push(archived);
       }
@@ -559,11 +572,11 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
 
   // The caller rolls back its transaction if any allocation or order update fails.
   const finalizePaymentSucceeded = async ({ shopId, paymentId,
-    stripePaymentIntentId, stripeChargeId = null, cardReceiptDetails = null, timestamp }) => {
+    stripePaymentIntentId, providerPaymentId = stripePaymentIntentId, stripeChargeId = null, cardReceiptDetails = null, timestamp }) => {
     requireShopId(shopId);
     const { payment, orders: lockedOrders, allocations } = await lockPaymentSession({ shopId, paymentId });
     if (!payment) throw new Error("Terminal payment not found");
-    if (!stripePaymentIntentId || payment.stripe_payment_intent_id !== stripePaymentIntentId) {
+    if (!providerPaymentId || payment[paymentIdColumn] !== providerPaymentId) {
       throw new Error("Terminal payment cannot be finalized");
     }
     if (payment.status === "succeeded") return { finalized: false };
@@ -583,8 +596,8 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
        JOIN stripe_terminal_payment_orders a ON a.order_id = o.id
          AND a.shopid = o.shopid
        SET o.payment_status = 'paid',
-           o.payment_provider = 'stripe_terminal',
-           o.payment = 'Carte bancaire - TPE Stripe',
+           o.payment_provider = '${orderProvider}',
+           o.payment = '${paymentLabel}',
            o.stripe_terminal_payment_id = ?,
            o.finished = CASE WHEN o.delivery_id IS NULL AND o.status = 3 THEN ? ELSE o.finished END
        WHERE o.shopid = ? AND a.shopid = ? AND a.terminal_payment_id = ?
@@ -596,8 +609,8 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
       `UPDATE stripe_terminal_payments
        SET status = 'succeeded', stripe_charge_id = ?, card_receipt_details = ?
        WHERE stripe_terminal_payments.shopid = ? AND id = ?
-         AND stripe_payment_intent_id = ? AND status <> 'succeeded'`,
-      [stripeChargeId, cardReceiptDetails, shopId, paymentId, stripePaymentIntentId],
+         AND ${paymentIdColumn} = ? AND provider = '${provider}' AND status <> 'succeeded'`,
+      [stripeChargeId, cardReceiptDetails, shopId, paymentId, providerPaymentId],
     );
     if (result.affectedRows !== 1) throw new Error("Terminal payment finalization incomplete");
     if (loyalty) for (const allocation of allocations) await loyalty.settlePaidOrder({ connection: loyaltyConnection,
@@ -606,11 +619,11 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
   };
 
   const finalizeKioskPaymentSucceeded = async ({ shopId, paymentId,
-    stripePaymentIntentId, stripeChargeId = null, cardReceiptDetails = null, timestamp }) => {
+    stripePaymentIntentId, providerPaymentId = stripePaymentIntentId, stripeChargeId = null, cardReceiptDetails = null, timestamp }) => {
     requireShopId(shopId);
     const { payment, orders: lockedOrders, allocations } = await lockPaymentSession({ shopId, paymentId });
     if (!payment) throw new Error("Terminal payment not found");
-    if (!stripePaymentIntentId || payment.stripe_payment_intent_id !== stripePaymentIntentId) {
+    if (!providerPaymentId || payment[paymentIdColumn] !== providerPaymentId) {
       throw new Error("Terminal payment cannot be finalized");
     }
     if (payment.status === "succeeded") return { finalized: false };
@@ -619,7 +632,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     if (lockedOrders.length !== count || lockedOrders.some((order) => (
       Number(order.shopid) !== Number(shopId)
       || order.payment_status !== "requires_payment"
-      || order.payment_provider !== "stripe_terminal"
+      || order.payment_provider !== orderProvider
       || order.stripe_terminal_payment_id != null
     ))) throw new Error("Terminal order finalization incomplete");
     const orders = await query(
@@ -628,13 +641,13 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
          AND a.shopid = o.shopid
        SET o.status = 3,
            o.payment_status = 'paid',
-           o.payment_provider = 'stripe_terminal',
-           o.payment = 'Carte bancaire - TPE Stripe',
+           o.payment_provider = '${orderProvider}',
+           o.payment = '${paymentLabel}',
            o.stripe_terminal_payment_id = ?,
            o.finished = ?
        WHERE o.shopid = ? AND a.shopid = ? AND a.terminal_payment_id = ?
          AND o.payment_status = 'requires_payment'
-         AND o.payment_provider = 'stripe_terminal'
+         AND o.payment_provider = '${orderProvider}'
          AND o.stripe_terminal_payment_id IS NULL`,
       [paymentId, timestamp, shopId, shopId, paymentId],
     );
@@ -643,8 +656,8 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
       `UPDATE stripe_terminal_payments
        SET status = 'succeeded', stripe_charge_id = ?, card_receipt_details = ?
        WHERE stripe_terminal_payments.shopid = ? AND id = ?
-         AND stripe_payment_intent_id = ? AND status <> 'succeeded'`,
-      [stripeChargeId, cardReceiptDetails, shopId, paymentId, stripePaymentIntentId],
+         AND ${paymentIdColumn} = ? AND provider = '${provider}' AND status <> 'succeeded'`,
+      [stripeChargeId, cardReceiptDetails, shopId, paymentId, providerPaymentId],
     );
     if (result.affectedRows !== 1) throw new Error("Terminal payment finalization incomplete");
     if (loyalty) for (const allocation of allocations) await loyalty.settlePaidOrder({ connection: loyaltyConnection,
@@ -661,17 +674,17 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
   };
 
   const finalizeStandalonePaymentSucceeded = async ({ shopId, paymentId,
-    stripePaymentIntentId, stripeChargeId = null, cardReceiptDetails = null, timestamp }) => {
+    stripePaymentIntentId, providerPaymentId = stripePaymentIntentId, stripeChargeId = null, cardReceiptDetails = null, timestamp }) => {
     const payment = await findPaymentSession({ shopId, paymentId, forUpdate: true });
-    if (!payment || payment.payment_kind !== "standalone" || !stripePaymentIntentId
-      || payment.stripe_payment_intent_id !== stripePaymentIntentId) throw new Error("Terminal payment cannot be finalized");
+    if (!payment || payment.payment_kind !== "standalone" || !providerPaymentId
+      || payment[paymentIdColumn] !== providerPaymentId) throw new Error("Terminal payment cannot be finalized");
     if (payment.status === "succeeded") return { finalized: false };
     const result = await query(
       `UPDATE stripe_terminal_payments SET status = 'succeeded', stripe_charge_id = ?,
         card_receipt_details = ?, confirmed_at = COALESCE(confirmed_at, ?)
        WHERE shopid = ? AND id = ? AND payment_kind = 'standalone'
-         AND stripe_payment_intent_id = ? AND status <> 'succeeded'`,
-      [stripeChargeId, cardReceiptDetails, timestamp, shopId, paymentId, stripePaymentIntentId],
+         AND ${paymentIdColumn} = ? AND provider = '${provider}' AND status <> 'succeeded'`,
+      [stripeChargeId, cardReceiptDetails, timestamp, shopId, paymentId, providerPaymentId],
     );
     if (result.affectedRows !== 1) throw new Error("Terminal payment finalization incomplete");
     return { finalized: true };
@@ -685,7 +698,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     const count = allocations.length;
     if (!count || lockedOrders.length !== count || lockedOrders.some((order) => (
       Number(order.shopid) !== Number(shopId)
-      || (order.payment_provider !== "stripe_terminal" && order.payment_provider != null)
+      || (order.payment_provider !== orderProvider && order.payment_provider != null)
       || order.payment_status === "paid"
     ))) throw new Error("Terminal order fallback incomplete");
     const orders = await query(
@@ -733,7 +746,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
   const saveOrderRefund = async (scope, current, { generation, refundId, refundStatus }) => {
     const result = await query(
       `UPDATE stripe_terminal_payment_orders
-       SET refund_generation = ?, stripe_refund_id = ?, refund_status = ?
+       SET refund_generation = ?, ${refundIdColumn} = ?, refund_status = ?
        WHERE shopid = ? AND order_id = ? AND terminal_payment_id = ? AND refund_generation = ?`,
       [generation, refundId, refundStatus, scope.shopId, scope.orderId, scope.paymentId, current.allocation.refund_generation],
     );
@@ -751,7 +764,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     if (loyalty && refundStatus === 'succeeded') await loyalty.refundOrder({ connection: loyaltyConnection,
       shopId: Number(scope.shopId), orderId: scope.orderId, refundedCents: current.allocation.amount_cents,
       refundKey: `terminal:${refundId || `${scope.paymentId}:${scope.orderId}`}` });
-    return { ...current.allocation, refund_generation: generation, stripe_refund_id: refundId, refund_status: refundStatus };
+    return { ...current.allocation, refund_generation: generation, [refundIdColumn]: refundId, refund_status: refundStatus };
   };
 
   // The caller supplies one transaction; no Stripe call runs under these locks.
@@ -778,20 +791,20 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     const current = await lockOrderRefund(scope);
     const allocation = current.allocation;
     if (allocation.refund_generation !== generation || allocation.refund_status == null
-      || (allocation.stripe_refund_id && allocation.stripe_refund_id !== refundId)) return allocation;
+      || (allocation[refundIdColumn] && allocation[refundIdColumn] !== refundId)) return allocation;
     if (!refundId && (allocation.amount_cents !== 0 || refundStatus !== "succeeded")) throw new Error("Missing Terminal refund identity");
     // A terminal failure seals this generation, even if an earlier HTTP result
     // arrives later. Only a fresh authoritative failure may correct success.
     if (["failed", "canceled"].includes(allocation.refund_status)) return allocation;
     if (allocation.refund_status === "succeeded" && !(authoritative
-      && ["failed", "canceled"].includes(refundStatus) && allocation.stripe_refund_id === refundId)) return allocation;
-    if (allocation.refund_status === refundStatus && allocation.stripe_refund_id === refundId) return allocation;
+      && ["failed", "canceled"].includes(refundStatus) && allocation[refundIdColumn] === refundId)) return allocation;
+    if (allocation.refund_status === refundStatus && allocation[refundIdColumn] === refundId) return allocation;
     return saveOrderRefund(scope, current, { generation, refundId, refundStatus });
   };
 
   const listExpiredCardWaitPayments = ({ now = new Date() } = {}) => query(
     `SELECT p.* FROM stripe_terminal_payments p
-     WHERE p.status IN ('creating', 'processing')
+     WHERE p.provider = '${provider}' AND p.status IN ('creating', 'processing')
        AND (p.stripe_payment_intent_id IS NOT NULL OR (p.cashier_user_id = 0 AND p.status = 'creating'))
        AND (p.card_wait_started_at <= ? OR (p.status = 'creating' AND p.card_wait_started_at IS NULL
          AND p.created_at <= ?)) ORDER BY COALESCE(p.card_wait_started_at, p.created_at), p.id`,

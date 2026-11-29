@@ -1,14 +1,18 @@
 const { custom, success } = require("../helpers/response");
 const store = require("../modules/m_mollie");
+const DomainError = require("../helpers/domainError");
 const {
   readMollieConfig, newState, stateHash, authorizeUrl, exchangeAuthorizationCode, encryptCredentials,
+  clientLinkAuthorizeUrl, clientLinkDetails, createClientLink,
 } = require("../services/mollieOAuth");
 
 const validState = (value) => typeof value === "string" && /^[a-z0-9_-]{43}$/i.test(value);
 const validPendingId = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const scope = (req) => ({ shopId: req.shopid, staffId: req.id });
 
-function buildMollieController({ repository = store, getConfig = readMollieConfig, exchange = exchangeAuthorizationCode } = {}) {
+function buildMollieController({
+  repository = store, getConfig = readMollieConfig, exchange = exchangeAuthorizationCode, createLink = createClientLink,
+} = {}) {
   const unavailable = (res) => custom(res, 503, "Mollie Connect est indisponible.");
   const returnToSettings = (res, config, status) => {
     const url = new URL(config.returnUrl);
@@ -18,10 +22,13 @@ function buildMollieController({ repository = store, getConfig = readMollieConfi
 
   return {
     async status(req, res) {
-      if (!getConfig()) return success(res, "Mollie Connect", null, { available: false });
+      const config = getConfig();
+      if (!config) return success(res, "Mollie Connect", null, { available: false });
       try {
         const status = await repository.getStatus(scope(req));
-        return success(res, "Mollie Connect", null, { available: true, ...status });
+        return success(res, "Mollie Connect", null, {
+          available: true, accountCreationAvailable: Boolean(config.clientLinksToken), ...status,
+        });
       } catch (_) { return unavailable(res); }
     },
 
@@ -33,6 +40,24 @@ function buildMollieController({ repository = store, getConfig = readMollieConfi
         await repository.beginAttempt({ ...scope(req), stateHash: stateHash(state) });
         return success(res, "Autorisation Mollie", null, { url: authorizeUrl(config, state) });
       } catch (_) { return unavailable(res); }
+    },
+
+    async onboardingLink(req, res) {
+      const config = getConfig();
+      if (!config?.clientLinksToken) return unavailable(res);
+      try {
+        const { shopId, staffId } = scope(req);
+        const state = newState();
+        const details = clientLinkDetails(req.body);
+        const create = details ? () => createLink(config, shopId, details) : null;
+        const clientLinkId = await repository.beginOnboarding({ shopId, staffId, stateHash: stateHash(state) }, create);
+        return success(res, "Lien d’inscription Mollie", null, {
+          url: clientLinkAuthorizeUrl(config, state, clientLinkId),
+        });
+      } catch (error) {
+        if (error instanceof DomainError) return custom(res, error.status, error.message);
+        return unavailable(res);
+      }
     },
 
     async callback(req, res) {

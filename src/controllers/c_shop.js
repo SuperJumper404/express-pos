@@ -196,6 +196,7 @@ exports.getShopInfoClickAndCollect = async (req, res) => {
         : {}),
       auto_print_order_tickets: response?.[0]?.auto_print_order_tickets,
       qr_payment_mode: normalizeQrPaymentMode(response?.[0]?.qr_payment_mode),
+      active_payment_provider: response?.[0]?.active_payment_provider === "mollie" ? "mollie" : "stripe",
       stripe_charges_enabled: response?.[0]?.stripe_charges_enabled,
       stripe_onboarding_complete: response?.[0]?.stripe_onboarding_complete,
       clickAndCollectServicePoint: clickAndCollectServicePoint

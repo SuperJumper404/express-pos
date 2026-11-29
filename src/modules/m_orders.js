@@ -12,6 +12,7 @@ const { parseMoney } = require("../helpers/money");
 const { withTransaction } = require("../helpers/withTransaction");
 const { buildStripeTerminalModule } = require("./m_stripeTerminal");
 const DomainError = require("../helpers/domainError");
+const { assertMollieOrderSettled } = require("../helpers/mollieOrderPayment");
 const deliveryOrders = require("./m_deliveryOrders");
 const { toCents, assertCents } = require("../helpers/deliveryMoney");
 const { recordRegisterSettlement } = require("./m_deliveryRegisterPayments");
@@ -57,6 +58,12 @@ const archiveSqlRepository = {
     "INSERT INTO archives SET ?",
     [archive],
   ),
+  linkMollieAllocationToArchive: ({ shopId, orderId, paymentId, archiveId, connection }) => queryResult(connection,
+    "UPDATE stripe_terminal_payment_orders SET mollie_archive_id=? WHERE shopid=? AND order_id=? AND terminal_payment_id=?",
+    [archiveId, shopId, orderId, paymentId]),
+  linkMollieQrToArchive: ({ shopId, orderId, archiveId, connection }) => queryResult(connection,
+    "UPDATE mollie_qr_attempts SET archive_id=? WHERE shop_id=? AND order_id=? AND state='paid'",
+    [archiveId, shopId, orderId]),
   linkTerminalAttachmentsToArchive: ({ shopId, orderId, archiveId, connection }) => queryResult(connection,
     "UPDATE stripe_terminal_payment_attachments SET archive_id = ? WHERE shopid = ? AND order_id = ? AND archive_id IS NULL",
     [archiveId, shopId, orderId]),
@@ -465,6 +472,7 @@ const buildOrderArchiveModule = ({
       connection,
     });
     if (!order) throw new Error("Commande introuvable");
+    assertMollieOrderSettled(order);
 
     if (order.delivery_id == null && repository.assertNoActiveTerminalPayment) {
       await repository.assertNoActiveTerminalPayment({ connection, shopId: order.shopid, orderId: order.id });
@@ -575,6 +583,16 @@ const buildOrderArchiveModule = ({
     }
     const archiveResult = await repository.insertArchive({ archive, connection });
     const archiveOrderId = archiveResult.insertId;
+    if (order.payment_provider === "mollie") {
+      const linked = await repository.linkMollieQrToArchive({ shopId: order.shopid, orderId: order.id,
+        archiveId: archiveOrderId, connection });
+      if (linked.affectedRows !== 1) throw new Error("Missing Mollie QR payment");
+    }
+    if (order.payment_provider === "mollie_terminal" && order.stripe_terminal_payment_id != null) {
+      const linked = await repository.linkMollieAllocationToArchive({ shopId: order.shopid, orderId: order.id,
+        paymentId: order.stripe_terminal_payment_id, archiveId: archiveOrderId, connection });
+      if (linked.affectedRows !== 1) throw new Error("Missing Mollie terminal allocation");
+    }
     if (repository.linkTerminalAttachmentsToArchive) {
       await repository.linkTerminalAttachmentsToArchive({ shopId: order.shopid, orderId: order.id, archiveId: archiveOrderId, connection });
     }
@@ -716,12 +734,18 @@ module.exports = {
                 CAST(orders.customer_account_id AS CHAR) AS customer_account_id,
                 service_points.name AS service_point_name,
                 stock_reservations.stock_reservation_status,
+                pending_terminal.id AS pending_terminal_payment_id, pending_terminal.provider AS terminal_provider,
                 CASE WHEN orders.payment_status = 'paid'
-                  AND orders.payment_provider = 'stripe_terminal'
+                  AND (orders.payment_provider = 'stripe_terminal' OR orders.payment_provider = 'mollie_terminal')
                   AND terminal_payment.status = 'succeeded'
                 THEN terminal_allocation.amount_cents ELSE NULL END AS stripe_terminal_amount_cents,
+                terminal_payment.mollie_payment_id AS provider_payment_id, terminal_payment.mollie_terminal_id AS provider_terminal_id,
                 terminal_payment.reader_label AS terminal_reader_label
          FROM orders
+         LEFT JOIN stripe_terminal_payments pending_terminal ON pending_terminal.shopid=orders.shopid
+           AND pending_terminal.id=(SELECT active.id FROM stripe_terminal_payment_orders a
+             JOIN stripe_terminal_payments active ON active.id=a.terminal_payment_id AND active.shopid=a.shopid
+             WHERE a.shopid=orders.shopid AND a.order_id=orders.id AND active.status IN ('creating','processing') LIMIT 1)
          LEFT JOIN service_points ON service_points.id = orders.service_point_id
          LEFT JOIN stripe_terminal_payment_orders terminal_allocation
            ON terminal_allocation.order_id = orders.id
@@ -1402,16 +1426,22 @@ const buildAllArchivedOrdersQuery = (shopid, { omitNewDeliveries = false } = {})
   sql: `SELECT archives.*, CAST(archives.delivery_id AS CHAR) AS delivery_id,
                 CAST(archives.customer_account_id AS CHAR) AS customer_account_id,
                 service_points.name AS service_point_name,
-                CASE WHEN archives.payment_provider = 'stripe_terminal'
+                CASE WHEN archives.payment_provider IN ('stripe_terminal','mollie_terminal')
                   AND terminal_payment.status = 'succeeded'
                 THEN ROUND(archives.subtotal * 100) ELSE NULL END AS stripe_terminal_amount_cents,
                 CASE WHEN archives.payment_provider = 'stripe_terminal'
                   AND terminal_payment.status = 'succeeded'
                 THEN terminal_payment.stripe_charge_id ELSE NULL END AS stripe_terminal_charge_id
-                ,CASE WHEN archives.payment_provider = 'stripe_terminal'
+                ,CASE WHEN archives.payment_provider IN ('stripe_terminal','mollie_terminal')
                   AND terminal_payment.status = 'succeeded'
                 THEN terminal_payment.card_receipt_details ELSE NULL END AS stripe_terminal_card_receipt_details,
+                terminal_payment.mollie_payment_id AS provider_payment_id, terminal_payment.mollie_terminal_id AS provider_terminal_id,
                 terminal_payment.reader_label AS terminal_reader_label,
+                COALESCE(
+                  (SELECT original.order_id FROM stripe_terminal_payment_orders original WHERE original.shopid=archives.shopid
+                     AND original.mollie_archive_id=archives.id),
+                  (SELECT qr.order_id FROM mollie_qr_attempts qr WHERE qr.shop_id=archives.shopid AND qr.archive_id=archives.id)
+                ) AS payment_order_id,
                 settlements.table_reference AS settlement_table_reference,
                 settlements.total_amount AS settlement_total_amount,
                 settlements.payment_method AS settlement_payment_method,

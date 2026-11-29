@@ -37,13 +37,13 @@ const normalizeInput = (input = {}) => {
   }
   const terminalPaymentId = input.terminalPaymentId == null
     ? null : Number(input.terminalPaymentId);
-  const terminalMethodSelected = String(input.paymentMethod || "").trim()
-    === TERMINAL_PAYMENT_METHOD;
+  const selected = input.paymentMethod === "mollie_terminal" ? "Carte bancaire - TPE Mollie" : String(input.paymentMethod || "").trim();
+  const terminalMethodSelected = [TERMINAL_PAYMENT_METHOD, "Carte bancaire - TPE Mollie"].includes(selected);
   if (terminalMethodSelected !== (terminalPaymentId != null)) {
     invalid(terminalMethodSelected ? "terminal_payment_id" : "payment_method");
   }
   const paymentMethod = terminalMethodSelected
-    ? TERMINAL_PAYMENT_METHOD : normalizePaymentMethod(input.paymentMethod);
+    ? selected : normalizePaymentMethod(input.paymentMethod);
   if (!paymentMethod) invalid("payment_method");
   const discountType = input.discountType == null || input.discountType === ""
     ? "none" : String(input.discountType).trim().toLowerCase();
@@ -321,6 +321,7 @@ const buildCashRegisterSettlementService = ({
           && orders.some((order) => order.id === Number(row.order_id)
             && row.amount_cents <= order.amountCents));
         if (!payment || payment.status !== "succeeded"
+          || (payment.provider === "mollie") !== (input.paymentMethod === "Carte bancaire - TPE Mollie")
           || Number(payment.cashier_user_id) !== input.actorId
           || String(payment.currency || "").toLowerCase() !== "eur"
           || !Number.isSafeInteger(payment.amount_cents) || payment.amount_cents <= 0
