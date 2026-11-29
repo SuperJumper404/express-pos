@@ -146,7 +146,7 @@ jobs:
             chmod 600 "$ENV_FILE"
 
             # Applique les migrations et garde l’ancien dossier en sauvegarde.
-            printf '%s\\n' "$DB_ROOT_PASSWORD" | sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$PWD/db/migrations"
+            printf '%s\n' "$DB_ROOT_PASSWORD" | sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$PWD/db/migrations"
             cd "$HOME"
             mv -T "$APP_DIR" "$BACKUP_DIR/previous-source"
             if ! mv -T "$BACKUP_DIR/new-source" "$APP_DIR"; then
