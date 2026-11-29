@@ -79,6 +79,13 @@ jobs:
               sleep 2
             done
             test "$(docker inspect --format '{{.State.Health.Status}}' "$DB_CONTAINER" 2>/dev/null || true)" = healthy
+            docker restart "$APP_CONTAINER" >/dev/null
+            for attempt in $(seq 1 60); do
+              app_state=$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || true)
+              [[ "$app_state" == running ]] && break
+              sleep 2
+            done
+            test "$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || true)" = running
 
             mkdir -p "$HOME/smarteat-backups"
             BACKUP_DIR=$(mktemp -d "$HOME/smarteat-backups/backend.XXXXXX")
