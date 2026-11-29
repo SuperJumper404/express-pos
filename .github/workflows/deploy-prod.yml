@@ -69,6 +69,17 @@ jobs:
             exec 9>"$HOME/$DEPLOY_LOCK"
             flock -w 60 9
 
+            # Le clone precedent a ete cree avec umask 077 : MySQL ne peut pas lire son montage.
+            chmod o+rx "$APP_DIR/db" "$APP_DIR/db/mysql" "$APP_DIR/db/mysql/conf.d"
+            chmod o+r "$APP_DIR/db/mysql/conf.d/my.cnf"
+            docker restart "$DB_CONTAINER" >/dev/null
+            for attempt in $(seq 1 60); do
+              db_health=$(docker inspect --format '{{.State.Health.Status}}' "$DB_CONTAINER" 2>/dev/null || true)
+              [[ "$db_health" == healthy ]] && break
+              sleep 2
+            done
+            test "$(docker inspect --format '{{.State.Health.Status}}' "$DB_CONTAINER" 2>/dev/null || true)" = healthy
+
             mkdir -p "$HOME/smarteat-backups"
             BACKUP_DIR=$(mktemp -d "$HOME/smarteat-backups/backend.XXXXXX")
             DATABASE_NAME=$(docker exec "$APP_CONTAINER" node -p 'decodeURIComponent(new URL(process.env.DATABASE_URL).pathname.slice(1))')
@@ -76,7 +87,7 @@ jobs:
             docker exec "$DB_CONTAINER" sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --protocol=socket --single-transaction --routines --triggers --databases "$1"' dump "$DATABASE_NAME" | gzip > "$BACKUP_DIR/database.sql.gz"
 
             # Prépare la version à déployer et déchiffre son fichier .env.
-            git clone --branch "$BRANCH" https://github.com/SuperJumper404/express-pos.git "$BACKUP_DIR/new-source"
+            ( umask 022; git clone --branch "$BRANCH" https://github.com/SuperJumper404/express-pos.git "$BACKUP_DIR/new-source" )
             cd "$BACKUP_DIR/new-source"
             if [[ -n "$DEPLOY_SHA" ]]; then
               git merge-base --is-ancestor "$DEPLOY_SHA" HEAD
