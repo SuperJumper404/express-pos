@@ -946,7 +946,7 @@ const buildCheckoutModule = ({
       }
 
       if (qrOnline) {
-        await require('./m_paymentProvider').ensurePaymentProvider(checkout.shopId, checkout.paymentMode.toLowerCase(), connection);
+        await require('./m_paymentProvider').ensureQrPaymentProvider(checkout.shopId, checkout.paymentMode.toLowerCase(), connection);
       }
 
       if (repository === sqlRepository && ["stripe_terminal_kiosk", "mollie_terminal_kiosk"].includes(checkout.paymentMode)) {

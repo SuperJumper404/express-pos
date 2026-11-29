@@ -37,10 +37,23 @@ function verifyResource(attempt, remote, kind) {
   return remote;
 }
 
+function bankPaymentBody(attempt, urls) {
+  const { payment, ...body } = sessionBody(attempt, urls);
+  return { ...body, webhookUrl: payment.webhookUrl, method: attempt.bank_method, locale: 'fr_FR' };
+}
+
+function bankCheckoutUrl(payment) {
+  const url = trustedUrl(payment._links?.checkout?.href);
+  if (url.port || !/(^|\.)mollie\.com$/.test(url.hostname)) {
+    throw new DomainError(502, 'MOLLIE_QR_CHECKOUT_URL_INVALID', 'Le lien de paiement Mollie est invalide.');
+  }
+  return url.toString();
+}
+
 function transitionForSession(status, paymentStatus) {
   if (status === 'expired' && (!paymentStatus || ['failed', 'canceled', 'expired'].includes(paymentStatus))) return 'expired';
   if (status === 'open' && !['paid', 'authorized', 'pending', 'open'].includes(paymentStatus)) return 'open';
   return 'awaiting_payment';
 }
 
-module.exports = { sessionBody, trustedUrl, verifyResource, transitionForSession };
+module.exports = { sessionBody, trustedUrl, verifyResource, transitionForSession, bankPaymentBody, bankCheckoutUrl };

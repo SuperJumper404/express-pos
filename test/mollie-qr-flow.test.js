@@ -62,7 +62,8 @@ function harness(t) {
     assert.equal(opts.testMode, true);
     assert.equal(opts.organizationId, 'org_shop');
     calls.requests.push([path, opts]);
-    if (path === '/v2/payments') return paymentPages.get(opts.query.from) || { _embedded: { payments: [] }, _links: { next: null } };
+    if (path === '/v2/payments' && opts.method !== 'POST') return paymentPages.get(opts.query.from) || { _embedded: { payments: [] }, _links: { next: null } };
+    if (path === '/v2/payments') return { ...payment };
     return { ...(path.startsWith('/v2/payments/') ? payment : session) };
   });
   delete require.cache[require.resolve('../src/services/mollieQr')];
@@ -90,6 +91,39 @@ test('reload, completed session, delayed paid webhook and repeated webhook settl
   assert.equal(calls.orders.length, 1);
   assert.equal(row.state, 'paid');
   assert.deepEqual(calls.refunds, [[4, 70]]);
+});
+
+test('a bank checkout publishes one verified Mollie URL, resumes pending, and settles once', async t => {
+  const { qr, row, payment, calls } = harness(t);
+  row.bank_method = 'paybybank';
+  payment.method = 'paybybank';
+  payment.status = 'open';
+  payment._links = { checkout: { href: 'https://www.mollie.com/checkout/example' } };
+  const first = await qr.reconcile({ ...row });
+  assert.equal(first.checkoutUrl, payment._links.checkout.href);
+  assert.equal(calls.requests[0][1].body.method, 'paybybank');
+  assert.equal(calls.requests[0][1].idempotencyKey, row.attempt_key);
+  assert.equal(row.payment_id, payment.id);
+  payment.status = 'pending';
+  assert.equal((await qr.reconcile({ ...row }, 'counter')).state, 'awaiting_payment');
+  assert.deepEqual(calls.stock, []);
+  payment.status = 'paid';
+  await qr.webhook(row.attempt_key, payment.id);
+  assert.equal((await qr.reconcile({ ...row })).state, 'paid');
+  assert.deepEqual(calls.stock, ['commit']);
+  assert.equal(calls.requests.filter(([path]) => path === '/v2/payments').length, 1);
+});
+
+test('a server-confirmed failed bank payment releases inventory without creating another payment', async t => {
+  const { qr, row, payment, calls } = harness(t);
+  row.bank_method = 'bancontact';
+  row.payment_id = payment.id;
+  payment.method = 'bancontact';
+  payment.status = 'failed';
+  assert.equal((await qr.reconcile({ ...row })).state, 'canceled');
+  assert.equal((await qr.reconcile({ ...row })).state, 'canceled');
+  assert.deepEqual(calls.stock, ['release']);
+  assert.deepEqual(calls.requests.map(([path]) => path), ['/v2/payments/tr_scope']);
 });
 
 test('completed session recovers its paid payment on a later profile page without a webhook', async t => {

@@ -4,7 +4,7 @@ const { getStripe } = require("../config/stripe");
 const { readMollieConfig } = require("../services/mollieOAuth");
 const { requestMollie } = require("../services/mollieApi");
 const {
-  getPaymentProviderSettings, updateMollieProfile, buildProviderSwitcher,
+  getPaymentProviderSettings, updateMollieProfile, buildProviderSwitcher, getMollieBankMethods,
 } = require("../modules/m_paymentProvider");
 
 const requiredMolliePermissions = [
@@ -88,6 +88,7 @@ function buildPaymentProviderController({
       const config = getMollieConfig();
       return {
         activeProvider: settings.activeProvider,
+        qrBankMethods: await getMollieBankMethods(shopId),
         stripe: { connected: Boolean(settings.stripe.accountId), ready: settings.stripe.ready },
         mollie: {
           connected: Boolean(settings.mollie),

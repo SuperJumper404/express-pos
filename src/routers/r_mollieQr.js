@@ -6,6 +6,8 @@ const { custom } = require('../helpers/response');
 const DomainError = require('../helpers/domainError');
 const { createCheckout, normalizeCheckoutRequestBody, checkoutCustomerContext } = require('../modules/m_checkout');
 const { mGetShopInfo } = require('../modules/m_shop');
+const { getMollieBankMethods } = require('../modules/m_paymentProvider');
+const { getMollieConnection, requestMollie } = require('../services/mollieApi');
 const qr = require('../services/mollieQr');
 
 const router = express.Router();
@@ -41,7 +43,25 @@ router.post(path, authentication, requireTable, attachCustomer, requireCustomerC
     throw new DomainError(422, 'MOLLIE_TABLE_REQUIRED', 'Le paiement est réservé aux commandes à table.');
   }
   qr.validateUrls();
-  const merchant = await require('../services/mollieApi').getMollieConnection(req.shopid);
+  const merchant = await getMollieConnection(req.shopid);
+  const bankMethods = await getMollieBankMethods(req.shopid);
+  const bankMethod = req.body.mollie_bank_method;
+  if (bankMethods.length || bankMethod !== undefined) {
+    if (!bankMethods.includes(bankMethod) || !merchant?.profileId) {
+      throw new DomainError(422, 'MOLLIE_QR_METHOD_INVALID', 'Choisissez Bancontact ou Pay by Bank.');
+    }
+    const options = { organizationId: merchant.organizationId };
+    const [profile, onboarding, methods] = await Promise.all([
+      requestMollie(req.shopid, '/v2/profiles/' + merchant.profileId, options),
+      requestMollie(req.shopid, '/v2/onboarding/me', options),
+      requestMollie(req.shopid, '/v2/methods', { ...options, testMode: merchant.testMode,
+        query: { profileId: merchant.profileId, resource: 'payments' } }),
+    ]);
+    if (profile?.id !== merchant.profileId || profile.status !== 'verified' || onboarding?.canReceivePayments !== true ||
+        !methods?._embedded?.methods?.some(method => method.id === bankMethod)) {
+      throw new DomainError(409, 'MOLLIE_QR_METHOD_UNAVAILABLE', 'Mollie ne permet pas encore ce moyen de paiement.');
+    }
+  }
   const customer = checkoutCustomerContext(req);
   const checkout = await createCheckout({
     ...input, shopId: req.shopid, actorId: req.id, sessionSubject: req.sessionSubject,
@@ -51,10 +71,16 @@ router.post(path, authentication, requireTable, attachCustomer, requireCustomerC
       if (!shop || [1, true, '1', 'true'].includes(shop.kitchen_closed)) throw new DomainError(422, 'KITCHEN_CLOSED', 'La cuisine est fermée.');
       const [[current]] = await context.connection.query('SELECT organization_id,profile_id FROM mollie_connections WHERE shopid=? FOR SHARE', [req.shopid]);
       if (!current || !merchant || !merchant.profileId || current.profile_id !== merchant.profileId || current.organization_id !== merchant.organizationId) throw new DomainError(422, 'MOLLIE_NOT_CONNECTED', 'Le restaurant doit connecter Mollie.');
-      await qr.reserveAttempt(context, merchant);
+      if (bankMethod && !(await getMollieBankMethods(req.shopid, context.connection)).includes(bankMethod)) {
+        throw new DomainError(409, 'MOLLIE_QR_METHOD_UNAVAILABLE', 'Ce moyen de paiement a changé. Actualisez le panier.');
+      }
+      await qr.reserveAttempt(context, merchant, bankMethod);
     },
   });
   const row = await qr.findOwned(req.shopid, req.servicePointId, checkout.orderId, input.clientOrderToken);
+  if ((row.bank_method || null) !== (bankMethod || null)) {
+    throw new DomainError(409, 'MOLLIE_QR_METHOD_CHANGED', 'Le moyen de cette tentative est déjà fixé. Reprenez le paiement en cours.');
+  }
   return qr.reconcile(row);
 }));
 

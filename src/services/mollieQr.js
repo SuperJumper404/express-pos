@@ -5,7 +5,7 @@ const DomainError = require('../helpers/domainError');
 const { isStripeRequiredBeforeOrder } = require('../helpers/qrPaymentMode');
 const { finalizeReservations } = require('../modules/m_checkout');
 const { buildLoyalty } = require('../modules/m_loyalty');
-const { sessionBody, trustedUrl, verifyResource, transitionForSession } = require('./mollieQrDomain');
+const { sessionBody, trustedUrl, verifyResource, transitionForSession, bankPaymentBody, bankCheckoutUrl } = require('./mollieQrDomain');
 
 const tokenHash = token => crypto.createHash('sha256').update(token).digest('hex');
 const complete = state => ['paid', 'counter', 'canceled'].includes(state);
@@ -16,13 +16,13 @@ const urls = () => ({ returnUrl: process.env.MOLLIE_QR_RETURN_URL, webhookBase: 
 const api = () => require('./mollieApi');
 const query = async (db, sql, params) => (await db.query(sql, params))[0];
 
-async function reserveAttempt({ connection, checkout, orderId, total }, merchant) {
+async function reserveAttempt({ connection, checkout, orderId, total }, merchant, bankMethod) {
   const amount = Math.round(total * 100);
   if (!Number.isSafeInteger(amount) || amount < 1) throw new DomainError(422, 'MOLLIE_AMOUNT_INVALID', 'Montant de paiement invalide.');
   await connection.query(`INSERT INTO mollie_qr_attempts
-    (order_id,shop_id,service_point_id,token_hash,attempt_key,organization_id,profile_id,test_mode,amount_cents)
-    VALUES (?,?,?,?,?,?,?,?,?)`, [orderId, checkout.shopId, checkout.servicePointId, tokenHash(checkout.clientOrderToken),
-    crypto.randomUUID(), merchant.organizationId, merchant.profileId, merchant.testMode ? 1 : 0, amount]);
+    (order_id,shop_id,service_point_id,token_hash,attempt_key,organization_id,profile_id,test_mode,amount_cents,bank_method)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`, [orderId, checkout.shopId, checkout.servicePointId, tokenHash(checkout.clientOrderToken),
+    crypto.randomUUID(), merchant.organizationId, merchant.profileId, merchant.testMode ? 1 : 0, amount, bankMethod || null]);
 }
 
 async function findOwned(shopId, pointId, orderId, token) {
@@ -71,7 +71,8 @@ async function finishOrder(connection, row, target, payment) {
   await finalizeReservations({ connection, orderId, status: target === 'canceled' ? 'release' : 'commit',
     operator: Number(order.operator || order.customerID || 0), existingReservationsOnly: true });
   if (target === 'paid') {
-    const method = { applepay: 'Apple Pay', googlepay: 'Google Pay', creditcard: 'Carte bancaire' }[payment.method] || 'Mollie';
+    const method = { applepay: 'Apple Pay', googlepay: 'Google Pay', creditcard: 'Carte bancaire',
+      bancontact: 'Bancontact', paybybank: 'Pay by Bank' }[payment.method] || 'Mollie';
     await connection.query("UPDATE orders SET payment_status='paid', payment=?, finished=UTC_TIMESTAMP() WHERE id=? AND shopid=?",
       [method, orderId, shopId]);
     await buildLoyalty().settlePaidOrder({ connection, shopId, orderId, paymentKey: 'mollie:' + payment.id, paidCents: Number(row.amount_cents) });
@@ -128,6 +129,63 @@ async function closeUnpublished(attempt, action) {
     await connection.query('UPDATE mollie_qr_attempts SET state=?, session_id=? WHERE order_id=?', [state, null, row.order_id]);
     return response({ ...row, state });
   });
+}
+
+function verifyBankPayment(attempt, payment, paymentId) {
+  verifyResource(attempt, payment, 'payment');
+  if ((paymentId && payment.id !== paymentId) || (payment.method && payment.method !== attempt.bank_method) ||
+      (payment.status === 'paid' && payment.method !== attempt.bank_method)) throw pending();
+  return payment;
+}
+
+async function recordBankPayment(attempt, payment, action) {
+  return withTransaction(async connection => {
+    const row = await lockedAttempt(connection, attempt.attempt_key);
+    if (row.payment_id && row.payment_id !== payment.id) throw pending();
+    if (complete(row.state)) {
+      if (payment.status === 'paid' && row.state !== 'paid') throw pending();
+      return response(row);
+    }
+    let state = payment.status === 'open' ? 'open' : 'awaiting_payment';
+    if (payment.status === 'paid') {
+      await finishOrder(connection, row, 'paid', payment);
+      state = 'paid';
+    } else if (['failed', 'canceled', 'expired'].includes(payment.status)) {
+      state = await closeAttempt(connection, row, action);
+    } else if (row.state === 'awaiting_payment' && payment.status === 'open') {
+      state = 'awaiting_payment';
+    }
+    await connection.query(`UPDATE mollie_qr_attempts SET payment_id=?, payment_status=?, state=?,
+      next_check_at=DATE_ADD(UTC_TIMESTAMP(), INTERVAL 2 MINUTE) WHERE order_id=?`, [payment.id, payment.status, state, row.order_id]);
+    return { ...response({ ...row, state }), ...(state === 'open' ? { checkoutUrl: bankCheckoutUrl(payment) } : {}) };
+  });
+}
+
+async function reconcileBankPayment(attempt, action) {
+  const path = attempt.payment_id ? '/v2/payments/' + attempt.payment_id : '/v2/payments';
+  let payment;
+  try {
+    payment = await request(attempt, path, attempt.payment_id ? {} : {
+      method: 'POST', idempotencyKey: attempt.attempt_key, body: bankPaymentBody(attempt, urls()),
+    });
+  } catch (error) {
+    if (!attempt.payment_id && error.code === 'MOLLIE_API_ERROR' && [400, 401, 403, 404, 422].includes(error.providerStatus)) {
+      const result = await closeUnpublished(attempt, 'cancel');
+      if (result?.state === 'canceled') throw new DomainError(422, 'MOLLIE_QR_SESSION_REJECTED',
+        'Le restaurant ne peut pas accepter ce paiement Mollie pour le moment.');
+    }
+    throw error;
+  }
+  verifyBankPayment(attempt, payment, attempt.payment_id);
+  if (action !== 'refresh' && payment.status === 'open' && payment.isCancelable === true) {
+    try {
+      payment = verifyBankPayment(attempt, await request(attempt, '/v2/payments/' + payment.id, { method: 'DELETE' }), payment.id);
+    } catch (error) {
+      if (error.code !== 'MOLLIE_API_ERROR' || ![404, 422].includes(error.providerStatus)) throw error;
+      payment = verifyBankPayment(attempt, await request(attempt, '/v2/payments/' + payment.id), payment.id);
+    }
+  }
+  return recordBankPayment(attempt, payment, action);
 }
 
 // A Checkout Session has no payment ID. Walk one merchant page per check.
@@ -187,6 +245,7 @@ async function reconcile(attempt, action = 'refresh') {
     const result = await closeUnpublished(attempt, action);
     if (result) return result;
   }
+  if (attempt.bank_method) return reconcileBankPayment(attempt, action);
   if (attempt.payment_id) {
     const result = await recordPayment(attempt, attempt.payment_id);
     if (complete(result.state)) return result;
@@ -225,10 +284,12 @@ async function reconcile(attempt, action = 'refresh') {
 }
 
 async function webhook(attemptKey, paymentId) {
-  if (!/^[0-9a-f-]{36}$/.test(attemptKey)) throw missing();
+  if (!/^[0-9a-f-]{36}$/.test(attemptKey) || !/^tr_[a-zA-Z0-9]+$/.test(paymentId)) throw missing();
   const [row] = await query(pool, 'SELECT * FROM mollie_qr_attempts WHERE attempt_key=?', [attemptKey]);
   if (!row) throw missing();
-  const result = await recordPayment(row, paymentId);
+  const result = row.bank_method
+    ? await recordBankPayment(row, verifyBankPayment(row, await request(row, '/v2/payments/' + paymentId), paymentId), 'refresh')
+    : await recordPayment(row, paymentId);
   if (row.state === 'paid' && row.payment_id === paymentId) {
     await require('./mollieQrRefunds').reconcileMollieQrRefund(row.shop_id, row.order_id);
   }

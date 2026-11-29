@@ -5,6 +5,30 @@ const { encryptCredentials } = require("../src/services/mollieOAuth");
 const { buildMollieApi } = require("../src/services/mollieApi");
 const { getActivePaymentProvider, ensurePaymentProvider, buildProviderSwitcher } = require("../src/modules/m_paymentProvider");
 
+test("only the configured staging shop uses bank QR methods independently of terminals", async (t) => {
+  const { getMollieBankMethods, ensureQrPaymentProvider } = require("../src/modules/m_paymentProvider");
+  t.mock.method(require("../src/services/mollieOAuth"), "readMollieConfig", () => ({ checkoutConfigured: true }));
+  const names = ["APP_ENV", "MOLLIE_QR_BANK_SHOP", "MOLLIE_QR_BANK_ORGANIZATION"];
+  const old = names.map(name => process.env[name]);
+  t.after(() => names.forEach((name, i) => { if (old[i] === undefined) delete process.env[name]; else process.env[name] = old[i]; }));
+  process.env.APP_ENV = "staging";
+  process.env.MOLLIE_QR_BANK_SHOP = "7";
+  process.env.MOLLIE_QR_BANK_ORGANIZATION = "org_expected";
+  let organization = "org_expected";
+  const db = { execute: async (sql) => [[sql.includes("mollie_connections")
+    ? { organization_id: organization, profile_id: "pfl_current" } : { active_payment_provider: "stripe" }]] };
+  assert.deepEqual(await getMollieBankMethods(7, db), ["bancontact", "paybybank"]);
+  await ensureQrPaymentProvider(7, "mollie", db);
+  await assert.rejects(() => ensureQrPaymentProvider(7, "stripe", db), { code: "PAYMENT_PROVIDER_CHANGED" });
+  await ensurePaymentProvider(7, "stripe", db);
+  assert.deepEqual(await getMollieBankMethods(8, db), []);
+  organization = "org_other";
+  assert.deepEqual(await getMollieBankMethods(7, db), []);
+  process.env.APP_ENV = "production";
+  organization = "org_expected";
+  assert.deepEqual(await getMollieBankMethods(7, db), []);
+});
+
 test("existing shops use Stripe unless an explicit provider is selected", async () => {
   let current;
   const db = { execute: async (_sql, params) => {

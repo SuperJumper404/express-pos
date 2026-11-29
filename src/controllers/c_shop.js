@@ -196,6 +196,9 @@ exports.getShopInfoClickAndCollect = async (req, res) => {
         : {}),
       auto_print_order_tickets: response?.[0]?.auto_print_order_tickets,
       qr_payment_mode: normalizeQrPaymentMode(response?.[0]?.qr_payment_mode),
+      mollie_qr_bank_methods: req.sessionSubject === "service_point" && req.orderSource === "table_qr" &&
+        String(req.shopid) === String(shopid)
+        ? await require("../modules/m_paymentProvider").getMollieBankMethods(shopid) : [],
       active_payment_provider: response?.[0]?.active_payment_provider === "mollie" ? "mollie" : "stripe",
       stripe_charges_enabled: response?.[0]?.stripe_charges_enabled,
       stripe_onboarding_complete: response?.[0]?.stripe_onboarding_complete,

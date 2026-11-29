@@ -21,6 +21,26 @@ async function ensurePaymentProvider(shopId, expected, db = pool) {
   return expected;
 }
 
+const mollieBankMethods = Object.freeze(["bancontact", "paybybank"]);
+
+async function getMollieBankMethods(shopId, db = pool) {
+  if (process.env.APP_ENV !== "staging" || String(shopId) !== process.env.MOLLIE_QR_BANK_SHOP ||
+      !process.env.MOLLIE_QR_BANK_ORGANIZATION || !require("../services/mollieOAuth").readMollieConfig()?.checkoutConfigured) return [];
+  const [[connection]] = await db.execute(
+    "SELECT organization_id, profile_id FROM mollie_connections WHERE shopid = ?" + (db !== pool ? " FOR SHARE" : ""),
+    [shopId],
+  );
+  return connection?.profile_id && connection.organization_id === process.env.MOLLIE_QR_BANK_ORGANIZATION ? mollieBankMethods : [];
+}
+
+async function ensureQrPaymentProvider(shopId, expected, db = pool) {
+  if ((await getMollieBankMethods(shopId, db)).length) {
+    if (expected !== "mollie") throw changedProvider();
+    return expected;
+  }
+  return ensurePaymentProvider(shopId, expected, db);
+}
+
 async function getPaymentProviderSettings(shopId, db = pool, lock = false) {
   const [[shop]] = await db.execute(
     `SELECT active_payment_provider, stripe_account_id, stripe_charges_enabled, stripe_payouts_enabled
@@ -112,5 +132,6 @@ function buildProviderSwitcher({ load = getPaymentProviderSettings, checkStripe,
 
 module.exports = {
   normalizePaymentProvider, getActivePaymentProvider, ensurePaymentProvider,
+  getMollieBankMethods, ensureQrPaymentProvider,
   getPaymentProviderSettings, updateMollieProfile, buildProviderSwitcher,
 };
