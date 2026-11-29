@@ -90,8 +90,40 @@ jobs:
           chmod 600 "$ENV_FILE"
 
           # Applique les migrations et garde l’ancien dossier en sauvegarde.
+          migrations_dir="$PWD/db/migrations"
+          # Certaines bases Google ont enregistré la migration initiale sans la contrainte CHECK.
+          missing_legacy_check=$(docker exec -i "$DB_CONTAINER" sh -ec '
+            MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot --protocol=socket --batch --skip-column-names --database="$1"
+          ' mysql "$DATABASE_NAME" <<'SQL'
+          SELECT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = DATABASE() AND table_name = 'delivery_charge_snapshots' AND engine = 'InnoDB'
+          ) AND EXISTS (
+            SELECT 1 FROM schema_migrations WHERE version = '20261016120000'
+          ) AND NOT EXISTS (
+            SELECT 1 FROM schema_migrations WHERE version = '20261126010000'
+          ) AND NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = DATABASE() AND table_name = 'delivery_charge_snapshots'
+              AND column_name = 'manual_fee_override'
+          ) AND NOT EXISTS (
+            SELECT 1 FROM information_schema.table_constraints
+            WHERE table_schema = DATABASE() AND table_name = 'delivery_charge_snapshots'
+              AND constraint_type = 'CHECK'
+              AND constraint_name IN ('chk_delivery_charge_policy', 'chk_delivery_charge_policy_v2')
+          );
+          SQL
+          )
+          if [[ "$missing_legacy_check" == 1 ]]; then
+            cp -R "$migrations_dir" "$BACKUP_DIR/migrations"
+            migrations_dir="$BACKUP_DIR/migrations"
+            migration="$migrations_dir/20261126010000_delivery_manual_fee.sql"
+            test "$(grep -cx '  DROP CHECK chk_delivery_charge_policy,' "$migration")" -eq 1
+            sed -i '/^  DROP CHECK chk_delivery_charge_policy,$/d' "$migration"
+            echo 'Migration 20261126010000: legacy CHECK already absent on Google VM.'
+          fi
           docker exec "$DB_CONTAINER" sh -ec 'printf "%s\n" "${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is missing}"' |
-            sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$PWD/db/migrations"
+            sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$migrations_dir"
           cd "$HOME"
           mv -T "$APP_DIR" "$BACKUP_DIR/previous-source"
           if ! mv -T "$BACKUP_DIR/new-source" "$APP_DIR"; then
