@@ -9,7 +9,7 @@ test -d "$migrations_dir"
 mysql_root_password=$(cat)
 test -n "$mysql_root_password"
 
-mysql_uuid=$(printf '%s\\n' "$mysql_root_password" | docker exec -i "$mysql_container" sh -euc '
+mysql_uuid=$(printf '%s\n' "$mysql_root_password" | docker exec -i "$mysql_container" sh -euc '
   IFS= read -r MYSQL_PWD
   export MYSQL_PWD
   mysql -uroot --protocol=socket --batch --skip-column-names -e "SELECT @@server_uuid"
@@ -46,7 +46,7 @@ exec dbmate --no-dump-schema --migrations-dir /db/migrations migrate
 SH
 )
 
-printf '%s\\n' "$mysql_root_password" | docker exec -i "$mysql_container" sh -euc 'IFS= read -r MYSQL_PWD; test -n "$MYSQL_PWD"; printf "%s" "$MYSQL_PWD"' |
+printf '%s\n' "$mysql_root_password" | docker exec -i "$mysql_container" sh -euc 'IFS= read -r MYSQL_PWD; test -n "$MYSQL_PWD"; printf "%s" "$MYSQL_PWD"' |
   docker run --rm -i --network "container:$mysql_container" \
     --mount "type=bind,source=$migrations_dir,target=/db/migrations,readonly" \
     --env MIGRATION_DATABASE_PATH="$database_path" --entrypoint /bin/sh \
