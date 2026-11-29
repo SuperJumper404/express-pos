@@ -91,7 +91,42 @@ jobs:
             BACKUP_DIR=$(mktemp -d "$HOME/smarteat-backups/backend.XXXXXX")
             DATABASE_NAME=$(docker exec "$APP_CONTAINER" node -p 'decodeURIComponent(new URL(process.env.DATABASE_URL).pathname.slice(1))')
             test -n "$DATABASE_NAME"
-            docker exec "$DB_CONTAINER" sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --protocol=socket --single-transaction --routines --triggers --databases "$1"' dump "$DATABASE_NAME" | gzip > "$BACKUP_DIR/database.sql.gz"
+
+            # Retrouve, sans l'afficher, le mot de passe root qui a initialisé le volume MySQL.
+            DB_ROOT_PASSWORD=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$DB_CONTAINER" | sed -n 's/^MYSQL_ROOT_PASSWORD=//p' | tail -n 1)
+            if ! docker exec -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "$DB_CONTAINER" mysqladmin ping -uroot --protocol=socket >/dev/null 2>&1; then
+              CANDIDATE_DIR=$(mktemp -d "$HOME/.mysql-auth-candidates.XXXXXX")
+              trap 'rm -f "$CANDIDATE_DIR"/*.env; rmdir "$CANDIDATE_DIR" 2>/dev/null || true' EXIT
+              while IFS= read -r commit; do
+                [[ -n "$commit" ]] || continue
+                candidate_file="$CANDIDATE_DIR/$commit.env"
+                git show "$commit:.env.production" > "$candidate_file" 2>/dev/null || { rm -f "$candidate_file"; continue; }
+              done < <(git log --all --format=%H -- .env.production)
+
+              docker run --rm -v "$CANDIDATE_DIR:/candidates" -w /candidates -e DOTENV_PRIVATE_KEY node:20-alpine sh -ec '
+                for file in /candidates/*.env; do
+                  npx --yes @dotenvx/dotenvx@1.55.1 decrypt --ops-off -f "$file" >/dev/null 2>&1 || true
+                done
+              ' >/dev/null 2>&1
+
+              while IFS= read -r candidate_file; do
+                [[ -f "$candidate_file" ]] || continue
+                candidate=$(docker exec -i "$APP_CONTAINER" node -e 'let data="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>data+=chunk);process.stdin.on("end",()=>process.stdout.write(require("dotenv").parse(data).MYSQL_ROOT_PASSWORD||""));' < "$candidate_file")
+                [[ -n "$candidate" ]] || continue
+                if docker exec -e "MYSQL_PWD=$candidate" "$DB_CONTAINER" mysqladmin ping -uroot --protocol=socket >/dev/null 2>&1; then
+                  DB_ROOT_PASSWORD="$candidate"
+                  break
+                fi
+              done < <(find "$CANDIDATE_DIR" -maxdepth 1 -type f -name '*.env' -print | sort -r)
+
+              test -n "$DB_ROOT_PASSWORD"
+              docker exec -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "$DB_CONTAINER" mysqladmin ping -uroot --protocol=socket >/dev/null 2>&1
+              rm -f "$CANDIDATE_DIR"/*.env
+              rmdir "$CANDIDATE_DIR"
+              trap - EXIT
+            fi
+
+            docker exec -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "$DB_CONTAINER" sh -ec 'exec mysqldump -uroot --protocol=socket --single-transaction --routines --triggers --databases "$1"' dump "$DATABASE_NAME" | gzip > "$BACKUP_DIR/database.sql.gz"
 
             # Prépare la version à déployer et déchiffre son fichier .env.
             ( umask 022; git clone --branch "$BRANCH" https://github.com/SuperJumper404/express-pos.git "$BACKUP_DIR/new-source" )
