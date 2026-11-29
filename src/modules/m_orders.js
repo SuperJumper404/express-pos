@@ -17,6 +17,7 @@ const deliveryOrders = require("./m_deliveryOrders");
 const { toCents, assertCents } = require("../helpers/deliveryMoney");
 const { recordRegisterSettlement } = require("./m_deliveryRegisterPayments");
 const { assertNoActiveTerminalPayment, assertTerminalOrderCanBeDiscarded } = require("../helpers/terminalOrderPayment");
+const { linkQrCheckoutArchive } = require("./m_qrCheckoutRecovery");
 
 const queryResult = async (connection, sql, params = []) => {
   const [result] = await (connection || pool).query(sql, params);
@@ -32,6 +33,7 @@ const assertNoPendingDeliveryTerminal = async ({ orderId, shopId, connection }) 
 
 const archiveSqlRepository = {
   assertNoActiveTerminalPayment,
+  linkQrCheckoutArchive,
   findTerminalAllocationForArchive: ({ shopId, orderId, paymentId, connection }) => (
     buildStripeTerminalModule({ connection }).findOrderAllocation({ shopId, orderId, paymentId })
   ),
@@ -583,6 +585,9 @@ const buildOrderArchiveModule = ({
     }
     const archiveResult = await repository.insertArchive({ archive, connection });
     const archiveOrderId = archiveResult.insertId;
+    if (order.order_source === "table_qr" && repository.linkQrCheckoutArchive) {
+      await repository.linkQrCheckoutArchive({ shopId: order.shopid, orderId: order.id, archiveId: archiveOrderId, connection });
+    }
     if (order.payment_provider === "mollie") {
       const linked = await repository.linkMollieQrToArchive({ shopId: order.shopid, orderId: order.id,
         archiveId: archiveOrderId, connection });
@@ -789,19 +794,20 @@ module.exports = {
       });
     });
   },
-  mOrdersbyUserId: (servicePointId, shopid, { omitNewDeliveries = false } = {}) => {
+  mOrdersbyUserId: (servicePointId, shopid, { omitNewDeliveries = false, tableQrOnly = false } = {}) => {
     return new Promise((resolve, reject) => {
       const query = `SELECT orders.*, users.username
         FROM orders
         LEFT JOIN users ON orders.customerID = users.id
         WHERE orders.shopid = ?
           ${omitNewDeliveries ? "AND orders.delivery_id IS NULL AND COALESCE(orders.fulfillment_type,'') <> 'delivery'" : ""}
-          AND (
+          ${tableQrOnly ? "AND orders.service_point_id = ? AND orders.order_source = 'table_qr' AND orders.status <> 0" : `AND (
             orders.service_point_id = ?
             OR (orders.service_point_id IS NULL AND orders.customerID = ?)
-          )
+          )`}
         ORDER BY orders.created DESC`;
-      conn.query(query, [shopid, servicePointId, servicePointId], (err, result) => {
+      const parameters = tableQrOnly ? [shopid, servicePointId] : [shopid, servicePointId, servicePointId];
+      conn.query(query, parameters, (err, result) => {
         if (!err) {
           resolve(result);
         } else {
@@ -1466,7 +1472,7 @@ const legacyAllArchivedOrders = module.exports.mAllArchivedOrders;
 const legacyAllOrders = module.exports.mAllOrder;
 // Preflight reads contain no address/details and never use a caller-less shop fallback.
 module.exports.findLegacyReadIdentity = async ({ id, shopId, archived = false }) => {
-  const rows = await queryResult(null, `SELECT shopid,CAST(delivery_id AS CHAR) delivery_id,fulfillment_type
+  const rows = await queryResult(null, `SELECT shopid, service_point_id, order_source, CAST(delivery_id AS CHAR) delivery_id,fulfillment_type
     FROM ${archived ? "archives" : "orders"} WHERE id=?${archived ? "" : " AND shopid=?"} LIMIT 1`, archived ? [id] : [id, shopId]);
   return rows[0] || null;
 };

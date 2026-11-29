@@ -51,6 +51,12 @@ if (require.main === module) {
         Origin: "https://shop.smarteat.test", "Access-Control-Request-Method": "PATCH", "Access-Control-Request-Headers": "content-type,x-csrf-token" } });
       assert.equal(preflight.status, 204);
       assert.match(preflight.headers["access-control-allow-headers"], /X-CSRF-Token/i);
+      const qrRecovery = await request("/api/stripe/payment-intents/qr-table", { method: "OPTIONS", headers: {
+        Origin: "https://shop.smarteat.test", "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type,authorization,x-csrf-token,x-checkout-token",
+      } });
+      assert.equal(qrRecovery.status, 204);
+      assert.match(qrRecovery.headers["access-control-allow-headers"], /X-Checkout-Token/i);
       assert.equal(mutations, 0);
       assert.equal((await request("/api/customer/addresses", { method: "OPTIONS", headers: { Origin: "https://shop.smarteat.test", "Access-Control-Request-Method": "TRACE" } })).status, 403);
       const checkout = await request("/api/orders/checkout", { method: "POST", headers: { Cookie: "smarteat_customer=opaque", Origin: "https://evil.test" } });

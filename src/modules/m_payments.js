@@ -178,6 +178,10 @@ const sqlRepository = {
     connection,
     `SELECT orders.id,
             orders.shopid,
+            orders.ordernumber,
+            orders.order_source,
+            orders.service_point_id,
+            orders.client_order_token,
             orders.payment_status,
             payments.stripe_payment_intent_id
      FROM orders

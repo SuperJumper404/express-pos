@@ -189,24 +189,36 @@ const withoutInternalCustomerProfile = row => {
   return result;
 };
 
+const isQrTableRead = req => req.sessionSubject === "service_point" && req.orderSource === "table_qr";
+const serializePublicOrder = row => {
+  const result = withoutInternalCustomerProfile(row);
+  delete result.client_order_token;
+  delete result.client_order_payload_hash;
+  return result;
+};
+
+const readOrders = async (req, res, servicePointId) => {
+  try {
+    const options = { omitNewDeliveries: !trustedDeliveryStaff(req) };
+    const tableQr = isQrTableRead(req);
+    if (tableQr && !req.servicePointId) return custom(res, 403, "Session table requise.");
+    const rows = tableQr
+      ? await mOrdersbyUserId(req.servicePointId, req.shopid, { ...options, tableQrOnly: true })
+      : servicePointId !== undefined
+        ? await mOrdersbyUserId(servicePointId, req.shopid, options)
+        : await mAllOrder(req.shopid, options);
+    return success(res, "Commandes récupérées.", null,
+      rows.map(req.sessionSubject === "service_point" ? serializePublicOrder : withoutInternalCustomerProfile));
+  } catch (error) {
+    return failed(res, "Erreur serveur.", error.message);
+  }
+};
+
 exports.allOrder = async (req, res) => {
-  mAllOrder(req.shopid, { omitNewDeliveries: !trustedDeliveryStaff(req) })
-    .then((response) => {
-      success(res, "Commandes récupérées.", null, response.map(withoutInternalCustomerProfile));
-    })
-    .catch((error) => {
-      failed(res, "Erreur serveur.", error.message);
-    });
+  return readOrders(req, res);
 };
 exports.ordersbyUserId = async (req, res) => {
-  const servicePointId = req.query.servicePointId || req.query.userId;
-  mOrdersbyUserId(servicePointId, req.shopid, { omitNewDeliveries: !trustedDeliveryStaff(req) })
-    .then((response) => {
-      success(res, "Commandes récupérées.", null, response.map(withoutInternalCustomerProfile));
-    })
-    .catch((error) => {
-      failed(res, "Erreur serveur.", error.message);
-    });
+  return readOrders(req, res, req.query.servicePointId || req.query.userId || null);
 };
 const buildPendingStripeOrderSync = ({
   getStripe: getStripeClient = getStripe,
@@ -251,6 +263,11 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
   try {
     const identity = await findIdentity({ id, shopId: req.shopid, ...(archived && { archived: true }) });
     if (!identity) return custom(res, 404, "Commande introuvable.", null, null);
+    const tableQr = isQrTableRead(req);
+    if (tableQr && (!req.servicePointId || String(identity.shopid) !== String(req.shopid) ||
+        String(identity.service_point_id) !== String(req.servicePointId) || identity.order_source !== "table_qr")) {
+      return custom(res, 404, "Commande introuvable.");
+    }
     if (isNewDelivery(identity) && (!trustedDeliveryStaff(req) || (archived && String(identity.shopid) !== String(req.shopid)))) {
       return custom(res, 404, "Commande introuvable.", null, null);
     }
@@ -270,7 +287,7 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
     const clientProfile = profileAllowed && first.customer_profile_id
       ? await customerPhone.getSummary({ shopId: Number(req.shopid), customerId: String(first.customer_profile_id) }) : null;
     const response = rows.map(row => {
-      const result = withoutInternalCustomerProfile(row);
+      const result = req.sessionSubject === "service_point" ? serializePublicOrder(row) : withoutInternalCustomerProfile(row);
       if (clientProfile) result.clientProfile = clientProfile;
       return result;
     });

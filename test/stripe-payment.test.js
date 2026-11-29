@@ -2858,6 +2858,7 @@ const runPayAtCounterIntentRaceContract = async () => {
     getShopInfo: async () => [{ id: 7, qr_payment_mode: "pay_at_counter" }],
     getPendingStripeOrderForCounter: async () => [{
       stripe_payment_intent_id: "pi_old",
+      order_source: "table_qr", service_point_id: 13, client_order_token: "counter-checkout",
     }],
     getStripe: () => ({
       paymentIntents: {
@@ -2871,7 +2872,8 @@ const runPayAtCounterIntentRaceContract = async () => {
     },
   });
   const response = makeResponse();
-  await controller({ params: { orderId: "42" }, shopid: 7 }, response);
+  await controller({ params: { orderId: "42" }, shopid: 7, servicePointId: 13,
+    sessionSubject: "service_point", orderSource: "table_qr", get: () => "counter-checkout" }, response);
   assert.strictEqual(receivedIntentId, "pi_old");
   assert.strictEqual(response.statusCode, 409);
   assert.strictEqual(response.payload.data.code, "STRIPE_PAYMENT_NOT_SETTLED");

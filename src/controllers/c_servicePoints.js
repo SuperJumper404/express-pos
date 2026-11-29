@@ -356,17 +356,18 @@ const buildServicePointsController = (repository) => {
   },
 
   createTableAccessSession: async (req, res) => {
+    const token = req.body && req.body.token;
+    if (!token) return custom(res, 422, "Token QR requis.", null, null);
+
+    let access;
     try {
-      const token = req.body && req.body.token;
-      if (!token) {
-        return custom(res, 422, "Token QR requis.", null, null);
-      }
+      access = verifyServicePointAccessToken(token);
+    } catch (_) {
+      return custom(res, 401, "Token QR invalide.", null, null);
+    }
+    if (access.source !== "table_qr") return custom(res, 401, "Token QR invalide.", null, null);
 
-      const access = verifyServicePointAccessToken(token);
-      if (access.source !== "table_qr") {
-        return custom(res, 401, "Token QR invalide.", null, null);
-      }
-
+    try {
       const point = await getRepository().findServicePoint({
         servicePointId: access.servicePointId,
         shopId: access.shopId,
@@ -394,8 +395,8 @@ const buildServicePointsController = (repository) => {
         source: "table_qr",
         token: sessionToken,
       });
-    } catch (error) {
-      return custom(res, 401, error.message || "Token QR invalide.", null, null);
+    } catch (_) {
+      return custom(res, 503, "Connexion table indisponible. Réessayez.", null, { code: "TABLE_ACCESS_UNAVAILABLE" });
     }
   },
 

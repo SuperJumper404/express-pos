@@ -37,14 +37,17 @@ async function counter(statuses, cancel) {
   const result = { transitions: 0 };
   const controller = buildMarkQrTablePaymentAtCounter({
     getShopInfo: async () => [{ qr_payment_mode: 'pay_at_counter' }],
-    getPendingStripeOrderForCounter: async () => [{ stripe_payment_intent_id: 'pi_qr' }],
+    getPendingStripeOrderForCounter: async () => [{ stripe_payment_intent_id: 'pi_qr',
+      order_source: 'table_qr', service_point_id: 5, client_order_token: 'checkout' }],
+    getStripeOrderForCancellation: async () => ({ payment_status: 'requires_payment' }),
     getStripe: () => ({ paymentIntents: {
       retrieve: async () => ({ id: 'pi_qr', status: statuses.shift() }),
       cancel,
     } }),
     markStripeOrderPayAtCounter: async () => { result.transitions++; return { orderId: 42 }; },
   });
-  await controller({ params: { orderId: '42' }, shopid: 7 }, {
+  await controller({ params: { orderId: '42' }, shopid: 7, servicePointId: 5,
+    orderSource: 'table_qr', sessionSubject: 'service_point', get: () => 'checkout' }, {
     status(code) { result.status = code; return this; },
     json(body) { result.data = body.data; },
   });
@@ -65,5 +68,5 @@ test('Stripe status is re-read when the online payment finishes during cancellat
   const paid = await counter(['processing', 'succeeded'], async () => { throw new Error('Cannot cancel'); });
   assert.equal(paid.transitions, 0);
   assert.equal(paid.status, 409);
-  assert.equal(paid.data.state, 'paid');
+  assert.equal(paid.data.state, 'awaiting_payment');
 });

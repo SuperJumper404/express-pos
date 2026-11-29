@@ -21,6 +21,7 @@ const { hashTrackingToken } = require("../helpers/deliveryTrackingToken");
 const { calculateDiscount } = require("../helpers/discount");
 const { normalizePaymentMethod } = require("../helpers/paymentMethod");
 const { registerMethod, recordRegisterSettlement } = require("./m_deliveryRegisterPayments");
+const { findQrCheckout, qrCheckoutView, recordQrCheckout } = require("./m_qrCheckoutRecovery");
 
 const RESERVATION_TTL_MS = envSTRIPESTOCKRESERVATIONMINUTES * 60 * 1000;
 
@@ -422,8 +423,12 @@ const sqlRepository = {
 
   findOrderByToken: async ({ shopId, token, connection }) => {
     const [active] = await queryResult(connection,
-      `SELECT id, shopid, subtotal, payment_status, client_order_payload_hash
+      `SELECT id, shopid, subtotal, payment_status, client_order_payload_hash, order_source, client_order_token
        FROM orders WHERE shopid = ? AND client_order_token = ? LIMIT 1`, [shopId, token]);
+    if (active && active.order_source !== "table_qr") return active;
+    if (active && active.client_order_token !== token) return { id: active.id };
+    const qr = await findQrCheckout({ shopId, token, connection });
+    if (qr) return qr;
     if (active) return active;
     // A delivery checkout token remains occupied after its active order is archived.
     const [durable] = await queryResult(connection,
@@ -569,10 +574,28 @@ const sqlRepository = {
 const findById = (rows, id) => rows.find((row) => String(row.id) === String(id));
 const replayResult = (order) => ({
   orderId: order.id,
+  ...(order.ordernumber != null && { orderNumber: String(order.ordernumber) }),
   total: parseMoney(order.subtotal),
   idempotent_replay: true,
   payment_status: order.payment_status,
 });
+
+const checkoutReplay = (order, checkout, payloadHash) => {
+  if (order.original_provider && checkout.sessionSubject === "service_point" &&
+      checkout.orderSource === "table_qr" && checkout.servicePointId === Number(order.service_point_id)) {
+    const view = qrCheckoutView(order);
+    if (view.state === "closed") {
+      throw new DomainError(409, "QR_CHECKOUT_CLOSED", "Cette tentative est terminée.", view);
+    }
+    if (order.archive_id != null) {
+      throw new DomainError(409, "QR_CHECKOUT_ALREADY_ACCEPTED", "Cette commande a déjà été transmise.", view);
+    }
+  }
+  if (String(order.client_order_payload_hash) !== payloadHash) {
+    throw new DomainError(409, "IDEMPOTENCY_KEY_REUSED", "The client order token was already used for another payload");
+  }
+  return replayResult(order);
+};
 
 const applyDiscountToItems = (items, discountAmount) => {
   const discountCents = Math.round(Number(discountAmount || 0) * 100);
@@ -649,6 +672,9 @@ const buildCheckoutController = ({ checkout, logger = console }) => async (req, 
       return custom(res, error.status, error.message, null, data);
     }
     if (body.fulfillment_type === "delivery") logger.error("Transactional delivery checkout failed");
+    else if (req.sessionSubject === "service_point" && req.orderSource === "table_qr") {
+      logger.error("Transactional table checkout failed", { code: error.code || "INTERNAL_ERROR" });
+    }
     else logger.error("Transactional checkout failed", error);
     return custom(res, 500, "Erreur serveur.", null, { code: "INTERNAL_ERROR" });
   }
@@ -935,14 +961,7 @@ const buildCheckoutModule = ({
       });
       if (existing) {
         if (isDelivery) throw new DomainError(409, "DELIVERY_IDEMPOTENCY_CONFLICT", "Checkout token is already used");
-        if (String(existing.client_order_payload_hash) !== payloadHash) {
-          throw new DomainError(
-            409,
-            "IDEMPOTENCY_KEY_REUSED",
-            "The client order token was already used for another payload",
-          );
-        }
-        return replayResult(existing);
+        return checkoutReplay(existing, checkout, payloadHash);
       }
 
       if (qrOnline) {
@@ -1088,10 +1107,12 @@ const buildCheckoutModule = ({
           [checkout.shopId, checkout.verifiedCustomer.customerId]);
         if (!owner) throw invalidRequest("customer_session");
       }
+      const orderNumber = String(timestampDate.valueOf()).slice(-4).padStart(4, "0");
+      const tableQr = checkout.sessionSubject === "service_point" && checkout.orderSource === "table_qr";
       const orderResult = await repository.insertOrder({
         order: {
           shopid: checkout.shopId,
-          ordernumber: String(timestampDate.valueOf()).slice(-4).padStart(4, "0"),
+          ordernumber: orderNumber,
           customer: checkout.customer.name,
           phone: checkout.customer.phone,
           customerID: checkout.customer.id,
@@ -1121,6 +1142,10 @@ const buildCheckoutModule = ({
         connection,
       });
       const orderId = orderResult.insertId;
+      if (tableQr && repository === sqlRepository) {
+        await recordQrCheckout({ connection, checkout, orderId, orderNumber,
+          provider: paymentState.payment_provider, stripeConfig: input.qrStripeConfig });
+      }
 
       await releaseExpiredReservations({ connection });
 
@@ -1262,6 +1287,7 @@ const buildCheckoutModule = ({
         shopId: checkout.shopId, orderId, paymentKey: `counter:${orderId}`, paidCents: Math.round(total * 100) });
       const result = {
         orderId,
+        ...(tableQr && repository === sqlRepository && { orderNumber }),
         total,
         idempotent_replay: false,
         payment_status: paymentState.payment_status,
@@ -1303,14 +1329,14 @@ const buildCheckoutModule = ({
         shopId: checkout.shopId,
         token: checkout.clientOrderToken,
       });
-      if (!winner || String(winner.client_order_payload_hash) !== payloadHash) {
+      if (!winner) {
         throw new DomainError(
           409,
           "IDEMPOTENCY_KEY_REUSED",
           "The client order token was already used for another payload",
         );
       }
-      return replayResult(winner);
+      return checkoutReplay(winner, checkout, payloadHash);
     }
   };
 

@@ -52,6 +52,7 @@ routers
   .post(
     "/stripe/payment-intents/qr-table",
     authentication,
+    stripe.resumeQrTablePaymentIntent,
     attachCheckoutCustomerSession,
     requireCustomerCsrfIfPresent,
     stripe.createQrTablePaymentIntent,

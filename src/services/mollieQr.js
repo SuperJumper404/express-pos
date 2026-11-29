@@ -27,19 +27,12 @@ async function reserveAttempt({ connection, checkout, orderId, total }, merchant
 
 async function findOwned(shopId, pointId, orderId, token) {
   if (!Number.isSafeInteger(Number(orderId)) || Number(orderId) < 1 || typeof token !== 'string' || !token) throw missing();
-  const [row] = await query(pool, `SELECT * FROM mollie_qr_attempts WHERE shop_id=? AND service_point_id=?
-    AND order_id=? AND token_hash=?`, [shopId, pointId, orderId, tokenHash(token)]);
+  const [row] = await query(pool, `SELECT m.*, q.order_number FROM mollie_qr_attempts m
+    LEFT JOIN qr_checkout_attempts q ON q.shop_id = m.shop_id AND q.order_id = m.order_id
+    WHERE m.shop_id=? AND m.service_point_id=? AND m.order_id=? AND m.token_hash=?`,
+  [shopId, pointId, orderId, tokenHash(token)]);
   if (!row) throw missing();
   return row;
-}
-
-async function hasAttempt(shopId, pointId, token) {
-  if (typeof token !== 'string' || !token.trim() || token.trim().length > 64) return false;
-  const normalized = token.trim();
-  const [row] = await query(pool, `SELECT 1 FROM orders o JOIN mollie_qr_attempts a ON a.order_id=o.id AND a.shop_id=o.shopid
-    WHERE o.shopid=? AND o.client_order_token=? AND a.service_point_id=? AND a.token_hash=? LIMIT 1`,
-    [shopId, normalized, pointId, tokenHash(normalized)]);
-  return Boolean(row);
 }
 
 async function request(attempt, path, options = {}) {
@@ -339,5 +332,5 @@ async function runMollieQrMaintenance() {
   }
 }
 
-module.exports = { reserveAttempt, findOwned, hasAttempt, reconcile, webhook, pending, runMollieQrMaintenance,
+module.exports = { reserveAttempt, findOwned, reconcile, webhook, pending, runMollieQrMaintenance,
   validateUrls() { trustedUrl(urls().returnUrl); trustedUrl(urls().webhookBase); } };

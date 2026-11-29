@@ -5,6 +5,7 @@ const { buildLoyaltyPhoneCheckout } = require('../helpers/middleware/loyaltyPhon
 const { custom } = require('../helpers/response');
 const DomainError = require('../helpers/domainError');
 const { createCheckout, normalizeCheckoutRequestBody, checkoutCustomerContext } = require('../modules/m_checkout');
+const { findQrCheckout, normalizeToken, qrCheckoutView } = require('../modules/m_qrCheckoutRecovery');
 const { mGetShopInfo } = require('../modules/m_shop');
 const { getMollieBankMethods } = require('../modules/m_paymentProvider');
 const { getMollieConnection, requestMollie } = require('../services/mollieApi');
@@ -15,9 +16,9 @@ const path = '/mollie/payments/qr-table';
 const attachCustomer = buildLoyaltyPhoneCheckout({ attachOptionalCustomerSession });
 function handle(work) {
   return async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
       const result = await work(req);
-      res.set('Cache-Control', 'no-store');
       return custom(res, 200, 'Paiement Mollie.', null, result);
     } catch (error) {
       if (error instanceof DomainError) {
@@ -37,7 +38,29 @@ function requireTable(req, res, next) {
   next();
 }
 
+const withOrderNumber = (row, result) => ({ ...result, ...(row.order_number && { orderNumber: row.order_number }) });
+
+async function resumeCheckout(req, orderId, token, bankMethod) {
+  const row = await qr.findOwned(req.shopid, req.servicePointId, orderId, token);
+  if ((row.bank_method || null) !== (bankMethod || null)) {
+    throw new DomainError(409, 'MOLLIE_QR_METHOD_CHANGED', 'Le moyen de cette tentative est déjà fixé. Reprenez le paiement en cours.');
+  }
+  return withOrderNumber(row, await qr.reconcile(row));
+}
+
 router.post(path, authentication, requireTable, attachCustomer, requireCustomerCsrfIfPresent, handle(async req => {
+  const token = normalizeToken(req.body.client_order_token);
+  const bankMethod = req.body.mollie_bank_method;
+  const previous = await findQrCheckout({ shopId: req.shopid, servicePointId: req.servicePointId, token });
+  if (previous) {
+    const view = qrCheckoutView(previous);
+    if (view.state === 'closed') throw new DomainError(409, 'QR_CHECKOUT_CLOSED', 'Cette tentative est terminée.', view);
+    if (previous.original_provider !== 'mollie') {
+      throw new DomainError(409, 'IDEMPOTENCY_KEY_REUSED', 'Le moyen de paiement est déjà fixé.');
+    }
+    return resumeCheckout(req, view.orderId, token, bankMethod);
+  }
+
   const input = normalizeCheckoutRequestBody(req.body, { paymentModeOverride: 'mollie' });
   if (input.fulfillmentType && input.fulfillmentType !== 'dine_in' || input.isTakeaway) {
     throw new DomainError(422, 'MOLLIE_TABLE_REQUIRED', 'Le paiement est réservé aux commandes à table.');
@@ -45,9 +68,7 @@ router.post(path, authentication, requireTable, attachCustomer, requireCustomerC
   qr.validateUrls();
   const merchant = await getMollieConnection(req.shopid);
   const bankMethods = await getMollieBankMethods(req.shopid);
-  const bankMethod = req.body.mollie_bank_method;
-  if ((bankMethods.length || bankMethod !== undefined) &&
-      !await qr.hasAttempt(req.shopid, req.servicePointId, input.clientOrderToken)) {
+  if (bankMethods.length || bankMethod !== undefined) {
     if (!bankMethods.includes(bankMethod) || !merchant?.profileId) {
       throw new DomainError(422, 'MOLLIE_QR_METHOD_INVALID', 'Choisissez Bancontact ou Pay by Bank.');
     }
@@ -79,11 +100,7 @@ router.post(path, authentication, requireTable, attachCustomer, requireCustomerC
       await qr.reserveAttempt(context, merchant, bankMethod);
     },
   });
-  const row = await qr.findOwned(req.shopid, req.servicePointId, checkout.orderId, input.clientOrderToken);
-  if ((row.bank_method || null) !== (bankMethod || null)) {
-    throw new DomainError(409, 'MOLLIE_QR_METHOD_CHANGED', 'Le moyen de cette tentative est déjà fixé. Reprenez le paiement en cours.');
-  }
-  return qr.reconcile(row);
+  return resumeCheckout(req, checkout.orderId, token, bankMethod);
 }));
 
 function owned(action) {
@@ -99,7 +116,7 @@ function owned(action) {
     if (action === 'cancel' && result.state !== 'canceled' || action === 'counter' && result.state !== 'counter') {
       throw qr.pending(row.bank_method && action === 'counter' ? result : undefined);
     }
-    return result;
+    return withOrderNumber(row, result);
   });
 }
 
