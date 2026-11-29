@@ -817,7 +817,7 @@ test("cashregister authorization rejects staff without permission and allows per
 test("every cashier Terminal route binds authentication and cashregister authorization", () => {
   const paths = ["../src/controllers/c_stripe", "../src/controllers/c_orderEditing", "../src/routers/r_stripe"].map(require.resolve);
   const previous = paths.map((p) => require.cache[p]);
-  require.cache[paths[0]] = { exports: Object.fromEntries(["getConnectStatus", "createConnectOnboardingLink", "createQrTablePaymentIntent", "cancelQrTablePaymentIntent", "markQrTablePaymentAtCounter", "refundPaidOrder", "handleWebhook"].map((name) => [name, () => {}])) };
+  require.cache[paths[0]] = { exports: Object.fromEntries(["getConnectStatus", "createConnectOnboardingLink", "createQrTablePaymentIntent", "getStripeQrPaymentStatus", "cancelQrTablePaymentIntent", "markQrTablePaymentAtCounter", "refundPaidOrder", "handleWebhook"].map((name) => [name, () => {}])) };
   require.cache[paths[1]] = { exports: { replacementPayment: () => {} } };
   delete require.cache[paths[2]];
   try {

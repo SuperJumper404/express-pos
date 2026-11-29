@@ -3,6 +3,7 @@ const { withTransaction } = require("../helpers/withTransaction");
 const DomainError = require("../helpers/domainError");
 
 const providers = new Set(["stripe", "mollie"]);
+const channels = new Set(["qr", "terminal"]);
 const normalizePaymentProvider = (provider) => provider === "mollie" ? "mollie" : "stripe";
 const missingShop = () => new DomainError(404, "PAYMENT_SHOP_NOT_FOUND", "Établissement introuvable.");
 const changedProvider = () => new DomainError(409, "PAYMENT_PROVIDER_CHANGED", "Le prestataire de paiement a changé. Actualisez cette page.");
@@ -23,27 +24,52 @@ async function ensurePaymentProvider(shopId, expected, db = pool) {
 
 const mollieBankMethods = Object.freeze(["bancontact", "paybybank"]);
 
-async function getMollieBankMethods(shopId, db = pool) {
-  if (process.env.APP_ENV !== "staging" || String(shopId) !== process.env.MOLLIE_QR_BANK_SHOP ||
-      !process.env.MOLLIE_QR_BANK_ORGANIZATION || !require("../services/mollieOAuth").readMollieConfig()?.checkoutConfigured) return [];
-  const [[connection]] = await db.execute(
-    "SELECT organization_id, profile_id FROM mollie_connections WHERE shopid = ?" + (db !== pool ? " FOR SHARE" : ""),
-    [shopId],
-  );
+const hasBankConfiguration = (shopId) => process.env.APP_ENV === "staging" &&
+  String(shopId) === process.env.MOLLIE_QR_BANK_SHOP && Boolean(process.env.MOLLIE_QR_BANK_ORGANIZATION &&
+    require("../services/mollieOAuth").readMollieConfig()?.checkoutConfigured);
+
+function resolveBankMethods(connection) {
   return connection?.profile_id && connection.organization_id === process.env.MOLLIE_QR_BANK_ORGANIZATION ? mollieBankMethods : [];
 }
 
-async function ensureQrPaymentProvider(shopId, expected, db = pool) {
-  if ((await getMollieBankMethods(shopId, db)).length) {
-    if (expected !== "mollie") throw changedProvider();
-    return expected;
+function resolveQrSettings(shop, bankMethods) {
+  const qrProvider = shop.qr_payment_provider ||
+    (bankMethods.length ? "mollie" : normalizePaymentProvider(shop.active_payment_provider));
+  return { qrProvider, qrBankMethods: qrProvider === "mollie" ? bankMethods : [] };
+}
+
+async function getQrPaymentSettings(shopId, db = pool, shop) {
+  const lock = db !== pool ? " FOR SHARE" : "";
+  if (!shop) {
+    [[shop]] = await db.execute(
+      "SELECT active_payment_provider, qr_payment_provider FROM shop WHERE id = ?" + lock,
+      [shopId],
+    );
+    if (!shop) throw missingShop();
   }
-  return ensurePaymentProvider(shopId, expected, db);
+  let bankMethods = [];
+  if (shop.qr_payment_provider !== "stripe" && hasBankConfiguration(shopId)) {
+    const [[connection]] = await db.execute(
+      "SELECT organization_id, profile_id FROM mollie_connections WHERE shopid = ?" + lock,
+      [shopId],
+    );
+    bankMethods = resolveBankMethods(connection);
+  }
+  return resolveQrSettings(shop, bankMethods);
+}
+
+async function getMollieBankMethods(shopId, db) {
+  return (await getQrPaymentSettings(shopId, db)).qrBankMethods;
+}
+
+async function ensureQrPaymentProvider(shopId, expected, db = pool) {
+  if ((await getQrPaymentSettings(shopId, db)).qrProvider !== expected) throw changedProvider();
+  return expected;
 }
 
 async function getPaymentProviderSettings(shopId, db = pool, lock = false) {
   const [[shop]] = await db.execute(
-    `SELECT active_payment_provider, stripe_account_id, stripe_charges_enabled, stripe_payouts_enabled
+    `SELECT active_payment_provider, qr_payment_provider, stripe_account_id, stripe_charges_enabled, stripe_payouts_enabled
      FROM shop WHERE id = ? ${lock ? "FOR UPDATE" : ""}`,
     [shopId],
   );
@@ -53,8 +79,11 @@ async function getPaymentProviderSettings(shopId, db = pool, lock = false) {
      FROM mollie_connections WHERE shopid = ? ${lock ? "FOR UPDATE" : ""}`,
     [shopId],
   );
+  const availableQrBankMethods = hasBankConfiguration(shopId) ? resolveBankMethods(connection) : [];
   return {
     activeProvider: normalizePaymentProvider(shop.active_payment_provider),
+    ...resolveQrSettings(shop, availableQrBankMethods),
+    availableQrBankMethods,
     stripe: {
       accountId: shop.stripe_account_id || null,
       ready: Boolean(shop.stripe_account_id && Number(shop.stripe_charges_enabled) && Number(shop.stripe_payouts_enabled)),
@@ -72,8 +101,8 @@ function updateMollieProfile({ shopId, organizationId, profileId }) {
     const current = await getPaymentProviderSettings(shopId, db, true);
     if (current.mollie?.organizationId !== organizationId) throw changedProvider();
     if (current.mollie.profileId === profileId) return;
-    if (current.activeProvider === "mollie") {
-      throw new DomainError(409, "MOLLIE_PROFILE_ACTIVE", "Passez sur Stripe avant de changer le profil Mollie actif.");
+    if (current.activeProvider === "mollie" || current.qrProvider === "mollie") {
+      throw new DomainError(409, "MOLLIE_PROFILE_ACTIVE", "Passez les QR codes et les TPE sur Stripe avant de modifier le profil Mollie.");
     }
     await db.execute("UPDATE mollie_connections SET profile_id = ? WHERE shopid = ? AND organization_id = ?",
       [profileId, shopId, organizationId]);
@@ -101,28 +130,38 @@ async function hasTerminalCoverage(db, { shopId, previous, provider, profileId, 
   return !missing;
 }
 
-function applyPaymentProvider({ shopId, before, provider, testMode }) {
+const providerForChannel = (settings, channel) => channel === "qr" ? settings.qrProvider : settings.activeProvider;
+
+function applyPaymentProvider({ shopId, before, provider, channel, testMode }) {
   return withTransaction(async (db) => {
     const current = await getPaymentProviderSettings(shopId, db, true);
-    if (current.activeProvider === provider) return true;
-    if (before.activeProvider !== current.activeProvider ||
+    if (providerForChannel(current, channel) === provider) return true;
+    if (providerForChannel(before, channel) !== providerForChannel(current, channel) ||
         (provider === "stripe" && before.stripe.accountId !== current.stripe.accountId) ||
         (provider === "mollie" && (!current.mollie || before.mollie.organizationId !== current.mollie.organizationId ||
           before.mollie.profileId !== current.mollie.profileId))) throw changedProvider();
+    if (channel === "qr") {
+      await db.execute("UPDATE shop SET qr_payment_provider = ? WHERE id = ?", [provider, shopId]);
+      return true;
+    }
     if (!await hasTerminalCoverage(db, { shopId, previous: before.activeProvider, provider,
       profileId: current.mollie?.profileId, testMode })) return false;
-    await db.execute("UPDATE shop SET active_payment_provider = ? WHERE id = ?", [provider, shopId]);
+    // Before a shop selects a QR provider, it inherits the legacy setting.
+    await db.execute("UPDATE shop SET qr_payment_provider = COALESCE(qr_payment_provider, ?), active_payment_provider = ? WHERE id = ?",
+      [current.qrProvider, provider, shopId]);
     return true;
   });
 }
 
 function buildProviderSwitcher({ load = getPaymentProviderSettings, checkStripe, checkMollie, apply = applyPaymentProvider } = {}) {
-  return async (shopId, provider) => {
+  return async (shopId, provider, channel = "terminal") => {
     if (!providers.has(provider)) throw new DomainError(422, "PAYMENT_PROVIDER_INVALID", "Choisissez Stripe ou Mollie.");
+    if (!channels.has(channel)) throw new DomainError(422, "PAYMENT_CHANNEL_INVALID", "Choisissez les QR codes ou les TPE.");
     const before = await load(shopId);
-    if (before.activeProvider === provider) return provider;
-    const readiness = provider === "stripe" ? await checkStripe(shopId, before.stripe) : await checkMollie(shopId, before.mollie);
-    if (!await apply({ shopId, before, provider, testMode: readiness?.testMode })) {
+    if (providerForChannel(before, channel) === provider) return provider;
+    const readiness = provider === "stripe" ? await checkStripe(shopId, before.stripe) :
+      await checkMollie(shopId, before.mollie, channel, before.availableQrBankMethods || []);
+    if (!await apply({ shopId, before, provider, channel, testMode: readiness?.testMode })) {
       throw new DomainError(409, "PAYMENT_TERMINALS_NOT_READY",
         "Attribuez un terminal en ligne du nouveau prestataire à chaque caisse et borne utilisant actuellement un TPE.");
     }
@@ -132,6 +171,6 @@ function buildProviderSwitcher({ load = getPaymentProviderSettings, checkStripe,
 
 module.exports = {
   normalizePaymentProvider, getActivePaymentProvider, ensurePaymentProvider,
-  getMollieBankMethods, ensureQrPaymentProvider,
+  getQrPaymentSettings, getMollieBankMethods, ensureQrPaymentProvider,
   getPaymentProviderSettings, updateMollieProfile, buildProviderSwitcher,
 };

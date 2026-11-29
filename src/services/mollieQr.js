@@ -33,6 +33,15 @@ async function findOwned(shopId, pointId, orderId, token) {
   return row;
 }
 
+async function hasAttempt(shopId, pointId, token) {
+  if (typeof token !== 'string' || !token.trim() || token.trim().length > 64) return false;
+  const normalized = token.trim();
+  const [row] = await query(pool, `SELECT 1 FROM orders o JOIN mollie_qr_attempts a ON a.order_id=o.id AND a.shop_id=o.shopid
+    WHERE o.shopid=? AND o.client_order_token=? AND a.service_point_id=? AND a.token_hash=? LIMIT 1`,
+    [shopId, normalized, pointId, tokenHash(normalized)]);
+  return Boolean(row);
+}
+
 async function request(attempt, path, options = {}) {
   return api().requestMollie(attempt.shop_id, path, {
     ...options, organizationId: attempt.organization_id, testMode: Boolean(Number(attempt.test_mode)),
@@ -330,5 +339,5 @@ async function runMollieQrMaintenance() {
   }
 }
 
-module.exports = { reserveAttempt, findOwned, reconcile, webhook, pending, runMollieQrMaintenance,
+module.exports = { reserveAttempt, findOwned, hasAttempt, reconcile, webhook, pending, runMollieQrMaintenance,
   validateUrls() { trustedUrl(urls().returnUrl); trustedUrl(urls().webhookBase); } };

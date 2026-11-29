@@ -15,12 +15,20 @@ test("only the configured staging shop uses bank QR methods independently of ter
   process.env.MOLLIE_QR_BANK_SHOP = "7";
   process.env.MOLLIE_QR_BANK_ORGANIZATION = "org_expected";
   let organization = "org_expected";
+  let qrProvider = null;
   const db = { execute: async (sql) => [[sql.includes("mollie_connections")
-    ? { organization_id: organization, profile_id: "pfl_current" } : { active_payment_provider: "stripe" }]] };
+    ? { organization_id: organization, profile_id: "pfl_current" } : {
+      active_payment_provider: "stripe", qr_payment_provider: qrProvider,
+    }]] };
   assert.deepEqual(await getMollieBankMethods(7, db), ["bancontact", "paybybank"]);
   await ensureQrPaymentProvider(7, "mollie", db);
   await assert.rejects(() => ensureQrPaymentProvider(7, "stripe", db), { code: "PAYMENT_PROVIDER_CHANGED" });
   await ensurePaymentProvider(7, "stripe", db);
+  qrProvider = "stripe";
+  assert.deepEqual(await getMollieBankMethods(7, db), []);
+  await ensureQrPaymentProvider(7, "stripe", db);
+  await assert.rejects(() => ensureQrPaymentProvider(7, "mollie", db), { code: "PAYMENT_PROVIDER_CHANGED" });
+  qrProvider = null;
   assert.deepEqual(await getMollieBankMethods(8, db), []);
   organization = "org_other";
   assert.deepEqual(await getMollieBankMethods(7, db), []);
@@ -60,6 +68,53 @@ test("an activation with unavailable target terminals leaves the previous provid
   coverage = true;
   assert.equal(await switchProvider(7, "mollie"), "mollie");
   assert.deepEqual(saved, ["mollie"]);
+});
+
+test("the QR channel can switch independently of the provider selected for terminals", async () => {
+  const changes = [];
+  const switchProvider = buildProviderSwitcher({
+    load: async () => ({ activeProvider: "mollie", qrProvider: "stripe", mollie: { profileId: "pfl_qr" } }),
+    checkMollie: async (_shopId, _connection, channel) => assert.equal(channel, "qr"),
+    apply: async ({ provider, channel }) => { changes.push({ provider, channel }); return true; },
+  });
+  assert.equal(await switchProvider(7, "mollie", "qr"), "mollie");
+  assert.deepEqual(changes, [{ provider: "mollie", channel: "qr" }]);
+  await assert.rejects(() => switchProvider(7, "stripe", "unknown"), { code: "PAYMENT_CHANNEL_INVALID" });
+});
+
+test("an existing shop keeps its QR provider when its terminals switch", async (t) => {
+  const pool = require("../src/config/dbPool");
+  const shop = { active_payment_provider: "stripe", qr_payment_provider: null, stripe_account_id: "acct_test" };
+  let terminalChecks = 0;
+  const execute = async (sql, params) => {
+    if (sql.includes("SELECT active_payment_provider")) return [[{ ...shop }]];
+    if (sql.includes("FROM mollie_connections")) return [[{ organization_id: "org_test", profile_id: "pfl_test" }]];
+    if (sql.includes("FROM stripe_terminal_readers")) {
+      terminalChecks++;
+      return [[]];
+    }
+    if (sql.includes("COALESCE(qr_payment_provider")) {
+      shop.qr_payment_provider ??= params[0];
+      shop.active_payment_provider = params[1];
+    } else {
+      assert.match(sql, /UPDATE shop SET qr_payment_provider =/);
+      shop.qr_payment_provider = params[0];
+    }
+    return [{ affectedRows: 1 }];
+  };
+  t.mock.method(pool, "execute", execute);
+  t.mock.method(pool, "getConnection", async () => ({ execute,
+    beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {} }));
+  const switchProvider = buildProviderSwitcher({ checkMollie: async () => {}, checkStripe: async () => {} });
+  await switchProvider(7, "mollie", "terminal");
+  assert.equal(shop.active_payment_provider, "mollie");
+  assert.equal(shop.qr_payment_provider, "stripe");
+  await switchProvider(7, "mollie", "qr");
+  assert.equal(terminalChecks, 1, "only a terminal switch checks the reader assignments");
+  assert.equal(shop.qr_payment_provider, "mollie");
+  await switchProvider(7, "stripe", "terminal");
+  assert.equal(shop.active_payment_provider, "stripe");
+  assert.equal(shop.qr_payment_provider, "mollie");
 });
 
 test("refreshes a shop's OAuth token under lock and sends testmode only for its request", async () => {
@@ -116,11 +171,14 @@ test("activates Mollie only with a verified profile, card payments and all requi
     "terminals.read", "terminals.write", "refunds.read", "refunds.write"];
   let haveRefunds = false;
   let payoutsReady = false;
+  let qrProvider = "stripe";
   const changes = [];
   const requests = [];
   const controller = buildPaymentProviderController({
     getSettings: async () => ({
       activeProvider: "stripe",
+      qrProvider,
+      stripe: { accountId: "acct_demo", ready: true },
       mollie: { organizationId: "org_demo", profileId: "pfl_demo" },
     }),
     getMollieConfig: () => ({ checkoutConfigured: true, testMode: false }),
@@ -141,12 +199,13 @@ test("activates Mollie only with a verified profile, card payments and all requi
       if (path === "/v2/onboarding/me") return { canReceivePayments: true, canReceiveSettlements: payoutsReady };
       assert.fail(path);
     },
-    apply: async ({ provider, testMode }) => {
-      changes.push({ provider, testMode });
+    apply: async ({ provider, channel, testMode }) => {
+      changes.push({ provider, channel, testMode });
+      qrProvider = provider;
       return true;
     },
   });
-  const activate = () => controller.change({ shopid: 7, body: { provider: "mollie" } }, {
+  const activate = () => controller.change({ shopid: 7, body: { provider: "mollie", channel: "qr" } }, {
     status(status) { return { json: (value) => ({ status, value }) }; },
   });
   const missingGrant = await activate();
@@ -157,8 +216,10 @@ test("activates Mollie only with a verified profile, card payments and all requi
   assert.equal(missingPayouts.value.data.code, "MOLLIE_PROFILE_NOT_READY");
   assert.deepEqual(changes, []);
   payoutsReady = true;
-  assert.deepEqual((await activate()).value.data, { activeProvider: "mollie" });
-  assert.deepEqual(changes, [{ provider: "mollie", testMode: false }]);
+  const activated = (await activate()).value.data;
+  assert.equal(activated.activeProvider, "stripe");
+  assert.equal(activated.qrProvider, "mollie");
+  assert.deepEqual(changes, [{ provider: "mollie", channel: "qr", testMode: false }]);
   assert.equal(requests.length, 12);
 });
 
