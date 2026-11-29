@@ -94,7 +94,7 @@ jobs:
 
             # Retrouve, sans l'afficher, le mot de passe root qui a initialisé le volume MySQL.
             DB_ROOT_PASSWORD=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$DB_CONTAINER" | sed -n 's/^MYSQL_ROOT_PASSWORD=//p' | tail -n 1)
-            if ! docker exec -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "$DB_CONTAINER" mysqladmin ping -uroot --protocol=socket >/dev/null 2>&1; then
+            if ! docker exec -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "$DB_CONTAINER" mysql -uroot --protocol=socket -Nse 'SELECT 1' >/dev/null 2>&1; then
               CANDIDATE_DIR=$(mktemp -d "$HOME/.mysql-auth-candidates.XXXXXX")
               trap 'rm -f "$CANDIDATE_DIR"/*.env; rmdir "$CANDIDATE_DIR" 2>/dev/null || true' EXIT
               while IFS= read -r commit; do
@@ -113,14 +113,14 @@ jobs:
                 [[ -f "$candidate_file" ]] || continue
                 candidate=$(docker exec -i "$APP_CONTAINER" node -e 'let data="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>data+=chunk);process.stdin.on("end",()=>process.stdout.write(require("dotenv").parse(data).MYSQL_ROOT_PASSWORD||""));' < "$candidate_file")
                 [[ -n "$candidate" ]] || continue
-                if docker exec -e "MYSQL_PWD=$candidate" "$DB_CONTAINER" mysqladmin ping -uroot --protocol=socket >/dev/null 2>&1; then
+                if docker exec -e "MYSQL_PWD=$candidate" "$DB_CONTAINER" mysql -uroot --protocol=socket -Nse 'SELECT 1' >/dev/null 2>&1; then
                   DB_ROOT_PASSWORD="$candidate"
                   break
                 fi
               done < <(find "$CANDIDATE_DIR" -maxdepth 1 -type f -name '*.env' -print | sort -r)
 
               test -n "$DB_ROOT_PASSWORD"
-              docker exec -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "$DB_CONTAINER" mysqladmin ping -uroot --protocol=socket >/dev/null 2>&1
+              docker exec -e "MYSQL_PWD=$DB_ROOT_PASSWORD" "$DB_CONTAINER" mysql -uroot --protocol=socket -Nse 'SELECT 1' >/dev/null 2>&1
               rm -f "$CANDIDATE_DIR"/*.env
               rmdir "$CANDIDATE_DIR"
               trap - EXIT
