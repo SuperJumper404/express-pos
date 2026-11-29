@@ -22,82 +22,89 @@ concurrency:
 jobs:
   production:
     if: github.ref == 'refs/heads/master'
-    runs-on: smarteat-runner-backend
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Deploy on server with Docker Compose
-        uses: appleboy/ssh-action@v1.0.3
+      - name: Verify SSH identity and deploy with Docker Compose
+        shell: bash
         env:
+          SSHPASS: ${{ secrets.GOOGLE_VM_PASSWORD }}
           OPERATION: ${{ inputs.operation }}
           DEPLOY_SHA: ${{ github.sha }}
           DOTENV_PRIVATE_KEY: ${{ secrets.DOTENV_PRIVATE_KEY }}
-        with:
-          host: 34.61.179.207
-          username: ns_ayness
-          password: roottoorroot
-          port: 22
-          fingerprint: SHA256:ZmotlkmXzO36LvM2XtOKb4Yiu0BBh18BMSWxjdjBQJY
-          command_timeout: 25m
-          envs: OPERATION,DEPLOY_SHA,DOTENV_PRIVATE_KEY
-          script: |
-            bash -se <<'DEPLOY'
-            set -euo pipefail
-            umask 077
-            # Paramètres du serveur, de la branche et de Docker Compose.
-            APP_DIR="$HOME/smarteat/backend"
-            APP_ENV=production
-            BRANCH=master
-            COMPOSE_OVERRIDE=compose.vps.yml
-            DEPLOY_LOCK=.google-deploy-backend.lock
-            export APP_ENV ENV_FILE=".env.$APP_ENV"
-            APP_CONTAINER="express_pos_app_$APP_ENV"
-            DB_CONTAINER="express_pos_db_$APP_ENV"
-            compose_args=(--env-file "$ENV_FILE" -f compose.yml)
-            if [[ -n "$COMPOSE_OVERRIDE" ]]; then compose_args+=(-p backend -f "$COMPOSE_OVERRIDE"); fi
-            compose() { docker compose "${compose_args[@]}" "$@"; }
+        run: |
+          set -euo pipefail
+          : "${SSHPASS:?Missing GOOGLE_VM_PASSWORD}"
+          if ! command -v sshpass >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y sshpass; fi
+          umask 077
+          known_hosts=$(mktemp)
+          trap 'rm -f -- "$known_hosts"' EXIT
+          # ED25519 fingerprint verified on the Google VM: SHA256:ZmotlkmXzO36LvM2XtOKb4Yiu0BBh18BMSWxjdjBQJY
+          printf '%s\n' '34.61.179.207 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAZgziKWJbxOMFOpoqnYgoiBiso9gvxAv9wOHU93J47T' > "$known_hosts"
+          {
+            printf 'export OPERATION=%q DEPLOY_SHA=%q DOTENV_PRIVATE_KEY=%q\n' "$OPERATION" "$DEPLOY_SHA" "$DOTENV_PRIVATE_KEY"
+            cat <<'DEPLOY'
+          set -euo pipefail
+          umask 077
+          # Paramètres du serveur, de la branche et de Docker Compose.
+          APP_DIR="$HOME/smarteat/backend"
+          APP_ENV=production
+          BRANCH=master
+          COMPOSE_OVERRIDE=compose.vps.yml
+          DEPLOY_LOCK=.google-deploy-backend.lock
+          export APP_ENV ENV_FILE=".env.$APP_ENV"
+          APP_CONTAINER="express_pos_app_$APP_ENV"
+          DB_CONTAINER="express_pos_db_$APP_ENV"
+          compose_args=(--env-file "$ENV_FILE" -f compose.yml)
+          if [[ -n "$COMPOSE_OVERRIDE" ]]; then compose_args+=(-p backend -f "$COMPOSE_OVERRIDE"); fi
+          compose() { docker compose "${compose_args[@]}" "$@"; }
 
-            # Affiche l’état des conteneurs en mode vérification.
-            cd "$APP_DIR"
-            if [[ "$OPERATION" == preflight ]]; then compose ps; exit 0; fi
-            test "$OPERATION" = deploy
-            : "${DOTENV_PRIVATE_KEY:?DOTENV_PRIVATE_KEY is missing}"
-            # Évite deux déploiements simultanés et sauvegarde MySQL.
-            exec 9>"$HOME/$DEPLOY_LOCK"
-            flock -w 60 9
+          # Affiche l’état des conteneurs en mode vérification.
+          cd "$APP_DIR"
+          if [[ "$OPERATION" == preflight ]]; then compose ps; exit 0; fi
+          test "$OPERATION" = deploy
+          : "${DOTENV_PRIVATE_KEY:?DOTENV_PRIVATE_KEY is missing}"
+          # Évite deux déploiements simultanés et sauvegarde MySQL.
+          exec 9>"$HOME/$DEPLOY_LOCK"
+          flock -w 60 9
 
-            mkdir -p "$HOME/smarteat-backups"
-            BACKUP_DIR=$(mktemp -d "$HOME/smarteat-backups/backend.XXXXXX")
-            DATABASE_NAME=$(docker exec "$APP_CONTAINER" node -p 'decodeURIComponent(new URL(process.env.DATABASE_URL).pathname.slice(1))')
-            test -n "$DATABASE_NAME"
-            docker exec "$DB_CONTAINER" sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --protocol=socket --single-transaction --routines --triggers --databases "$1"' dump "$DATABASE_NAME" | gzip > "$BACKUP_DIR/database.sql.gz"
+          mkdir -p "$HOME/smarteat-backups"
+          BACKUP_DIR=$(mktemp -d "$HOME/smarteat-backups/backend.XXXXXX")
+          DATABASE_NAME=$(docker exec "$APP_CONTAINER" node -p 'decodeURIComponent(new URL(process.env.DATABASE_URL).pathname.slice(1))')
+          test -n "$DATABASE_NAME"
+          docker exec "$DB_CONTAINER" sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --protocol=socket --single-transaction --routines --triggers --databases "$1"' dump "$DATABASE_NAME" | gzip > "$BACKUP_DIR/database.sql.gz"
 
-            # Prépare la version à déployer et déchiffre son fichier .env.
-            git clone --branch "$BRANCH" https://github.com/SuperJumper404/express-pos.git "$BACKUP_DIR/new-source"
-            cd "$BACKUP_DIR/new-source"
-            if [[ -n "$DEPLOY_SHA" ]]; then
-              git merge-base --is-ancestor "$DEPLOY_SHA" HEAD
-              git merge-base --is-ancestor "$(git -C "$APP_DIR" rev-parse HEAD)" "$DEPLOY_SHA"
-              git checkout -B "$BRANCH" "$DEPLOY_SHA"
-            fi
-            if [[ -n "$COMPOSE_OVERRIDE" ]]; then cp -p "$APP_DIR/$COMPOSE_OVERRIDE" "$COMPOSE_OVERRIDE"; fi
-            docker run --rm -v "$PWD:/app" -w /app -e DOTENV_PRIVATE_KEY node:20-alpine \
-              npx --yes @dotenvx/dotenvx@1.55.1 decrypt --ops-off -f "$ENV_FILE"
-            unset DOTENV_PRIVATE_KEY
-            if grep -q "encrypted:" "$ENV_FILE"; then exit 1; fi
-            chmod 600 "$ENV_FILE"
+          # Prépare la version à déployer et déchiffre son fichier .env.
+          git clone --branch "$BRANCH" https://github.com/SuperJumper404/express-pos.git "$BACKUP_DIR/new-source"
+          cd "$BACKUP_DIR/new-source"
+          if [[ -n "$DEPLOY_SHA" ]]; then
+            git merge-base --is-ancestor "$DEPLOY_SHA" HEAD
+            git merge-base --is-ancestor "$(git -C "$APP_DIR" rev-parse HEAD)" "$DEPLOY_SHA"
+            git checkout -B "$BRANCH" "$DEPLOY_SHA"
+          fi
+          if [[ -n "$COMPOSE_OVERRIDE" ]]; then cp -p "$APP_DIR/$COMPOSE_OVERRIDE" "$COMPOSE_OVERRIDE"; fi
+          docker run --rm -v "$PWD:/app" -w /app -e DOTENV_PRIVATE_KEY node:20-alpine \
+            npx --yes @dotenvx/dotenvx@1.55.1 decrypt --ops-off -f "$ENV_FILE"
+          unset DOTENV_PRIVATE_KEY
+          if grep -q "encrypted:" "$ENV_FILE"; then exit 1; fi
+          chmod 600 "$ENV_FILE"
 
-            # Applique les migrations et garde l’ancien dossier en sauvegarde.
-            sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$PWD/db/migrations"
-            cd "$HOME"
-            mv -T "$APP_DIR" "$BACKUP_DIR/previous-source"
-            if ! mv -T "$BACKUP_DIR/new-source" "$APP_DIR"; then
-              mv -T "$BACKUP_DIR/previous-source" "$APP_DIR"
-              exit 1
-            fi
+          # Applique les migrations et garde l’ancien dossier en sauvegarde.
+          sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$PWD/db/migrations"
+          cd "$HOME"
+          mv -T "$APP_DIR" "$BACKUP_DIR/previous-source"
+          if ! mv -T "$BACKUP_DIR/new-source" "$APP_DIR"; then
+            mv -T "$BACKUP_DIR/previous-source" "$APP_DIR"
+            exit 1
+          fi
 
-            cd "$APP_DIR"
-            # Redémarre le backend et attend la réponse de l’API.
-            compose up -d --build --no-deps --force-recreate app
-            curl -fsS --max-time 5 --retry 60 --retry-max-time 180 --retry-all-errors --retry-delay 3 http://127.0.0.1:5005/baseurl/api/v1/testapi -o /dev/null
-            echo "Backend déployé au commit $(git rev-parse HEAD)"
-            DEPLOY
+          cd "$APP_DIR"
+          # Redémarre le backend et attend la réponse de l’API.
+          compose up -d --build --no-deps --force-recreate app
+          curl -fsS --max-time 5 --retry 60 --retry-max-time 180 --retry-all-errors --retry-delay 3 http://127.0.0.1:5005/baseurl/api/v1/testapi -o /dev/null
+          echo "Backend déployé au commit $(git rev-parse HEAD)"
+          DEPLOY
+          } | timeout 25m sshpass -e ssh -F /dev/null -o ConnectTimeout=30 \
+            -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o PreferredAuthentications=password -p 22 ns_ayness@34.61.179.207 bash -se
