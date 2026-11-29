@@ -1,6 +1,6 @@
 services:
   db:
-    ports:
+    ports: !override
       - "3307:3306"
 
 volumes:

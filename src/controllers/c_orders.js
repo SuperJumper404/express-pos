@@ -34,6 +34,7 @@ const {
 const { getStripe } = require("../config/stripe");
 const {
   markPaymentCanceled,
+  markPaymentAttemptFailed,
   markPaymentSucceeded,
   markStripeOrderPayAtCounter,
 } = require("../modules/m_payments");
@@ -204,8 +205,44 @@ exports.ordersbyUserId = async (req, res) => {
       failed(res, "Erreur serveur.", error.message);
     });
 };
+const buildPendingStripeOrderSync = ({
+  getStripe: getStripeClient = getStripe,
+  markPaymentSucceeded: commitSucceededPayment = markPaymentSucceeded,
+  markPaymentAttemptFailed: commitPaymentAttempt = markPaymentAttemptFailed,
+  logger = console,
+} = {}) => async (order) => {
+  if (order.payment_provider !== "stripe"
+    || order.payment_status !== "requires_payment"
+    || !order.stripe_payment_intent_id) return false;
+
+  try {
+    const stripe = getStripeClient();
+    const paymentIntent = await stripe.paymentIntents.retrieve(order.stripe_payment_intent_id);
+    if (paymentIntent.id !== order.stripe_payment_intent_id) return false;
+
+    if (paymentIntent.status === "succeeded") {
+      const charge = paymentIntent.latest_charge
+        ? await stripe.charges.retrieve(paymentIntent.latest_charge)
+        : null;
+      await commitSucceededPayment(paymentIntent, charge);
+      return true;
+    }
+
+    await commitPaymentAttempt(paymentIntent);
+  } catch (error) {
+    logger.error("Stripe order detail reconciliation failed", {
+      order_id: order.id,
+      shop_id: order.shopid,
+      stripe_payment_intent_id: order.stripe_payment_intent_id,
+      message: error.message,
+    });
+  }
+
+  return false;
+};
 const buildDetailOrderController = ({ archived = false, findIdentity = findLegacyReadIdentity,
   readDetails = archived ? mDetailArchivedOrder : mDetailOrder,
+  syncPendingStripeOrder = buildPendingStripeOrderSync(),
   customerPhone = require('../modules/m_customerPhone').buildCustomerPhoneService() } = {}) => async (req, res) => {
   const id = req.params.id;
   try {
@@ -214,8 +251,11 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
     if (isNewDelivery(identity) && (!trustedDeliveryStaff(req) || (archived && String(identity.shopid) !== String(req.shopid)))) {
       return custom(res, 404, "Commande introuvable.", null, null);
     }
-    const rows = await readDetails(id, req.shopid);
+    let rows = await readDetails(id, req.shopid);
     if (!rows.length) return custom(res, 404, "Commande introuvable.", null, null);
+    if (!archived && await syncPendingStripeOrder(rows[0])) {
+      rows = await readDetails(id, req.shopid);
+    }
     const account = req.currentUser;
     const permissions = account && require('../helpers/staffPermissions').parseModulePermissions(account.module_permissions, account.access);
     const profileAllowed = req.sessionSubject === 'staff' && account && Number(account.status) === 1
@@ -235,6 +275,7 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
   } catch (error) { return failed(res, "Erreur serveur.", error.message); }
 };
 exports.buildDetailOrderController = buildDetailOrderController;
+exports.buildPendingStripeOrderSync = buildPendingStripeOrderSync;
 exports.detailOrder = buildDetailOrderController();
 exports.addOrder = async (req, res) => {
   const body = req.body;

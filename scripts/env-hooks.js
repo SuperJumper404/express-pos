@@ -11,6 +11,9 @@ const zeroSha = /^0{40}$/;
 const secretPattern =
   "(sk_(live|test)_[A-Za-z0-9]+|rk_(live|test)_[A-Za-z0-9]+|whsec_[A-Za-z0-9]+|DOTENV_PRIVATE_KEY[A-Z0-9_]*=dotenvx://|-----BEGIN [A-Z ]*PRIVATE KEY-----)";
 const sensitiveEnvKeys = new Set([
+  "APPLE_WALLET_KEY_BASE64",
+  "APPLE_WALLET_KEY_PASSPHRASE",
+  "GOOGLE_WALLET_PRIVATE_KEY_BASE64",
   "DATABASE_URL",
   "DBPASS",
   "JWTKEY",

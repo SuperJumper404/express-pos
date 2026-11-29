@@ -214,6 +214,8 @@ const LIST_CUSTOMIZATION_STEPS_SQL = `
     step.name AS step_name,
     step.description AS step_description,
     step.active AS step_active,
+    step.default_minimum_choices,
+    step.default_maximum_choices,
     step.created AS step_created,
     step.updated AS step_updated,
     choice.id AS choice_id,
@@ -240,7 +242,7 @@ const LIST_CUSTOMIZATION_STEPS_SQL = `
   ORDER BY step.id, choice.default_position, choice.id
 `;
 
-const groupCustomizationStepRows = (rows) => {
+const groupCustomizationStepRows = (rows, ignoreStepActivity = false) => {
   const steps = [];
   const stepsById = new Map();
   for (const row of rows) {
@@ -251,6 +253,8 @@ const groupCustomizationStepRows = (rows) => {
         name: row.step_name,
         description: row.step_description,
         active: !isDisabled(row.step_active),
+        default_minimum_choices: row.default_minimum_choices ?? null,
+        default_maximum_choices: row.default_maximum_choices ?? null,
         created: row.step_created,
         updated: row.step_updated,
         choices: [],
@@ -276,7 +280,7 @@ const groupCustomizationStepRows = (rows) => {
       default_extra_price: row.default_extra_price,
       default_position: row.default_position,
       active: !isDisabled(row.choice_active),
-      available: !isDisabled(row.step_active)
+      available: (ignoreStepActivity || !isDisabled(row.step_active))
         && !isDisabled(row.choice_active)
         && linkedAvailable,
       created: row.choice_created,
@@ -295,29 +299,33 @@ const GET_CUSTOMIZATION_STEP_SQL = LIST_CUSTOMIZATION_STEPS_SQL.replace(
   "WHERE step.shop_id = ? AND step.id = ?",
 );
 
-const getCustomizationStep = async ({ shopId, stepId, connection }) => {
+const getCustomizationStep = async ({ shopId, stepId, connection, ignoreStepActivity }) => {
   const steps = groupCustomizationStepRows(
     await queryRows(connection, GET_CUSTOMIZATION_STEP_SQL, [shopId, stepId]),
+    ignoreStepActivity,
   );
   return steps[0] || null;
 };
 
-const createCustomizationStep = ({ shopId, data, connection }) => queryRows(connection, `
+const createCustomizationStep = ({ shopId, data, choiceLimits, connection }) => queryRows(connection, `
   INSERT INTO customization_steps (
-    shop_id, name, description, active, created, updated
-  ) VALUES (?, ?, ?, ?, NOW(), NULL)
+    shop_id, name, description, active, default_minimum_choices, default_maximum_choices, created, updated
+  ) VALUES (?, ?, ?, ?, ?, ?, NOW(), NULL)
 `, [
   shopId,
   data.name,
   data.description == null ? null : data.description,
   isDisabled(data.active) ? 0 : 1,
+  choiceLimits?.minimum_choices ?? null,
+  choiceLimits?.maximum_choices ?? null,
 ]);
 
 const duplicateCustomizationStep = ({ shopId, stepId, copyImage, connection }) => {
   const duplicate = async (connection) => {
     await requireOwnedStep({ shopId, stepId, connection });
     const [source] = await queryRows(connection, `
-      SELECT name, description, active FROM customization_steps
+      SELECT name, description, active, default_minimum_choices, default_maximum_choices
+      FROM customization_steps
       WHERE id = ? AND shop_id = ?
     `, [stepId, shopId]);
     const choices = await queryRows(connection, `
@@ -328,7 +336,13 @@ const duplicateCustomizationStep = ({ shopId, stepId, copyImage, connection }) =
       FOR UPDATE
     `, [stepId]);
     const result = await createCustomizationStep({
-      shopId, data: { ...source, name: copyName(source.name) }, connection,
+      shopId,
+      data: { ...source, name: copyName(source.name) },
+      choiceLimits: {
+        minimum_choices: source.default_minimum_choices,
+        maximum_choices: source.default_maximum_choices,
+      },
+      connection,
     });
     for (const choice of choices) {
       await queryRows(connection, `
@@ -405,12 +419,20 @@ const attachCustomizationStepToProducts = ({ shopId, stepId, productIds, connect
       }
     }
     const choiceValues = [];
+    const minimum = step.default_minimum_choices ?? 0;
+    const maximum = step.default_maximum_choices ?? Math.max(1, step.choices.length);
+    if (step.choices.filter((choice) => choice.available).length < minimum) {
+      throw configurationError(
+        "CUSTOMIZATION_STEP_MINIMUM_UNAVAILABLE",
+        "Cette étape n’a pas assez de choix disponibles pour son minimum.",
+      );
+    }
     for (const { id } of pending) {
       const result = await queryRows(connection, `
         INSERT INTO product_customization_steps (
           product_id, step_id, position, minimum_choices, maximum_choices, active, created, updated
-        ) VALUES (?, ?, ?, 0, ?, 1, NOW(), NULL)
-      `, [id, stepId, (lastPosition.get(Number(id)) ?? -1) + 1, Math.max(1, step.choices.length)]);
+        ) VALUES (?, ?, ?, ?, ?, 1, NOW(), NULL)
+      `, [id, stepId, (lastPosition.get(Number(id)) ?? -1) + 1, minimum, maximum]);
       for (const choice of step.choices) {
         choiceValues.push([
           result.insertId, choice.id, choice.default_extra_price,
@@ -486,11 +508,56 @@ const normalizeStepChoicePrices = (prices) => {
   return pricesByChoiceId;
 };
 
+const validChoiceLimits = (minimum, maximum) => Number.isInteger(minimum)
+  && Number.isInteger(maximum)
+  && minimum >= 0 && maximum >= 1 && minimum <= maximum && maximum <= 2147483647;
+
+const validateSharedMinimum = async ({ connection, shopId, step, minimum }) => {
+  if (minimum === 0) return;
+  const eligibleChoiceIds = step.choices.filter((choice) => choice.available).map((choice) => choice.id);
+  if (eligibleChoiceIds.length < minimum) {
+    throw configurationError(
+      "CUSTOMIZATION_STEP_MINIMUM_UNAVAILABLE",
+      "Cette étape n’a pas assez de choix disponibles pour ce minimum.",
+    );
+  }
+  const [product] = await queryRows(connection, `
+    SELECT product.id, product.name
+    FROM product_customization_steps product_step
+    JOIN products product ON product.id = product_step.product_id
+    LEFT JOIN product_customization_step_choices product_choice
+      ON product_choice.product_customization_step_id = product_step.id
+      AND product_choice.active = 1
+      AND product_choice.step_choice_id IN (?)
+    WHERE product_step.step_id = ? AND product.shopid = ?
+    GROUP BY product_step.id, product.id, product.name
+    HAVING COUNT(product_choice.id) < ?
+    ORDER BY product.id
+    LIMIT 1
+  `, [eligibleChoiceIds, step.id, shopId, minimum]);
+  if (product) {
+    throw configurationError(
+      "CUSTOMIZATION_PRODUCT_MINIMUM_UNAVAILABLE",
+      `Le produit « ${product.name} » n’a pas assez de choix disponibles pour ce minimum.`,
+      { product_id: product.id },
+    );
+  }
+};
+
 const updateCustomizationStepInConnection = async ({ shopId, stepId, data, connection }) => {
   const choicePrices = normalizeStepChoicePrices(
     data.choice_prices === undefined ? [] : data.choice_prices,
   );
   const choiceOrder = data.choice_order;
+  const minimum = data.minimum_choices;
+  const maximum = data.maximum_choices;
+  const updateLimits = minimum !== undefined || maximum !== undefined;
+  if (updateLimits && !validChoiceLimits(minimum, maximum)) {
+    throw configurationError(
+      "CUSTOMIZATION_LIMITS_INVALID",
+      "Le minimum doit être compris entre zéro et le maximum, et le maximum doit être au moins égal à un.",
+    );
+  }
   if (choiceOrder !== undefined && (!Array.isArray(choiceOrder)
     || !choiceOrder.every(isValidCatalogId)
     || new Set(choiceOrder.map(Number)).size !== choiceOrder.length)) {
@@ -500,7 +567,12 @@ const updateCustomizationStepInConnection = async ({ shopId, stepId, data, conne
     );
   }
   await requireOwnedStep({ shopId, stepId, connection });
-  const current = await getCustomizationStep({ shopId, stepId, connection });
+  const current = await getCustomizationStep({
+    shopId, stepId, connection, ignoreStepActivity: updateLimits,
+  });
+  if (updateLimits) {
+    await validateSharedMinimum({ connection, shopId, step: current, minimum });
+  }
   if (choiceOrder !== undefined || choicePrices.size > 0) {
     const ownedChoices = await queryRows(connection, `
       SELECT id FROM customization_step_choices
@@ -526,15 +598,25 @@ const updateCustomizationStepInConnection = async ({ shopId, stepId, data, conne
   }
   const result = await queryRows(connection, `
     UPDATE customization_steps
-    SET name = ?, description = ?, active = ?, updated = NOW()
+    SET name = ?, description = ?, active = ?, updated = NOW()${updateLimits
+    ? ", default_minimum_choices = ?, default_maximum_choices = ?" : ""}
     WHERE id = ? AND shop_id = ?
   `, [
     data.name == null ? current.name : data.name,
     data.description === undefined ? current.description : data.description,
     data.active === undefined ? (current.active ? 1 : 0) : (isDisabled(data.active) ? 0 : 1),
+    ...(updateLimits ? [minimum, maximum] : []),
     stepId,
     shopId,
   ]);
+  if (updateLimits) {
+    await queryRows(connection, `
+      UPDATE product_customization_steps product_step
+      JOIN products product ON product.id = product_step.product_id
+      SET product_step.minimum_choices = ?, product_step.maximum_choices = ?
+      WHERE product_step.step_id = ? AND product.shopid = ?
+    `, [minimum, maximum, stepId, shopId]);
+  }
 
   for (const [choiceId, price] of choicePrices) {
     await queryRows(connection, `
@@ -927,11 +1009,7 @@ const validateConfigurationShape = (steps) => {
     }
     stepIdKeys.add(stepKey);
     stepIds.push(step.step_id);
-    if (!Number.isInteger(step.minimum_choices)
-      || !Number.isInteger(step.maximum_choices)
-      || step.minimum_choices < 0
-      || step.maximum_choices < 1
-      || step.minimum_choices > step.maximum_choices) {
+    if (!validChoiceLimits(step.minimum_choices, step.maximum_choices)) {
       throw configurationError(
         "CUSTOMIZATION_LIMITS_INVALID",
         "Customization minimum and maximum are invalid",
@@ -993,15 +1071,15 @@ const validateConfigurationOwnership = async ({
   let ownedSteps = [];
   if (stepIds.length > 0) {
     ownedSteps = await queryRows(connection, `
-      SELECT step.id
+      SELECT step.id, step.default_minimum_choices, step.default_maximum_choices
       FROM customization_steps step
       WHERE step.shop_id = ? AND step.id IN (?)
       ORDER BY step.id
       FOR UPDATE
     `, [shopId, stepIds]);
   }
-  const ownedStepIds = new Set(ownedSteps.map((step) => idKey(step.id)));
-  const missingStepId = stepIds.find((stepId) => !ownedStepIds.has(idKey(stepId)));
+  const stepsById = new Map(ownedSteps.map((step) => [idKey(step.id), step]));
+  const missingStepId = stepIds.find((stepId) => !stepsById.has(idKey(stepId)));
   if (missingStepId != null) {
     throw configurationError(
       "CUSTOMIZATION_STEP_NOT_OWNED",
@@ -1018,7 +1096,12 @@ const validateConfigurationOwnership = async ({
         choice.step_id,
         choice.choice_type,
         choice.linked_product_id,
-        linked_product.shopid AS linked_shop_id
+        choice.active AS choice_active,
+        linked_product.shopid AS linked_shop_id,
+        linked_product.archived AS linked_archived,
+        linked_product.stock AS linked_stock,
+        linked_product.track_stock AS linked_product_track_stock,
+        linked_product.stock_zero_behavior AS linked_product_stock_zero_behavior
       FROM customization_step_choices choice
       JOIN customization_steps step ON step.id = choice.step_id
       LEFT JOIN products linked_product ON linked_product.id = choice.linked_product_id
@@ -1061,6 +1144,59 @@ const validateConfigurationOwnership = async ({
       }
     }
   }
+  return { stepsById, choicesById };
+};
+
+const preservesProductLimits = (step) => step.keep_minimum_choices === true
+  || step.keep_maximum_choices === true
+  || step.expected_minimum_choices !== undefined
+  || step.expected_maximum_choices !== undefined;
+
+const resolveProductChoiceLimits = ({ step, saved, catalogStep, choicesById }) => {
+  const inherits = step.inherit_minimum_choices === true || step.inherit_maximum_choices === true;
+  if (!preservesProductLimits(step) && !inherits) return step;
+  if (saved && ((step.expected_minimum_choices !== undefined
+    && step.expected_minimum_choices !== saved.minimum_choices)
+    || (step.expected_maximum_choices !== undefined
+      && step.expected_maximum_choices !== saved.maximum_choices))) {
+    throw new DomainError(
+      409,
+      "CUSTOMIZATION_LIMITS_CHANGED",
+      "Les limites de cette étape ont changé. Rechargez le produit avant de les modifier.",
+      { step_id: step.step_id },
+    );
+  }
+  const minimum = saved && step.keep_minimum_choices === true
+    ? saved.minimum_choices
+    : step.inherit_minimum_choices === true ? (catalogStep.default_minimum_choices ?? 0) : step.minimum_choices;
+  const maximum = saved && step.keep_maximum_choices === true
+    ? saved.maximum_choices
+    : step.inherit_maximum_choices === true
+      ? (catalogStep.default_maximum_choices ?? Math.max(1, step.choices.length))
+      : step.maximum_choices;
+  if (!validChoiceLimits(minimum, maximum)) {
+    throw configurationError(
+      "CUSTOMIZATION_LIMITS_INVALID",
+      "Les limites de cette étape sont incompatibles. Rechargez le produit pour les vérifier.",
+      { step_id: step.step_id },
+    );
+  }
+  if (!isDisabled(step.active) && minimum > 0) {
+    const available = step.choices.filter((configuredChoice) => {
+      const choice = choicesById.get(idKey(configuredChoice.step_choice_id));
+      return !isDisabled(configuredChoice.active)
+        && !isDisabled(choice.choice_active)
+        && (!inherits || isLinkedProductAvailable(choice));
+    }).length;
+    if (available < minimum) {
+      throw configurationError(
+        "CUSTOMIZATION_STEP_MINIMUM_UNAVAILABLE",
+        "Cette étape n’a pas assez de choix pour respecter son minimum. Vérifiez sa configuration.",
+        { step_id: step.step_id },
+      );
+    }
+  }
+  return { ...step, minimum_choices: minimum, maximum_choices: maximum };
 };
 
 const replaceProductConfigurationInConnection = async ({
@@ -1071,7 +1207,7 @@ const replaceProductConfigurationInConnection = async ({
   connection,
 }) => {
   const { stepIds, choiceIds } = validateConfigurationShape(steps);
-  await validateConfigurationOwnership({
+  const { stepsById, choicesById } = await validateConfigurationOwnership({
     shopId,
     productId,
     steps,
@@ -1083,6 +1219,7 @@ const replaceProductConfigurationInConnection = async ({
   let stepsToWrite = steps;
   let nextPosition = 0;
   const currentChoicesById = new Map();
+  const limitsByStep = new Map();
   if (append) {
     const currentSteps = await queryRows(connection, `
       SELECT step_id, position FROM product_customization_steps
@@ -1094,6 +1231,16 @@ const replaceProductConfigurationInConnection = async ({
     stepsToWrite = steps.filter((step) => !attachedIds.has(Number(step.step_id)));
     nextPosition = currentSteps.length ? Number(currentSteps[0].position) + 1 : 0;
   } else {
+    const unchangedLimits = steps.filter(preservesProductLimits);
+    if (unchangedLimits.length) {
+      const savedLimits = await queryRows(connection, `
+        SELECT step_id, minimum_choices, maximum_choices
+        FROM product_customization_steps
+        WHERE product_id = ? AND step_id IN (?)
+        FOR UPDATE
+      `, [productId, unchangedLimits.map((step) => step.step_id)]);
+      for (const saved of savedLimits) limitsByStep.set(idKey(saved.step_id), saved);
+    }
     const unchangedChoiceIds = steps.flatMap((step) => step.choices
       .filter((choice) => step.keep_choice_order === true || choice.keep_extra_price === true)
       .map((choice) => choice.step_choice_id));
@@ -1110,6 +1257,14 @@ const replaceProductConfigurationInConnection = async ({
         currentChoicesById.set(Number(choice.step_choice_id), choice);
       }
     }
+  }
+  stepsToWrite = stepsToWrite.map((step) => resolveProductChoiceLimits({
+    step,
+    saved: limitsByStep.get(idKey(step.step_id)),
+    catalogStep: stepsById.get(idKey(step.step_id)),
+    choicesById,
+  }));
+  if (!append) {
     await queryRows(connection, `
       DELETE FROM product_customization_step_choices
       WHERE product_customization_step_id IN (

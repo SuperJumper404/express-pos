@@ -10,6 +10,7 @@ const response = require("../helpers/response");
 const fs = require("fs");
 const path = require("path");
 const bcrypt = require("bcrypt");
+const { isIPv4 } = require("node:net");
 const { normalizeQrPaymentMode } = require("../helpers/qrPaymentMode");
 const { normalizeCommissionPercent } = require("../helpers/stripePayment");
 const { normalizeDiscountPercentages } = require("../helpers/discount");
@@ -186,6 +187,13 @@ exports.getShopInfoClickAndCollect = async (req, res) => {
       shop_theme: response?.[0]?.shop_theme,
       shop_printer_ip: response?.[0]?.shop_printer_ip,
       smart_print_app: response?.[0]?.smart_print_app,
+      ...((req.sessionSubject === "staff" || req.sessionSubject === "service_point") &&
+        String(req.shopid) === String(shopid)
+        ? {
+          kitchen_printer_mode: response?.[0]?.kitchen_printer_mode,
+          kitchen_printer_ip: response?.[0]?.kitchen_printer_ip,
+        }
+        : {}),
       auto_print_order_tickets: response?.[0]?.auto_print_order_tickets,
       qr_payment_mode: normalizeQrPaymentMode(response?.[0]?.qr_payment_mode),
       stripe_charges_enabled: response?.[0]?.stripe_charges_enabled,
@@ -225,6 +233,27 @@ exports.updateShopInfo = async (req, res) => {
     const shopInfo = rows[0];
     if (!shopInfo) {
       return custom(res, 404, "Shop introuvable.", null, null);
+    }
+    const {
+      kitchen_printer_mode: requestedMode,
+      kitchen_printer_ip: requestedIp,
+    } = req.body;
+    const kitchenPrinterSettings = {};
+    if (requestedMode !== undefined || requestedIp !== undefined) {
+      const mode = requestedMode === undefined
+        ? shopInfo.kitchen_printer_mode || "default"
+        : requestedMode;
+      if (!["default", "smartprint", "cloud"].includes(mode)) {
+        return custom(res, 400, "Mode d’impression cuisine invalide.");
+      }
+      const address = requestedIp === undefined ? shopInfo.kitchen_printer_ip : requestedIp;
+      const ip = typeof address === "string" ? address.trim() : "";
+      const isLocalIp = isIPv4(ip) && /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);
+      if (mode === "smartprint" && !isLocalIp) {
+        return custom(res, 400, "Renseignez l’adresse IP locale du PC qui héberge SmartPrint.");
+      }
+      kitchenPrinterSettings.kitchen_printer_mode = mode;
+      kitchenPrinterSettings.kitchen_printer_ip = mode === "smartprint" ? ip : null;
     }
     console.log("shopInof", shopInfo);
     console.log("Filename", req.file);
@@ -304,6 +333,7 @@ exports.updateShopInfo = async (req, res) => {
       kitchen_closed: prefer(req.body.kitchen_closed, shopInfo.kitchen_closed || 0),
       shop_printer_ip: prefer(req.body.shop_printer_ip, shopInfo.shop_printer_ip),
       smart_print_app: prefer(req.body.smart_print_app, shopInfo.smart_print_app),
+      ...kitchenPrinterSettings,
       auto_print_order_tickets: prefer(
         req.body.auto_print_order_tickets,
         shopInfo.auto_print_order_tickets || 0,

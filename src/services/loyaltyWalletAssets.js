@@ -56,7 +56,10 @@ const buildSqlAssetsRepository = () => {
     },
   };
 };
-const buildLoyaltyWalletAssets = ({ rootPath = process.env.APPLE_WALLET_ASSETS_PATH, repository = buildSqlAssetsRepository() } = {}) => {
+const getAppleWalletAssetsPath = () => process.env.APPLE_WALLET_ASSETS_PATH ||
+  path.join(process.env.PUBLICIMAGEPATH || path.resolve(__dirname, '../../public'), 'apple-wallet');
+
+const buildLoyaltyWalletAssets = ({ rootPath = getAppleWalletAssetsPath(), repository = buildSqlAssetsRepository() } = {}) => {
   const folder = (shopId, assetVersion) => {
     if (!rootPath) throw new DomainError(503, 'LOYALTY_WALLET_NOT_CONFIGURED', 'Wallet artwork storage is not configured');
     if (!Number.isSafeInteger(Number(shopId)) || Number(shopId) < 1 || !versionValid(assetVersion)) throw invalid();
@@ -93,4 +96,4 @@ const buildLoyaltyWalletAssets = ({ rootPath = process.env.APPLE_WALLET_ASSETS_P
       logoPreviewUrl: combined['logo.png'] ? preview('logo.png') : null, stripPreviewUrl: combined['strip.png'] ? preview('strip.png') : null };
   } };
 };
-module.exports = { buildLoyaltyWalletAssets, validateWalletPng, buildSqlAssetsRepository };
+module.exports = { buildLoyaltyWalletAssets, getAppleWalletAssetsPath, validateWalletPng, buildSqlAssetsRepository };
