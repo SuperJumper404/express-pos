@@ -43,6 +43,7 @@ const terminalContext = (events, delivery) => {
       journalTime(next.closedAt) !== journalTime(delivery.closed_at)) return refuse();
     let origin;
     if (source.event_type === "deliver" && delivery.delivery_status === "delivered" && previous.deliveryStatus === "in_transit") origin = previous;
+    if (source.event_type === "cancel" && delivery.delivery_status === "canceled" && ["unassigned", "assigned"].includes(previous.deliveryStatus)) origin = previous;
     if (source.event_type === "resolveIssue" && previous.deliveryStatus === "issue") {
       const action = json(source.result).action;
       const expected = { fail: "failed", cancel: "canceled", confirm_unpaid_delivery: "delivered" }[action];
@@ -51,7 +52,7 @@ const terminalContext = (events, delivery) => {
       origin = issue.event_type === "reportIssue" ? json(issue.previous_state) : json(issue.result).issueOrigin;
     }
     if (!operational(origin) || !sameCourier(origin)) return refuse();
-    const closures = events.filter(event => ["deliver", "resolveIssue", "correctTerminal"].includes(event.event_type)).flatMap(event => {
+    const closures = events.filter(event => ["deliver", "cancel", "resolveIssue", "correctTerminal"].includes(event.event_type)).flatMap(event => {
       const state = json(event.next_state);
       const result = json(event.result);
       return [state && ["delivered", "failed", "canceled"].includes(state.deliveryStatus) && state.closedAt, result && result.privacyClosedAt]
@@ -210,7 +211,7 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
       const { actor, delivery, order } = current;
       const operator = isDeliveryOperator(actor);
       if (name === "correctTerminal" && Number(actor.access) !== 0) throw forbidden();
-      if (["assign", "resolveIssue"].includes(name) && !operator) throw forbidden();
+      if (["assign", "resolveIssue", "cancel"].includes(name) && !operator) throw forbidden();
       if (["pickup", "deliver"].includes(name) && !isCourier(actor)) throw forbidden();
       const event = await repo.findEvent({ shopId: actor.shopId, idempotencyKey, connection });
       if (event) {
@@ -219,6 +220,7 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
       }
       if (delivery.version !== expectedVersion) throw conflict("DELIVERY_VERSION_CONFLICT", await project(current, connection));
       const view = toDeliveryView(current);
+      if (name === "cancel" && !view.allowedActions.includes("cancel")) throw conflict("DELIVERY_CANCELLATION_NOT_ALLOWED");
       if (name !== "correctTerminal" && (closed(delivery) || view.acceptanceStatus !== "accepted")) throw conflict();
       const previous = snapshot(delivery);
       let correction;
@@ -231,6 +233,10 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
         if (!["unassigned", "assigned"].includes(delivery.delivery_status)) throw conflict();
         delivery.courier_id = await target(actor, input.courierId, connection);
         delivery.delivery_status = "assigned";
+      } else if (name === "cancel") {
+        if (!reason) throw invalid();
+        if (repo.assertNoActiveTerminalPayment) await repo.assertNoActiveTerminalPayment({ connection, shopId: actor.shopId, orderId: delivery.origin_order_id });
+        delivery.delivery_status = "canceled";
       } else if (name === "pickup") {
         if (delivery.delivery_status !== "assigned") throw conflict();
         if (Number(view.preparationStatus) !== 3) throw conflict("DELIVERY_PREPARATION_NOT_FINISHED");
@@ -288,7 +294,7 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
     }
   };
   return {
-    assign: mutate("assign"), pickup: mutate("pickup"), reportIssue: mutate("reportIssue"), resolveIssue: mutate("resolveIssue"), deliver: mutate("deliver"), correctTerminal: mutate("correctTerminal"),
+    assign: mutate("assign"), cancel: mutate("cancel"), pickup: mutate("pickup"), reportIssue: mutate("reportIssue"), resolveIssue: mutate("resolveIssue"), deliver: mutate("deliver"), correctTerminal: mutate("correctTerminal"),
     get: async ({ actor, deliveryId }) => {
       const view = await runInTransaction(async connection => project(await resolve(actor, deliveryId, connection), connection, true));
       if (!view.addressSnapshot) return view;

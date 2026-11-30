@@ -73,6 +73,16 @@ test("Google checkout and revision journals contain no coordinates; outage prese
       const dispatch = buildDeliveryDispatch({ runInTransaction, clock, addressViews });
       const operator = { subject: "staff", id: 10, shopId: 7, access: 1 };
       const courier = { subject: "staff", id: 11, shopId: 7, access: 6 };
+      const canceledOrder = await checkout.createCheckout(await makeAttempt("cancel-before-pickup"));
+      const cancelInput = { actor: operator, deliveryId: canceledOrder.delivery.id, expectedVersion: 1,
+        idempotencyKey: "cancel-before-pickup-action", reason: "Demande du client" };
+      await assert.rejects(dispatch.cancel({ ...cancelInput, expectedVersion: 2 }), { code: "DELIVERY_VERSION_CONFLICT" });
+      const canceled = await dispatch.cancel(cancelInput);
+      assert.equal(canceled.deliveryStatus, "canceled");
+      assert.equal(canceled.paymentStatus, canceledOrder.delivery.paymentStatus);
+      assert.equal((await dispatch.cancel(cancelInput)).idempotentReplay, true);
+      const [retainedOrder] = await db.readRows("SELECT id FROM orders WHERE id=?", [canceledOrder.orderId]);
+      assert.ok(retainedOrder);
       const mutation = (actor, expectedVersion, idempotencyKey, extra = {}) => ({ actor, deliveryId: first.delivery.id, expectedVersion, idempotencyKey, ...extra });
       await dispatch.assign(mutation(operator, 2, "google-assign-1", { courierId: 11 }));
       const view = await dispatch.get({ actor: courier, deliveryId: first.delivery.id });
@@ -81,6 +91,7 @@ test("Google checkout and revision journals contain no coordinates; outage prese
       const { buildOrderArchiveModule } = require("../src/modules/m_orders");
       await buildOrderArchiveModule({ withTransaction: runInTransaction }).mArchiveOrder(first.orderId, "cash", 7, {}, 10);
       await dispatch.pickup(mutation(courier, 3, "google-pickup-1"));
+      await assert.rejects(dispatch.cancel(mutation(operator, 4, "cancel-while-on-road", { reason: "Demande du client" })), { code: "DELIVERY_CANCELLATION_NOT_ALLOWED" });
       await dispatch.deliver(mutation(courier, 4, "google-deliver-1"));
       const closed = await dispatch.get({ actor: courier, deliveryId: first.delivery.id });
       assert.equal(closed.addressSnapshot, undefined);

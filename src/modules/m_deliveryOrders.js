@@ -66,7 +66,7 @@ const toDeliveryView = ({ delivery, order, actor }) => {
   const actions = [];
   if (!pending && !closed) {
     if (staff) {
-      if (["unassigned", "assigned"].includes(delivery.delivery_status)) actions.push("assign");
+      if (["unassigned", "assigned"].includes(delivery.delivery_status)) actions.push("assign", "cancel");
       if (delivery.delivery_status === "issue") actions.push("resolveIssue");
       if (["unassigned", "assigned", "in_transit"].includes(delivery.delivery_status)) actions.push("reportIssue");
     }

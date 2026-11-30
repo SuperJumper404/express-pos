@@ -482,15 +482,15 @@ const buildOrderArchiveModule = ({
 
     let deliveryContext;
     if (order.delivery_id != null) {
+      if (discount.hiddenFromHistory) {
+        throw new DomainError(409, "DELIVERY_ARCHIVE_NOT_ALLOWED", "Annulez la livraison depuis le menu Livraison.");
+      }
       deliveryContext = await deliveryOrders.resolveDeliveryOrder({ shopId: order.shopid, deliveryId: order.delivery_id, connection, forUpdate: true });
       if (order.payment_status === "unpaid" && deliveryContext.delivery.delivery_status === "issue") {
         throw new DomainError(409, "DELIVERY_TRANSITION_INVALID", "Resolve the delivery issue before manual settlement");
       }
       if (Number(order.status) !== 3) {
         throw new DomainError(409, "DELIVERY_PREPARATION_NOT_FINISHED", "Delivery preparation must be finished before archive");
-      }
-      if (discount.hiddenFromHistory) {
-        throw new DomainError(409, "DELIVERY_ARCHIVE_NOT_ALLOWED", "Delivery cancellation requires its explicit workflow");
       }
       assertDeliverySettlementDiscount(order, discount);
       buildCashRegisterArchiveFields({ order, paymentMethod });

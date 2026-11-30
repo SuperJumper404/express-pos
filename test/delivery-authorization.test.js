@@ -82,10 +82,13 @@ async function main() {
     for (const path of ["/delivery/address-suggestions", "/customer/address-suggestions"]) assert.equal((await call(path, "POST", { access: 0 }, { input: "60 rue Test", sessionToken: "fixture" })).status, 403);
     for (const [method, path] of [["GET", "/courier/deliveries"], ["GET", "/courier/deliveries/41"], ["POST", "/courier/deliveries/41/pickup"], ["GET", "/courier/cash-balance"]]) assert.equal((await call(path, method)).status, 200);
     assert.equal((await call("/delivery/active-count", "GET", { access: 0 })).status, 403, "a courier cannot read the restaurant count");
+    assert.equal((await call("/deliveries/41/cancel", "POST", { access: 0 }, {})).status, 403);
     users.get(11).access = 1;
     users.get(11).module_permissions = '["orders"]';
     assert.equal((await call("/delivery/active-count")).status, 403, "a cashier needs the delivery module");
+    assert.equal((await call("/deliveries/41/cancel", "POST", {}, {})).status, 403);
     users.get(11).module_permissions = '["orders","stocks","delivery"]';
+    assert.equal((await call("/deliveries/41/cancel", "POST", {}, { shopId: 8 })).status, 400);
     const activeCount = await call("/delivery/active-count");
     assert.equal(activeCount.status, 200);
     assert.deepEqual(activeCount.body.data, { count: 2 });

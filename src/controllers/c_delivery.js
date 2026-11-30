@@ -61,6 +61,11 @@ const buildDeliveryController = ({
         reason: body.reason, idempotencyKey: body.idempotencyKey });
     }),
     assign: deliveryEndpoint(req => dispatch.assign(deliveryMutation(req))),
+    cancel: deliveryEndpoint(req => {
+      const body = req.body || {};
+      if (Object.keys(body).some(key => !["reason", "expectedVersion", "idempotencyKey"].includes(key))) throw new DomainError(400, "DELIVERY_REQUEST_INVALID", "Motif ou version d’annulation invalide.");
+      return dispatch.cancel(deliveryMutation(req));
+    }),
     resolveIssue: deliveryEndpoint(req => dispatch.resolveIssue(deliveryMutation(req))),
     reportIssue: deliveryEndpoint(req => dispatch.reportIssue(deliveryMutation(req))),
     correctTerminal: deliveryEndpoint(req => {
