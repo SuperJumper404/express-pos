@@ -106,7 +106,11 @@ test("Google checkout and revision journals contain no coordinates; outage prese
       assert.equal((await checkout.createCheckout(recovery)).orderId, first.orderId);
       assert.equal((await editing.amendOrder(edit)).total, 44);
       await assert.rejects(editing.amendOrder({ ...edit, operatorId: 11 }), { code: "DELIVERY_FORBIDDEN" });
-      assert.equal((await dispatch.get({ actor: operator, deliveryId: first.delivery.id })).addressSnapshot.street, "60 rue Test");
+      const staffView = await dispatch.get({ actor: operator, deliveryId: first.delivery.id });
+      assert.equal(staffView.addressSnapshot.street, "60 rue Test");
+      assert.equal(staffView.distanceMeters, before.deliveries[0].distance_meters);
+      assert.equal(Number(staffView.financials.grand_total), 44);
+      assert.equal(closed.distanceMeters, undefined);
       const tracked = await buildDeliveryTracking({ clock, addressViews }).read({ token: trackingToken });
       assert.equal(tracked.payment.totalCents, 4400);
       assert.equal(tracked.addressSnapshot.street, "60 rue Test");

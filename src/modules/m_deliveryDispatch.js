@@ -172,13 +172,15 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
     return { ...current, actor: effectiveActor };
   };
   const project = async (current, connection, detail = false) => {
-    const staffDetail = detail && isDeliveryOperator(current.actor);
+    const staff = isDeliveryOperator(current.actor);
+    const staffDetail = detail && staff;
     if (!closed(current.delivery) || staffDetail) current.order.items = await repo.items({ ...current, connection });
     if (current.delivery.delivery_status === "issue") {
       const issue = await repo.findIssue({ shopId: current.delivery.shopid, deliveryId: current.delivery.id, connection });
       current.delivery.issue_origin = issue && (issue.event_type === "correctTerminal" ? json(issue.result).issueOrigin.deliveryStatus : json(issue.previous_state).deliveryStatus);
     }
     const view = toDeliveryView(current);
+    if (staff) view.distanceMeters = current.delivery.distance_meters;
     if (staffDetail && current.orderKind === "active") view.activeOrderId = current.order.id;
     if (staffDetail && current.orderKind === "archive") view.archivedOrderId = current.order.id;
     return view;
