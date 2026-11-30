@@ -83,6 +83,7 @@ const toDeliveryView = ({ delivery, order, actor }) => {
     id: String(delivery.id), version: delivery.version, shopId: delivery.shopid,
     orderReference: delivery.order_reference, preparationStatus: preparation,
     paymentStatus: order.payment_status, deliveryStatus: delivery.delivery_status, courierId: delivery.courier_id,
+    ...(staff || courier ? { paymentMethod: order.used_payment_method || order.payment || null, paymentProvider: order.payment_provider || null } : {}),
     acceptanceStatus: pending ? "payment_pending" : "accepted",
     remainingDueCents: due,
     ...(!courier || !closed ? { addressSnapshot: json(delivery.address_snapshot),
@@ -114,7 +115,7 @@ const buildDeliveryOrders = ({ clock = () => new Date(), randomToken = createTra
     let [order] = await query(connection, `SELECT ${orderProjection} FROM orders WHERE shopid = ? AND id = ?${lock}`, [shopId, identity.origin_order_id]);
     let orderKind = "active";
     if (!order) {
-      [order] = await query(connection, `SELECT ${orderProjection} FROM archives WHERE shopid = ? AND delivery_id = ?${lock}`, [shopId, deliveryId]);
+      [order] = await query(connection, `SELECT ${orderProjection}, used_payment_method FROM archives WHERE shopid = ? AND delivery_id = ?${lock}`, [shopId, deliveryId]);
       orderKind = "archive";
     }
     if (!order) throw new DomainError(409, "DELIVERY_ORDER_MISSING", "Delivery commercial order is unavailable");
