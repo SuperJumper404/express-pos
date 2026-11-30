@@ -692,6 +692,7 @@ const buildCheckoutModule = ({
   deliveryOrders = buildDeliveryOrders({ clock: now }),
   loyalty = repository === sqlRepository ? require('./m_loyalty').buildLoyalty() : null,
   customerPhone = repository === sqlRepository ? require('./m_customerPhone').buildCustomerPhoneService() : null,
+  customers = repository === sqlRepository ? require('./m_customers').buildCustomers({ clock: now }) : null,
 } = {}) => {
   const runWithConnection = (connection, work) => (
     connection ? work(connection) : runInTransaction(work)
@@ -1301,12 +1302,13 @@ const buildCheckoutModule = ({
         payment_status: paymentState.payment_status,
       };
       if (isDelivery) {
+        const addressSnapshot = { ...deliveryPricing.deliveryQuote.addressSnapshot, ...checkout.deliveryDetails };
         const delivery = await deliveryOrders.createDeliveryForOrder({
           checkout: {
             ...checkout, orderId, orderReference: String(timestampDate.valueOf()).slice(-4).padStart(4, "0"),
             requestHash: payloadHash, actor: deliveryActor, result,
           },
-          quote: { ...deliveryPricing.deliveryQuote, addressSnapshot: { ...deliveryPricing.deliveryQuote.addressSnapshot, ...checkout.deliveryDetails } }, connection,
+          quote: { ...deliveryPricing.deliveryQuote, addressSnapshot }, connection,
         });
         if (checkout.verifiedCustomer) {
           await queryResult(connection, "UPDATE orders SET customer_account_id=? WHERE shopid=? AND id=?",
@@ -1319,6 +1321,10 @@ const buildCheckoutModule = ({
           await recordRegisterSettlement({ current, operatorId: checkout.actorId,
             paymentMethod: checkout.paymentMode.slice(COUNTER_PAY_BEFORE_PREFIX.length), connection });
         }
+        const customerId = checkout.verifiedCustomer?.customerId || phoneProfile?.customer.id;
+        if (customerId && customers) await customers.recordDeliveryAddress({
+          shopId: checkout.shopId, customerId, snapshot: addressSnapshot, personal: Boolean(checkout.verifiedCustomer), deliveryId: delivery.delivery.id, connection,
+        });
         return { ...result, ...delivery };
       }
       return result;

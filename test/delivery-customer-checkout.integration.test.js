@@ -17,7 +17,7 @@ test("Task12 actual checkout routes, customer sessions and disposable SQL", asyn
   await withDeliveryDatabase(async db => {
     await db.seedScenario();
     await db.pool.query("UPDATE users SET module_permissions=? WHERE shopid=7 AND id=10",
-      [JSON.stringify(["orders", "cashregister", "delivery"])]);
+      [JSON.stringify(["orders", "cashregister", "delivery", "history"])]);
     require.cache[require.resolve("../src/config/dbPool")] = { exports: db.pool };
     require.cache[require.resolve("../src/config/db")] = { exports: db.pool.pool };
     if (Number(process.versions.node.split(".")[0]) < 22) require.cache[require.resolve("nanoid")] = { exports: await import("nanoid") };
@@ -129,12 +129,21 @@ test("Task12 actual checkout routes, customer sessions and disposable SQL", asyn
             assert.equal(email.id, "9007199254740993");
             const whatsapp = await login("whatsapp");
             await t.test("guest delivery, click and collect and verified phone login share one customer profile", async () => {
+              const phone = "+33623456789";
+              const firstAddress = { ...snapshot, street: "5 rue Test" };
+              const created = await post({ name: "Client manuel", phone: "06 23 45 67 89",
+                addressResolutionToken: signAddressResolution({ shopId: 7, addressSnapshot: firstAddress }) }, staff, null, "/api/clients");
+              assert.equal(created.status, 200);
+              assert.equal(created.data.data.created, true);
+              const repeated = await post({ name: "Client manuel", phone }, staff, null, "/api/clients");
+              assert.deepEqual(repeated.data.data, { id: created.data.data.id, created: false });
+              assert.equal((await post({ name: "Client", phone }, web, null, "/api/clients")).status, 403);
               const pos = await post(await attempt({ phone: "06 23 45 67 89" }));
               const site = await post(await attempt({ phone: "+33623456789" }), web);
               assert.equal(pos.status, 201);
               assert.equal(site.status, 201);
               const profileId = (await readOrder(pos.data.data.orderId)).customer_profile_id;
-              assert.ok(profileId);
+              assert.equal(profileId, created.data.data.id);
               assert.equal((await readOrder(site.data.data.orderId)).customer_profile_id, profileId);
               assert.equal(site.data.data.customer_profile_id, undefined);
               const pickup = await post(await attempt({ phone: "0623456789", fulfillment_type: "takeaway",
@@ -153,6 +162,26 @@ test("Task12 actual checkout routes, customer sessions and disposable SQL", asyn
               assert.equal(profile.data.data.contactPhone, "+33623456789");
               assert.equal((await request("/api/customer/profile?shopId=7&customerId=51", { headers: authenticated })).status, 400);
               assert.equal((await request("/api/customer/profile?shopId=8", { headers: authenticated })).status, 401);
+              const addressPath = `/api/clients/${profileId}/addresses`;
+              // Simulate a pre-upgrade order whose address exists only in delivery snapshots.
+              const saved = await db.readRows("SELECT COUNT(*) count FROM customer_addresses WHERE shopid=7 AND customer_id=? AND last_used_at IS NOT NULL", [profileId]);
+              assert.equal(Number(saved[0].count), 1);
+              await db.pool.query("DELETE FROM customer_addresses WHERE shopid=7 AND customer_id=? AND last_used_at IS NOT NULL", [profileId]);
+              const book = await request(addressPath, { headers: headers(staff) });
+              assert.equal(book.status, 200);
+              assert.deepEqual(book.data.data.map(row => row.addressSnapshot.street), [snapshot.street, firstAddress.street]);
+              assert.ok(book.data.data[0].lastUsedAt);
+              assert.equal(book.data.data[1].lastUsedAt, null);
+              assert.equal((await request(addressPath, { headers: headers(web) })).status, 403);
+              assert.deepEqual((await request("/api/customer/addresses?shopId=7", { headers: authenticated })).data.data, []);
+              const privateId = book.data.data[0].id;
+              assert.equal((await request(`/api/customer/addresses/${privateId}?shopId=7`, {
+                method: "PATCH", headers: headers(web, who), body: { makeDefault: true },
+              })).status, 404);
+              const verified = await post(await attempt({ phone }), web, who);
+              assert.equal(verified.status, 201);
+              const ownBook = await request("/api/customer/addresses?shopId=7", { headers: authenticated });
+              assert.deepEqual(ownBook.data.data.map(row => row.id), [privateId]);
             });
             await t.test("email and WhatsApp accounts attach only from verified same-shop cookie to order and dossier", async () => {
               for (const who of [email, whatsapp]) {

@@ -104,7 +104,7 @@ const buildPersonalCustomersController = ({ customers, quotes,
       return failed(res, "Customer service unavailable", "CUSTOMER_UNAVAILABLE", 503);
     }
   };
-  const scope = req => ({ shopId: req.customerSession.shopId, customerId: req.customerSession.customerId });
+  const scope = req => ({ shopId: req.customerSession.shopId, customerId: req.customerSession.customerId, personal: true });
   return {
     getProfile: endpoint(async req => {
       if (Object.keys(req.query || {}).some(key => key !== "shopId")) throw new DomainError(400, "CUSTOMER_REQUEST_INVALID", "Invalid customer request");

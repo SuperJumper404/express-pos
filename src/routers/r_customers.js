@@ -11,8 +11,11 @@ const buildCustomersRouter = ({ controller = require("../controllers/c_customers
   const directory = require('../controllers/c_clientDirectory').buildClientDirectoryController();
   router.post('/clients/resolve-phone', (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); }, authentication, phoneController.resolve);
   router.get('/clients', authentication, directory.list);
+  router.post('/clients', authentication, directory.create);
   router.get('/clients/export', authentication, directory.exportCsv);
   router.get('/clients/:id', authentication, directory.detail);
+  router.get('/clients/:id/addresses', authentication, directory.addresses);
+  router.get('/clients/:id/addresses/:addressId', authentication, directory.addressDisplay);
   router.post('/clients/reconcile', authentication, directory.reconcile);
   router.post('/clients/contacts/:contactKey/link', authentication, directory.linkContact);
   router.get("/customer-auth/channels", customerAuthController.channels);
