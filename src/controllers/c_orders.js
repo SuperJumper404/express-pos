@@ -17,6 +17,7 @@ const {
   findLegacyReadIdentity,
 } = require("../modules/m_orders");
 const { trustedDeliveryStaff, isNewDelivery } = require("../modules/m_deliveryTracking");
+const { normalizeDeliveryAddress } = require("../services/deliveryAddressViews");
 
 const { custom, success, failed } = require("../helpers/response");
 const DomainError = require("../helpers/domainError");
@@ -288,26 +289,37 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
       && (Number(account.access) === 0 || (permissions || []).some(key => ['orders', 'cashregister'].includes(key)))
       && sameShop;
     const first = rows[0];
-    const profileRead = profileAllowed && (first.customer_profile_id
-      ? customerPhone.getSummary({ shopId, customerId: String(first.customer_profile_id) })
-      : first.phone && customerPhone.findExisting({ shopId, phone: first.phone }));
     const readDestination = async () => {
       if (!sameShop || !trustedDeliveryStaff(req) || first.delivery_id == null) return null;
       const context = await readDelivery({ shopId, deliveryId: String(first.delivery_id) });
-      const stored = context?.delivery?.address_snapshot;
-      if (!stored) return null;
-      const { addressSnapshot } = await addressViews.hydrate({ shopId, addressSnapshot: typeof stored === 'string' ? JSON.parse(stored) : stored });
-      const fields = ['street', 'postalCode', 'city', 'complement', 'building', 'floor', 'intercom', 'instructions'];
+      const dossier = context?.delivery;
+      if (!dossier) return null;
+      const { address_snapshot: stored, contact_snapshot: contact } = dossier;
+      const recipient = typeof contact === 'string' ? JSON.parse(contact) : contact;
+      const phone = typeof recipient?.phone === 'string' ? recipient.phone.trim() : '';
+      if (!stored) return { phone };
+      const source = normalizeDeliveryAddress(typeof stored === 'string' ? JSON.parse(stored) : stored);
+      const { addressSnapshot } = await addressViews.hydrate({ shopId, addressSnapshot: source });
+      const fields = ['street', 'postalCode', 'city', 'complement', 'apartment', 'building', 'floor', 'intercom', 'instructions'];
       const destination = Object.fromEntries(fields.filter(key => typeof addressSnapshot?.[key] === 'string' && addressSnapshot[key].trim())
         .map(key => [key, addressSnapshot[key]]));
       if (addressSnapshot?.provider === 'google_places' && destination.street) destination.provider = 'google_places';
-      return destination;
+      return { address: destination, phone };
     };
-    const [clientProfile, deliveryAddress] = await Promise.all([profileRead, readDestination()]);
+    const destinationRead = readDestination();
+    const phone = String(first.phone ?? '').trim();
+    const profileRead = async () => {
+      if (!profileAllowed) return null;
+      if (first.customer_profile_id) return customerPhone.getSummary({ shopId, customerId: String(first.customer_profile_id) });
+      const number = phone || (await destinationRead)?.phone;
+      return number ? customerPhone.findExisting({ shopId, phone: number }) : null;
+    };
+    const [clientProfile, destination] = await Promise.all([profileRead(), destinationRead]);
     const response = rows.map((row, index) => {
       const result = req.sessionSubject === "service_point" ? serializePublicOrder(row) : withoutInternalCustomerProfile(row);
       if (clientProfile) result.clientProfile = clientProfile;
-      if (index === 0 && deliveryAddress) result.deliveryAddress = deliveryAddress;
+      if (index === 0 && destination?.address) result.deliveryAddress = destination.address;
+      if (index === 0 && !phone && destination?.phone) result.phone = destination.phone;
       return result;
     });
     return success(res, "Détail de la commande récupéré.", null, response);

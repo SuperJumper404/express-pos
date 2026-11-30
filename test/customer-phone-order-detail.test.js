@@ -83,6 +83,22 @@ test('delivery details expose the saved postal address and instructions only to 
     }
   }
 });
+test('the staff order gets legacy delivery address and phone from the same dossier when omitted from the order', async () => {
+  const f = fixture({ archived: true });
+  for (const row of f.rows) delete row.customer_profile_id;
+  Object.assign(f.rows[0], { fulfillment_type: 'delivery', delivery_id: '21' });
+  const lookups = [];
+  const controller = buildDetailOrderController({ archived: true, findIdentity: async () => f.rows[0], readDetails: async () => f.rows,
+    customerPhone: { findExisting: async scope => { lookups.push(scope); return profile; } },
+    readDelivery: async () => ({ delivery: { address_snapshot: JSON.stringify({ line1: '8 rue Test', apartment: 'B', instructions: 'Sonner' }),
+      contact_snapshot: { phone: '06 12 34 56 78' } } }),
+    addressViews: { hydrate: async ({ addressSnapshot }) => ({ addressSnapshot }) } });
+  await controller(f.req, f.res);
+  assert.equal(f.res.statusCode, 200);
+  assert.deepEqual(f.res.body.data[0].deliveryAddress, { street: '8 rue Test', apartment: 'B', instructions: 'Sonner' });
+  assert.equal(f.res.body.data[0].phone, '06 12 34 56 78');
+  assert.deepEqual(lookups, [{ shopId: 7, phone: '06 12 34 56 78' }]);
+});
 test('archive copies the internal profile without changing authenticated ownership', () => {
   assert.deepEqual(pickArchiveOrderFields({ customer_profile_id: profile.customer.id, customer_account_id: '22' }),
     { customer_profile_id: profile.customer.id, customer_account_id: '22' });

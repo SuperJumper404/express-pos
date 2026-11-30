@@ -1,4 +1,5 @@
 const { isGoogleReference } = require("../helpers/deliveryAddressStorage");
+const normalizeDeliveryAddress = address => address?.line1 && !address.street ? { ...address, street: address.line1 } : address;
 const buildDeliveryAddressViews = ({ places = require("./googleDeliveryPlaces").googleDeliveryPlaces } = {}) => ({
   async hydrate({ shopId, addressSnapshot }) {
     if (!isGoogleReference(addressSnapshot) || addressSnapshot.street) return { addressSnapshot, displayStatus: "ready" };
@@ -10,4 +11,4 @@ const buildDeliveryAddressViews = ({ places = require("./googleDeliveryPlaces").
     }
   },
 });
-module.exports = { buildDeliveryAddressViews };
+module.exports = { buildDeliveryAddressViews, normalizeDeliveryAddress };

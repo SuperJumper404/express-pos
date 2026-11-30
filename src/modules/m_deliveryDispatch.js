@@ -4,6 +4,7 @@ const DomainError = require("../helpers/domainError");
 const { withTransaction } = require("../helpers/withTransaction");
 const { assertNoActiveTerminalPayment } = require("../helpers/terminalOrderPayment");
 const { resolveDeliveryOrder, toDeliveryView } = require("./m_deliveryOrders");
+const { normalizeDeliveryAddress } = require("../services/deliveryAddressViews");
 const { readManualSources, manualRefundEligible } = require("./m_deliveryRegisterPayments");
 const { assertDeliveryActor, assertDeliveryOwner, isCourier, isDeliveryOperator, forbidden } = require("../helpers/deliveryAuthorization");
 
@@ -165,13 +166,17 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
     assertDeliveryOwner(effectiveActor, current.delivery);
     return { ...current, actor: effectiveActor };
   };
-  const project = async (current, connection) => {
-    if (!closed(current.delivery)) current.order.items = await repo.items({ ...current, connection });
+  const project = async (current, connection, detail = false) => {
+    const staffDetail = detail && isDeliveryOperator(current.actor);
+    if (!closed(current.delivery) || staffDetail) current.order.items = await repo.items({ ...current, connection });
     if (current.delivery.delivery_status === "issue") {
       const issue = await repo.findIssue({ shopId: current.delivery.shopid, deliveryId: current.delivery.id, connection });
       current.delivery.issue_origin = issue && (issue.event_type === "correctTerminal" ? json(issue.result).issueOrigin.deliveryStatus : json(issue.previous_state).deliveryStatus);
     }
-    return toDeliveryView(current);
+    const view = toDeliveryView(current);
+    if (staffDetail && current.orderKind === "active") view.activeOrderId = current.order.id;
+    if (staffDetail && current.orderKind === "archive") view.archivedOrderId = current.order.id;
+    return view;
   };
   const target = async (actor, courierId, connection) => {
     if (!Number.isSafeInteger(courierId) || courierId <= 0) throw invalid();
@@ -278,9 +283,9 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
   return {
     assign: mutate("assign"), pickup: mutate("pickup"), reportIssue: mutate("reportIssue"), resolveIssue: mutate("resolveIssue"), deliver: mutate("deliver"), correctTerminal: mutate("correctTerminal"),
     get: async ({ actor, deliveryId }) => {
-      const view = await runInTransaction(async connection => project(await resolve(actor, deliveryId, connection), connection));
+      const view = await runInTransaction(async connection => project(await resolve(actor, deliveryId, connection), connection, true));
       if (!view.addressSnapshot) return view;
-      const display = await addressViews.hydrate({ shopId: actor.shopId, addressSnapshot: view.addressSnapshot });
+      const display = await addressViews.hydrate({ shopId: actor.shopId, addressSnapshot: normalizeDeliveryAddress(view.addressSnapshot) });
       return { ...view, addressSnapshot: display.addressSnapshot, addressDisplayStatus: display.displayStatus };
     },
     list: async ({ actor }) => {
