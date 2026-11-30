@@ -13,6 +13,7 @@ const query = async (connection, sql, values = []) => (await (connection || pool
 const invalid = () => new DomainError(400, "DELIVERY_REQUEST_INVALID", "Invalid delivery request");
 const conflict = (code = "DELIVERY_TRANSITION_INVALID", view) => new DomainError(409, code, "Delivery action conflicts with current state", view ? { delivery: view } : {});
 const closed = delivery => ["delivered", "failed", "canceled"].includes(delivery.delivery_status);
+const activeDeliveryStates = "delivery_status IN ('unassigned','assigned','in_transit','issue')";
 const date = value => new Date(value).toISOString().slice(0, 19).replace("T", " ");
 const snapshot = delivery => ({ deliveryStatus: delivery.delivery_status, courierId: delivery.courier_id, closedAt: delivery.closed_at });
 const journalTime = value => new Date(typeof value === "string" && /^\d{4}-\d{2}-\d{2} /.test(value) ? `${value.replace(" ", "T")}Z` : value).getTime();
@@ -89,10 +90,14 @@ const repository = {
     const scope = `shopid = ?${isCourier(actor) ? " AND courier_id = ?" : ""}`;
     const values = isCourier(actor) ? [actor.shopId, actor.id] : [actor.shopId];
     return query(connection, `SELECT CAST(listed.id AS CHAR) AS id FROM (
-      (SELECT id, created_at FROM deliveries WHERE ${scope} AND delivery_status IN ('unassigned','assigned','in_transit','issue'))
+      (SELECT id, created_at FROM deliveries WHERE ${scope} AND ${activeDeliveryStates})
       UNION ALL
       (SELECT id, created_at FROM deliveries WHERE ${scope} AND delivery_status IN ('delivered','failed','canceled') ORDER BY created_at DESC, id DESC LIMIT 100)
     ) listed ORDER BY listed.created_at DESC, listed.id DESC`, [...values, ...values]);
+  },
+  countActive: async ({ shopId, connection }) => {
+    const [row] = await query(connection, `SELECT COUNT(*) AS active_count FROM deliveries WHERE shopid = ? AND ${activeDeliveryStates}`, [shopId]);
+    return Number(row.active_count);
   },
   items: async ({ order, orderKind, connection }) => {
     const archived = orderKind === "archive";
@@ -298,6 +303,11 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
       }
       return views;
     },
+    readActiveCount: ({ actor }) => runInTransaction(async connection => {
+      const current = await reload(actor, connection);
+      if (!isDeliveryOperator(current)) throw forbidden();
+      return { count: await repo.countActive({ shopId: current.shopId, connection }) };
+    }),
     couriers: ({ actor, financialHolders = false }) => runInTransaction(async connection => {
       const current = await reload(actor, connection);
       if (!isDeliveryOperator(current)) throw forbidden();

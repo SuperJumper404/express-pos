@@ -50,6 +50,7 @@ const buildDeliveryController = ({
       return tracking.rotate({ actor, privateCheckoutContext: body.privateCheckoutContext, deliveryId: req.params.id, idempotencyKey: body.idempotencyKey });
     }),
     list: deliveryEndpoint(req => dispatch.list({ actor: deliveryActor(req) })),
+    activeCount: deliveryEndpoint(req => dispatch.readActiveCount({ actor: deliveryActor(req) })),
     detail: deliveryEndpoint(req => dispatch.get({ actor: deliveryActor(req), deliveryId: req.params.id })),
     refund: deliveryEndpoint(req => {
       const body = req.body || {};
