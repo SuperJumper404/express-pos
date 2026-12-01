@@ -14,6 +14,7 @@ const buildCustomersRouter = ({ controller = require("../controllers/c_customers
   router.post('/clients', authentication, directory.create);
   router.get('/clients/export', authentication, directory.exportCsv);
   router.get('/clients/:id', authentication, directory.detail);
+  router.patch('/clients/:id', authentication, directory.updateContact);
   router.get('/clients/:id/addresses', authentication, directory.addresses);
   router.get('/clients/:id/addresses/:addressId', authentication, directory.addressDisplay);
   router.post('/clients/reconcile', authentication, directory.reconcile);

@@ -17,6 +17,15 @@ const fixture = (extra = {}) => {
       if (!row.contact_phone) row.contact_phone = scope.phone;
       if (!row.contact_email) row.contact_email = scope.email;
     },
+    lockContact: async ({ shopId, customerId }) => data.customers.find(c => Number(c.shopid) === shopId && String(c.id) === customerId),
+    updateContact: async ({ shopId, customerId, name, phone }) => {
+      const row = data.customers.find(c => Number(c.shopid) === shopId && String(c.id) === customerId);
+      if (name !== undefined) row.name = name;
+      if (phone !== undefined) { row.contact_phone = phone; row.phone_edited_by_staff = 1; }
+    },
+    updatePendingPhone: async ({ shopId, customerId, phone }) => {
+      data.members.find(m => m.shopid === shopId && String(m.customer_id) === customerId).phone_e164 = phone;
+    },
     saveLink: async scope => { calls.push(['link', scope]); data.links.push({ shopid: scope.shopId, contact_key: scope.contactKey, customer_id: scope.customerId, source_customer_id: scope.sourceCustomerId, match_kind: scope.matchKind }); },
     readSummary: async ({ shopId, customerId }) => ({ customer: data.customers.find(c => Number(c.shopid) === shopId && String(c.id) === customerId), member: data.members.find(m => Number(m.shopid) === shopId && String(m.customer_id) === customerId) }),
   };
@@ -24,6 +33,41 @@ const fixture = (extra = {}) => {
   const service = buildCustomerPhoneService({ repository, runInTransaction: async work => { calls.push(['transaction']); return work(connection); } });
   return { data, calls, repository, service, connection };
 };
+test('a contact edit preserves the profile and unclaimed points and supersedes the old phone for login', async () => {
+  const old = '+33612345678';
+  const member = { id: 'pending', shopid: 7, customer_id: '1', phone_e164: old, balance: 31, reserved: 0, card_state: 'pending' };
+  const f = fixture({ customers: [customer('1'), customer('2', { shopid: 8, contact_phone: '+33623456789' })],
+    members: [member], links: [{ shopid: 7, contact_key: key(old), customer_id: '1', source_customer_id: '1', match_kind: 'phone' }] });
+  const result = await f.service.updateContact({ shopId: 7, customerId: '1', name: ' Bob ', phone: '06 23 45 67 89' });
+  assert.deepEqual(result, { id: '1', name: 'Bob', phone: '+33623456789' });
+  assert.equal(member.phone_e164, '+33623456789');
+  assert.equal(member.balance, 31);
+  assert.equal((await f.service.resolve({ shopId: 7, phone: '0623456789', verifiedPhoneLogin: true })).customer.id, '1');
+  assert.equal((await f.service.resolve({ shopId: 7, phone: old, verifiedPhoneLogin: true })).status, 'ambiguous');
+  assert.equal(await f.service.resolveForCheckout({ shopId: 7, phone: old }), null);
+  assert.equal(f.data.customers.length, 2);
+});
+test('an edit rejects other same-shop owners and preserves the verified account and card', async () => {
+  const phone = '+33623456789';
+  const member = { id: 'active', shopid: 7, customer_id: '1', phone_e164: '+33612345678', balance: 31, reserved: 0, card_state: 'legacy' };
+  const profile = customer('1', { global_customer_id: 'test-account' });
+  for (const sources of [
+    { customers: [profile, customer('2', { contact_phone: '06 23 45 67 89' })] },
+    { identities: [{ shopid: 7, customer_id: '2', channel: 'sms', destination: phone, verified_at: '2026-01-01' }] },
+    { members: [{ ...member, customer_id: '2', phone_e164: phone }] },
+    { links: [{ shopid: 7, contact_key: key(phone), customer_id: '2', match_kind: 'manual' }] },
+  ]) {
+    const f = fixture({ customers: [profile, customer('2', { contact_phone: '' })], ...sources });
+    await assert.rejects(f.service.updateContact({ shopId: 7, customerId: '1', phone }), { status: 409, code: 'CUSTOMER_PHONE_IN_USE' });
+    assert.equal(profile.contact_phone, '06 12 34 56 78');
+  }
+  const f = fixture({ customers: [profile], members: [member] });
+  await f.service.updateContact({ shopId: 7, customerId: '1', phone });
+  assert.equal(member.phone_e164, '+33612345678');
+  assert.equal((await f.service.resolve({ shopId: 7, phone, verifiedPhoneLogin: true })).status, 'ambiguous');
+  assert.equal((await f.service.resolve({ shopId: 7, phone })).loyalty.requiresVerifiedPhone, true);
+  await assert.rejects(f.service.updateContact({ shopId: 8, customerId: '1', name: 'No' }), { status: 404 });
+});
 test('valid variants create one contact and binding, without card, identity, consent or session writes', async () => {
   const f = fixture();
   const first = await f.service.resolve({ shopId: 7, phone: '06.12.34.56.78', name: ' Bob ' });

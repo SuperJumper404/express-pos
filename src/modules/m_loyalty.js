@@ -244,6 +244,9 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       let member = matches.length ? await memberFor({ shopId, memberId: matches[0].id, connection }, true) : null;
       if (member && String(member.customer_id) !== String(profile.customer.id)) throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Membership does not match the contact profile');
       if (!member) member = await repository.member({ shopId, customerId: profile.customer.id, connection });
+      if (profile.staffEditedPhone && !matches.length && member && !protectedCard(member)) {
+        throw conflict('LOYALTY_CONTACT_PHONE_UNVERIFIED', 'Utilisez le numéro associé à votre carte de fidélité.');
+      }
       if (protectedCard(member) && (!verifiedSessionId || !await repository.hasVerifiedPhoneSession({
         shopId, customerId: profile.customer.id, sessionId: verifiedSessionId, phone: member.phone_e164, connection,
       }) || member.phone_e164 !== value)) throw phoneVerificationRequired();

@@ -5,6 +5,7 @@ const invalid = () => new DomainError(400, 'CLIENT_DIRECTORY_INVALID', 'Vérifie
 const forbidden = () => new DomainError(403, 'CLIENT_DIRECTORY_FORBIDDEN', 'Accès clients non autorisé.');
 const buildClientDirectoryController = ({ service = require('../modules/m_clientDirectory').buildClientDirectoryService(),
   customers = require('../modules/m_customers').buildCustomers(),
+  phoneProfiles = require('../modules/m_customerPhone').buildCustomerPhoneService(),
   addressViews = require('../services/deliveryAddressViews').buildDeliveryAddressViews() } = {}) => {
   const scope = (req, adminOnly = false) => {
     const user = req.currentUser;
@@ -53,6 +54,11 @@ const buildClientDirectoryController = ({ service = require('../modules/m_client
       return addressViews.hydrate({ shopId, addressSnapshot });
     }),
     detail: json(req => { const owned = scope(req); if (Object.keys(req.query || {}).length) throw invalid(); return service.detail({ ...owned, id: req.params.id }); }),
+    updateContact: json(req => {
+      const { shopId } = scope(req);
+      if (Object.keys(req.query || {}).length) throw invalid();
+      return phoneProfiles.updateContact({ shopId, customerId: req.params.id, ...body(req, ['name', 'phone']) });
+    }),
     exportCsv: endpoint(async (req, res) => {
       const csv = await service.exportCsv({ ...scope(req), ...query(req) });
       res.set('Content-Type', 'text/csv; charset=utf-8');

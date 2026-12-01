@@ -3,6 +3,8 @@ const DomainError = require('../helpers/domainError');
 const { normalizeCustomerDestination } = require('../helpers/customerIdentity');
 const { buildClientDirectory } = require('../helpers/clientDirectory');
 const invalid = () => new DomainError(422, 'CUSTOMER_PHONE_INVALID', 'Vérifiez le numéro de téléphone.');
+const invalidContact = () => new DomainError(422, 'CUSTOMER_CONTACT_INVALID', 'Renseignez un nom valide ou un numéro de téléphone.');
+const phoneInUse = () => new DomainError(409, 'CUSTOMER_PHONE_IN_USE', 'Ce numéro est déjà associé à un autre client de ce restaurant.');
 const validShop = value => Number.isInteger(value) && value > 0 && value <= 2147483647;
 const validId = value => typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n;
 const normalize = (phone, countryCode = 'FR') => {
@@ -10,6 +12,7 @@ const normalize = (phone, countryCode = 'FR') => {
   catch (_) { throw invalid(); }
 };
 const candidatePhone = phone => { try { return normalize(phone); } catch (_) { return null; } };
+const phoneIdentity = row => row.verified_at && ['sms', 'whatsapp', 'phone'].includes(row.channel);
 const summary = value => {
   const { customer, member } = value || {};
   return customer ? {
@@ -42,12 +45,24 @@ const buildSqlCustomerPhoneRepository = ({ pool = require('../config/dbPool') } 
           contact_email=CASE WHEN COALESCE(TRIM(contact_email),'')='' THEN ? ELSE contact_email END
         WHERE shopid=? AND id=?`, [name, phone, email, shopId, customerId]);
     },
+    async lockContact({ shopId, customerId, connection }) {
+      const [[row]] = await connection.query('SELECT name,contact_phone FROM customers WHERE shopid=? AND id=? FOR UPDATE', [shopId, customerId]);
+      return row;
+    },
+    updateContact({ shopId, customerId, name, phone, connection }) {
+      return connection.query(`UPDATE customers SET name=COALESCE(?,name),contact_phone=COALESCE(?,contact_phone),
+        phone_edited_by_staff=IF(? IS NULL,phone_edited_by_staff,1),updated_at=UTC_TIMESTAMP()
+        WHERE shopid=? AND id=?`, [name ?? null, phone ?? null, phone ?? null, shopId, customerId]);
+    },
+    updatePendingPhone({ shopId, customerId, phone, connection }) {
+      return connection.query("UPDATE loyalty_members SET phone_e164=?,updated_at=UTC_TIMESTAMP() WHERE shopid=? AND customer_id=? AND card_state='pending'", [phone, shopId, customerId]);
+    },
     async loadSources({ shopId, connection, readOnly = false }) {
       // Current locking reads matter when checkout already established a repeatable-read snapshot.
       // Always acquire the shop lock before these customer/member/binding locks.
       const rowLock = readOnly ? '' : ' FOR UPDATE';
       const shareLock = readOnly ? '' : ' FOR SHARE';
-      const [customers] = await connection.query(`SELECT CAST(c.id AS CHAR) AS id,c.shopid,c.name,c.contact_phone,c.contact_email,c.global_customer_id
+      const [customers] = await connection.query(`SELECT CAST(c.id AS CHAR) AS id,c.shopid,c.name,c.contact_phone,c.contact_email,c.global_customer_id,c.phone_edited_by_staff
         FROM customers c WHERE c.shopid=? ORDER BY c.id${rowLock}`, [shopId]);
       // A locking outer SELECT does not make correlated EXISTS queries current reads.
       // Read protection sources explicitly after locking the customers so an earlier
@@ -72,7 +87,7 @@ const buildSqlCustomerPhoneRepository = ({ pool = require('../config/dbPool') } 
       const [globalIdentities] = await connection.query(`SELECT c.shopid,CAST(c.id AS CHAR) AS customer_id,'sms' AS channel,i.destination,i.verified_at
         FROM customers c JOIN customer_account_identities i ON i.account_id=c.global_customer_id
         WHERE c.shopid=? AND i.channel='phone' AND i.verified_at IS NOT NULL${shareLock}`, [shopId]);
-      const [members] = await connection.query(`SELECT id,shopid,CAST(customer_id AS CHAR) AS customer_id,phone_e164,card_number,balance,reserved
+      const [members] = await connection.query(`SELECT id,shopid,CAST(customer_id AS CHAR) AS customer_id,phone_e164,card_number,balance,reserved,card_state
         FROM loyalty_members WHERE shopid=?${rowLock}`, [shopId]);
       const [links] = await connection.query(`SELECT shopid,contact_key,CAST(customer_id AS CHAR) AS customer_id,
         CAST(source_customer_id AS CHAR) AS source_customer_id,match_kind FROM customer_directory_contacts WHERE shopid=?${rowLock}`, [shopId]);
@@ -90,6 +105,38 @@ const buildSqlCustomerPhoneRepository = ({ pool = require('../config/dbPool') } 
 
 const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepository(), runInTransaction = require('../helpers/withTransaction').withTransaction } = {}) => {
   const service = {
+    async updateContact({ shopId, customerId, name, phone }) {
+      if (!validShop(shopId) || !validId(customerId) || (name === undefined && phone === undefined)
+        || (name !== undefined && (typeof name !== 'string' || !name.trim() || name.length > 255 || /[\x00-\x1f\x7f]/.test(name)))) throw invalidContact();
+      const normalized = phone === undefined ? undefined : normalize(phone);
+      const newName = name?.trim().normalize('NFC');
+      return runInTransaction(async connection => {
+        await repository.lockShop({ shopId, connection });
+        const scope = { shopId, customerId, connection };
+        const sources = normalized === undefined ? null : await repository.loadSources({ shopId, connection });
+        const customer = sources ? sources.customers.find(row => Number(row.shopid) === shopId && String(row.id) === customerId)
+          : await repository.lockContact(scope);
+        if (!customer) throw new DomainError(404, 'CLIENT_NOT_FOUND', 'Client introuvable dans ce restaurant.');
+        const newPhone = normalized !== undefined && candidatePhone(customer.contact_phone) !== normalized ? normalized : undefined;
+        if (newPhone !== undefined) {
+          const other = (row, owner) => Number(row.shopid) === shopId && String(owner) !== customerId;
+          const bindingKey = createHash('sha256').update(newPhone).digest('hex');
+          if (sources.customers.some(row => other(row, row.id) && candidatePhone(row.contact_phone) === newPhone)
+            || sources.identities.some(row => other(row, row.customer_id) && phoneIdentity(row) && candidatePhone(row.destination) === newPhone)
+            || sources.members.some(row => other(row, row.customer_id) && candidatePhone(row.phone_e164) === newPhone)
+            || sources.links.some(row => other(row, row.customer_id) && row.contact_key === bindingKey)) throw phoneInUse();
+          const member = sources.members.find(row => Number(row.shopid) === shopId && String(row.customer_id) === customerId);
+          const hasVerifiedIdentity = sources.identities.some(row => Number(row.shopid) === shopId && String(row.customer_id) === customerId && row.verified_at);
+          if (member?.card_state === 'pending' && !customer.global_customer_id && !hasVerifiedIdentity) {
+            await repository.updatePendingPhone({ ...scope, phone: newPhone });
+          }
+        }
+        if (newPhone !== undefined || (newName !== undefined && newName !== customer.name)) {
+          await repository.updateContact({ ...scope, name: newName, phone: newPhone });
+        }
+        return { id: customerId, name: newName ?? customer.name, phone: newPhone ?? customer.contact_phone };
+      });
+    },
     async resolve({ shopId, phone, countryCode = 'FR', name = '', email = '', verifiedPhoneLogin = false, readOnly = false, connection } = {}) {
       const normalized = normalize(phone, countryCode);
       const validContact = (value, limit) => typeof value === 'string' && value.length <= limit && !/[\x00-\x1f\x7f]/.test(value);
@@ -117,15 +164,24 @@ const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepositor
         const add = value => { const owner = canonical(value); if (profiles.has(owner)) candidates.add(owner); };
         if (projected?.customerId) add(projected.customerId);
         for (const c of sources.customers) if (candidatePhone(c.contact_phone) === normalized) add(c.id);
-        for (const i of sources.identities) if (i.verified_at && ['sms', 'whatsapp', 'phone'].includes(i.channel) && candidatePhone(i.destination) === normalized) add(i.customer_id);
+        for (const i of sources.identities) if (phoneIdentity(i) && candidatePhone(i.destination) === normalized) add(i.customer_id);
         for (const m of sources.members) if (candidatePhone(m.phone_e164) === normalized) add(m.customer_id);
         if (candidates.size > 1) return ambiguous();
         let customerId = [...candidates][0], created = false, knownFromHistory = false;
         if (readOnly) return customerId ? service.getSummary({ shopId, customerId, connection }) : null;
-        if (customerId && verifiedPhoneLogin) {
-          const verified = sources.identities.filter(identity => identity.verified_at && String(identity.customer_id) === customerId);
-          const ownsPhone = verified.some(identity => ['sms', 'whatsapp', 'phone'].includes(identity.channel) && candidatePhone(identity.destination) === normalized);
-          if (!ownsPhone && (profiles.get(customerId).global_customer_id || verified.length)) return ambiguous();
+        let staffEditedPhone = false, restrictLegacyCard = false;
+        if (customerId) {
+          const profile = profiles.get(customerId);
+          staffEditedPhone = Boolean(profile.phone_edited_by_staff);
+          if (verifiedPhoneLogin || staffEditedPhone) {
+            const verified = sources.identities.filter(identity => identity.verified_at && String(identity.customer_id) === customerId);
+            const ownsPhone = verified.some(identity => phoneIdentity(identity) && candidatePhone(identity.destination) === normalized);
+            const member = staffEditedPhone ? sources.members.find(row => String(row.customer_id) === customerId) : null;
+            const memberPhoneMatches = candidatePhone(member?.phone_e164) === normalized;
+            restrictLegacyCard = member?.card_state === 'legacy' && !ownsPhone && !memberPhoneMatches;
+            const outdatedPhone = staffEditedPhone && candidatePhone(profile.contact_phone) !== normalized && !memberPhoneMatches;
+            if (!ownsPhone && (outdatedPhone || (verifiedPhoneLogin && (profile.global_customer_id || verified.length || restrictLegacyCard)))) return ambiguous();
+          }
         }
         if (!customerId) {
           const previousName = !name.trim() && repository.findPreviousName
@@ -145,7 +201,9 @@ const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepositor
         }
         const result = summary(await repository.readSummary({ shopId, customerId, connection, currentRead: true }));
         if (!result) throw new DomainError(503, 'CUSTOMER_PHONE_UNAVAILABLE', 'La fiche client est indisponible.');
-        return { status: 'resolved', phone: normalized, created, ...(knownFromHistory && { knownFromHistory }), ...result };
+        if (restrictLegacyCard && result.loyalty) result.loyalty.requiresVerifiedPhone = true;
+        return { status: 'resolved', phone: normalized, created, ...(knownFromHistory && { knownFromHistory }),
+          ...(staffEditedPhone && { staffEditedPhone }), ...result };
       };
       return connection ? work(connection) : runInTransaction(work);
     },

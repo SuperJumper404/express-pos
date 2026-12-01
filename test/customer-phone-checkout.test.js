@@ -12,6 +12,7 @@ function fixture({ member = true, qr = false } = {}) {
   const program = normalizeProgram({ enabled: true });
   const loyaltyRepository = {
     program: async () => ({ config: program, version: 1 }),
+    customer: async ({ shopId, customerId }) => shopId === 7 && customerId === '10' ? { id: '10', contact_phone: '+33612345678' } : null,
     member: async ({ shopId, customerId, memberId }) => member && shopId === 7 && (customerId === '10' || memberId === card.id) ? card : null,
     sourceOrder: async ({ orderId }) => state.orders.find(o => o.id === orderId),
     order: async ({ orderId }) => state.loyaltyOrders.find(o => o.order_id === orderId),
