@@ -31,7 +31,9 @@ const buildCustomerPhoneController = ({ service = require('../modules/m_customer
         await access.lookupQuota({ shopId, actorKey: `phone-table:${table.servicePointId}`, audience: 'staff' });
       }
       const result = await service.resolve({ ...body, shopId });
-      const data = staff ? result : { status: result.status, phone: result.phone, created: result.created, profilePresent: Boolean(result.customer), loyalty: result.loyalty ? { available: result.loyalty.available } : null };
+      const data = staff ? result : { status: result.status, phone: result.phone, created: result.created, profilePresent: Boolean(result.customer),
+        loyalty: result.loyalty && !result.loyalty.requiresVerifiedPhone ? { available: result.loyalty.available } : null,
+        ...(result.loyalty?.requiresVerifiedPhone && { pointsRequireVerification: true }) };
       return custom(res, 200, 'OK', null, data);
     } catch (error) {
       return error instanceof DomainError ? failed(res, error.message, error.code, error.status) : failed(res, 'La fiche client est indisponible.', 'CUSTOMER_PHONE_UNAVAILABLE', 503);

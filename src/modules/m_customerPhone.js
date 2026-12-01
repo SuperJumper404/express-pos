@@ -14,7 +14,9 @@ const summary = value => {
   const { customer, member } = value || {};
   return customer ? {
   customer: { id: String(customer.id), shopId: Number(customer.shopid), name: customer.name || '', phone: customer.contact_phone || '', email: customer.contact_email || '' },
-  loyalty: member ? { id: member.id, cardNumber: member.card_number || null, balance: Number(member.balance), reserved: Number(member.reserved), available: Number(member.balance) - Number(member.reserved) } : null,
+  loyalty: member ? { id: member.id, cardNumber: member.card_number || null, balance: Number(member.balance), reserved: Number(member.reserved), available: Number(member.balance) - Number(member.reserved),
+    ...(member.card_state === 'pending' && { cardPending: true }),
+    ...(['pending', 'verified'].includes(member.card_state) && { requiresVerifiedPhone: true }) } : null,
   } : null;
 };
 
@@ -80,7 +82,7 @@ const buildSqlCustomerPhoneRepository = ({ pool = require('../config/dbPool') } 
       const lock = currentRead ? ' FOR SHARE' : '';
       const [[customer]] = await connection.query(`SELECT CAST(id AS CHAR) AS id,shopid,name,contact_phone,contact_email FROM customers WHERE shopid=? AND id=?${lock}`, [shopId, customerId]);
       if (!customer) return null;
-      const [[member]] = await connection.query(`SELECT id,card_number,balance,reserved FROM loyalty_members WHERE shopid=? AND customer_id=?${lock}`, [shopId, customerId]);
+      const [[member]] = await connection.query(`SELECT id,card_number,balance,reserved,card_state FROM loyalty_members WHERE shopid=? AND customer_id=?${lock}`, [shopId, customerId]);
       return { customer, member };
     },
   };

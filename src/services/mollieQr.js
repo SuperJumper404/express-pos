@@ -57,8 +57,10 @@ const response = (row, token) => ({
   ...(row.state === 'open' && token ? { clientAccessToken: token } : {}),
 });
 
-async function lockedAttempt(connection, key) {
-  const [row] = await query(connection, 'SELECT * FROM mollie_qr_attempts WHERE attempt_key=? FOR UPDATE', [key]);
+async function lockedAttempt(connection, attempt) {
+  // Match checkout and loyalty's Shop -> order -> customer lock order.
+  await query(connection, 'SELECT id FROM shop WHERE id=? FOR UPDATE', [attempt.shop_id]);
+  const [row] = await query(connection, 'SELECT * FROM mollie_qr_attempts WHERE attempt_key=? FOR UPDATE', [attempt.attempt_key]);
   if (!row) throw missing();
   return row;
 }
@@ -93,7 +95,7 @@ async function recordPayment(attempt, paymentId) {
   const payment = verifyResource(attempt, await request(attempt, '/v2/payments/' + paymentId), 'payment');
   if (payment.id !== paymentId) throw pending();
   return withTransaction(async connection => {
-    const row = await lockedAttempt(connection, attempt.attempt_key);
+    const row = await lockedAttempt(connection, attempt);
     if (complete(row.state)) {
       if (payment.status === 'paid' && (row.state !== 'paid' || row.payment_id !== payment.id)) throw pending();
       return response(row);
@@ -123,7 +125,7 @@ async function closeAttempt(connection, row, action) {
 
 async function closeUnpublished(attempt, action) {
   return withTransaction(async connection => {
-    const row = await lockedAttempt(connection, attempt.attempt_key);
+    const row = await lockedAttempt(connection, attempt);
     if (complete(row.state)) return response(row);
     // Components cannot receive their credential before the session ID is committed.
     if (row.session_id || row.payment_id) return null;
@@ -149,7 +151,7 @@ const bankPaymentDeadline = (payment) => {
 
 async function recordBankPayment(attempt, payment, action) {
   const result = await withTransaction(async connection => {
-    const row = await lockedAttempt(connection, attempt.attempt_key);
+    const row = await lockedAttempt(connection, attempt);
     if (row.payment_id && row.payment_id !== payment.id) throw pending();
     if (complete(row.state)) {
       if (payment.status === 'paid' && row.state !== 'paid') throw pending();
@@ -287,7 +289,7 @@ async function reconcile(attempt, action = 'refresh') {
     expiryVerified = session.status === 'expired' && scan.exhausted;
   }
   return withTransaction(async connection => {
-    const row = await lockedAttempt(connection, attempt.attempt_key);
+    const row = await lockedAttempt(connection, attempt);
     if (complete(row.state)) return response(row);
     // Only the persisted session can ever be passed to the browser.
     if (row.session_id && row.session_id !== session.id) throw pending();

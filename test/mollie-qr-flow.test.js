@@ -28,6 +28,7 @@ function harness(t) {
   const session = { ...body, mode: 'test', resource: 'session', id: 'sess_scope', status: 'open', clientAccessToken: 'client-only' };
   const payment = { ...body, mode: 'test', resource: 'payment', id: 'tr_scope', status: 'pending', method: 'creditcard' };
   const query = async (sql, params) => {
+    if (sql.startsWith('SELECT id FROM shop')) return [[{ id: row.shop_id }]];
     if (sql.startsWith('SELECT * FROM mollie_qr_attempts')) return [[{ ...row }]];
     if (sql.startsWith('SELECT qr_payment_mode FROM shop')) return [[{ qr_payment_mode: 'pay_at_counter' }]];
     if (sql.includes('FROM orders WHERE shopid=? AND id=? FOR UPDATE')) return [[{ ...order }]];

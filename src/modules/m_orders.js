@@ -581,7 +581,8 @@ const buildOrderArchiveModule = ({
     if (loyalty) {
       if (hiddenFromHistory) await loyalty.release({ connection, shopId: Number(order.shopid), orderId: order.id });
       else if (archive.payment_status === 'paid') await loyalty.settlePaidOrder({ connection,
-        shopId: Number(order.shopid), orderId: order.id, paymentKey: `counter:${order.id}`, paidCents: cents(archive.subtotal) });
+        shopId: Number(order.shopid), orderId: order.id, paymentKey: `counter:${order.id}`, paidCents: cents(archive.subtotal),
+        allowUnissued: order.payment_status !== 'paid' });
     }
     const archiveResult = await repository.insertArchive({ archive, connection });
     const archiveOrderId = archiveResult.insertId;

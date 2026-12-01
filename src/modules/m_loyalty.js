@@ -12,6 +12,9 @@ const eventValid = value => {
   if (typeof value !== 'string' || !/^[A-Za-z0-9:_-]{1,150}$/.test(value)) throw invalid();
   return value;
 };
+const pendingCard = member => member?.card_state === 'pending';
+const protectedCard = member => pendingCard(member) || member?.card_state === 'verified';
+const phoneVerificationRequired = () => new DomainError(403, 'LOYALTY_PHONE_VERIFICATION_REQUIRED', 'Vérifiez votre numéro pour accéder à vos points.');
 
 const buildSqlLoyaltyRepository = ({ pool = require('../config/dbPool') } = {}) => ({
   resolvePhoneProfile: scope => {
@@ -28,21 +31,33 @@ const buildSqlLoyaltyRepository = ({ pool = require('../config/dbPool') } = {}) 
   async saveProgram({ shopId, program, connection }) {
     await connection.query(`INSERT INTO loyalty_programs (shopid,config) VALUES (?,?) ON DUPLICATE KEY UPDATE
       config=VALUES(config),version=version+1,updated_at=UTC_TIMESTAMP()`, [shopId, JSON.stringify(program)]);
-    const [members] = await connection.query('SELECT id,revision FROM loyalty_members WHERE shopid=? FOR UPDATE', [shopId]);
+    const [members] = await connection.query("SELECT id,revision FROM loyalty_members WHERE shopid=? AND card_state<>'pending' FOR UPDATE", [shopId]);
     for (const member of members) {
       await connection.query('UPDATE loyalty_members SET revision=revision+1 WHERE shopid=? AND id=?', [shopId, member.id]);
       await this.enqueue({ shopId, memberId: member.id, revision: Number(member.revision) + 1, connection });
     }
   },
   async customer({ shopId, customerId, connection }) {
-    const [[row]] = await connection.query('SELECT CAST(id AS CHAR) AS id FROM customers WHERE shopid=? AND id=? FOR UPDATE', [shopId, customerId]); return row;
+    const [[row]] = await connection.query('SELECT CAST(id AS CHAR) AS id,contact_phone FROM customers WHERE shopid=? AND id=? FOR UPDATE', [shopId, customerId]); return row;
   },
   async member({ shopId, memberId, customerId, qr, connection }) {
     const column = memberId ? 'id' : customerId ? 'customer_id' : 'qr';
     const [[row]] = await connection.query(`SELECT *, CAST(customer_id AS CHAR) AS customer_id FROM loyalty_members WHERE shopid=? AND ${column}=? FOR UPDATE`, [shopId, memberId || customerId || qr]);
     return row && { ...row, balance: Number(row.balance), reserved: Number(row.reserved), revision: Number(row.revision) };
   },
-  insertMember: ({ id, shopid, customer_id, qr, phone_e164 = null, connection }) => connection.query('INSERT INTO loyalty_members (id,shopid,customer_id,qr,phone_e164,created_at,updated_at) VALUES (?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())', [id, shopid, customer_id, qr, phone_e164]),
+  insertMember: ({ id, shopid, customer_id, qr, phone_e164 = null, card_state = 'legacy', connection }) => connection.query(
+    'INSERT INTO loyalty_members (id,shopid,customer_id,qr,phone_e164,card_state,created_at,updated_at) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())',
+    [id, shopid, customer_id, qr, phone_e164, card_state]),
+  activateMember: ({ shopId, memberId, connection }) => connection.query(
+    "UPDATE loyalty_members SET card_state='verified',updated_at=UTC_TIMESTAMP() WHERE shopid=? AND id=? AND card_state='pending'", [shopId, memberId]),
+  async hasVerifiedPhoneSession({ shopId, customerId, sessionId, phone, connection }) {
+    const [[row]] = await connection.query(`SELECT 1 AS verified FROM customer_sessions s
+      JOIN customer_otp_challenges c ON c.shopid=s.shopid AND c.id=s.verified_challenge_id AND c.verified_customer_id=s.customer_id
+      WHERE s.shopid=? AND s.customer_id=? AND s.id=? AND s.revoked_at IS NULL AND s.expires_at>UTC_TIMESTAMP()
+        AND c.channel IN ('sms','whatsapp') AND c.destination=? AND c.verified_at IS NOT NULL AND c.consumed_at IS NOT NULL FOR SHARE`,
+    [shopId, customerId, sessionId, phone]);
+    return Boolean(row);
+  },
   async setCardNumber({ shopId, memberId, cardNumber, connection }) {
     const [result] = await connection.query('UPDATE loyalty_members SET card_number=?,revision=revision+1 WHERE shopid=? AND id=? AND card_number IS NULL', [cardNumber, shopId, memberId]);
     if (result.affectedRows) await connection.query(`INSERT IGNORE INTO loyalty_wallet_jobs (shopid,member_id,revision,next_attempt_at,created_at)
@@ -67,7 +82,7 @@ const buildSqlLoyaltyRepository = ({ pool = require('../config/dbPool') } = {}) 
   },
   async members({ shopId, page = 1, pageSize = 25, search = '', connection }) {
     const pattern = `%${search.replace(/[!%_]/g, '!$&')}%`;
-    const from = `FROM loyalty_members m JOIN customers c ON c.shopid=m.shopid AND c.id=m.customer_id WHERE m.shopid=?
+    const from = `FROM loyalty_members m JOIN customers c ON c.shopid=m.shopid AND c.id=m.customer_id WHERE m.shopid=? AND m.card_state<>'pending'
       ${search ? "AND (c.name LIKE ? ESCAPE '!' OR c.contact_phone LIKE ? ESCAPE '!' OR m.card_number LIKE ? ESCAPE '!')" : ''}`;
     const params = search ? [shopId, pattern, pattern, pattern] : [shopId];
     const [[count]] = await connection.query(`SELECT COUNT(*) AS total ${from}`, params);
@@ -146,15 +161,19 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
     const appleWalletAvailable = ['development', 'production'].includes(wallet.mode) && ['applePassTypeId', 'appleTeamId', 'appleCertificatePath', 'appleKeyPath', 'appleWwdrPath', 'appleAssetsPath', 'appleWebServiceUrl', 'offersBaseUrl'].every(key => !!wallet[key]);
     return { ...normalizeProgram(row ? parse(row.config) : {}), version: row ? row.version : 0, walletAssetVersion: row && row.wallet_asset_version || null, appleWalletAvailable };
   };
-  const memberFor = async scope => {
-    const row = await repository.member(scope); if (!row) throw missing(); return row;
+  const memberFor = async (scope, allowPending = false) => {
+    const row = await repository.member(scope); if (!row || (pendingCard(row) && !allowPending)) throw missing(); return row;
   };
+  const makeMember = ({ shopId, customerId, phone = null, cardState = 'legacy' }) => ({
+    id: crypto.randomUUID(), shopid: shopId, customer_id: customerId, phone_e164: phone, card_state: cardState,
+    qr: crypto.randomBytes(32).toString('hex'), balance: 0, reserved: 0, revision: 1,
+  });
   const change = async (member, connection) => {
     integer(member.balance); integer(member.reserved);
     if (member.reserved > member.balance) throw conflict('LOYALTY_INSUFFICIENT_POINTS', 'Insufficient available points');
     member.revision++;
     await repository.saveMember({ ...member, connection });
-    await repository.enqueue({ shopId: member.shopid, memberId: member.id, revision: member.revision, connection });
+    if (!pendingCard(member)) await repository.enqueue({ shopId: member.shopid, memberId: member.id, revision: member.revision, connection });
   };
   const view = async (member, connection, audience) => {
     const program = await programFor({ shopId: member.shopid, connection });
@@ -168,13 +187,13 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
     orderValid(scope.orderId);
     const row = await repository.order(scope); if (!row) throw missing(); return row;
   };
-  const attachTo = async ({ shopId, orderId, member, connection }) => {
+  const attachTo = async ({ shopId, orderId, member, connection, program = null }) => {
     orderId = orderValid(orderId);
     const existing = await repository.order({ shopId, orderId, connection });
     if (existing && existing.member_id !== member.id) throw conflict('LOYALTY_ORDER_ASSIGNED', 'Order already belongs to another membership');
     if (existing) return { orderId, memberId: existing.member_id, status: existing.status, reward: existing.reward_snapshot,
       pointsCost: existing.points_cost, discountCents: existing.discount_cents, expiresAt: existing.reservation_expires_at };
-    const program = await programFor({ shopId, connection });
+    program ||= await programFor({ shopId, connection });
     if (!program.enabled) throw conflict('LOYALTY_DISABLED', 'Loyalty program disabled');
     const lines = await repository.lines({ shopId, orderId, connection });
     await repository.insertOrder({ shopid: shopId, order_id: orderId, member_id: member.id,
@@ -214,7 +233,7 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       const normalized = normalizeProgram(program);
       await repository.saveProgram({ shopId, program: normalized, connection }); return programFor({ shopId, connection });
     }),
-    enrollPhone: ({ shopId, phone, countryCode = 'FR', marketingConsent = false }) => transaction({ shopId }, async connection => {
+    enrollPhone: ({ shopId, phone, countryCode = 'FR', marketingConsent = false, verifiedSessionId = null }) => transaction({ shopId }, async connection => {
       if (typeof marketingConsent !== 'boolean') throw invalid();
       const { value } = normalizeLoyaltyLookup({ kind: 'phone', value: phone, countryCode });
       if (!customerPhone) throw new DomainError(503, 'LOYALTY_UNAVAILABLE', 'Phone profile resolver unavailable');
@@ -222,15 +241,21 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       if (profile.status !== 'resolved' || !profile.customer) throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Multiple profiles match this contact');
       const matches = await repository.lookupMembers({ shopId, kind: 'phone', value, connection });
       if (matches.length > 1) throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Multiple memberships match this contact');
-      let member = matches.length ? await memberFor({ shopId, memberId: matches[0].id, connection }) : null;
+      let member = matches.length ? await memberFor({ shopId, memberId: matches[0].id, connection }, true) : null;
       if (member && String(member.customer_id) !== String(profile.customer.id)) throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Membership does not match the contact profile');
       if (!member) member = await repository.member({ shopId, customerId: profile.customer.id, connection });
-      if (!member) {
+      if (protectedCard(member) && (!verifiedSessionId || !await repository.hasVerifiedPhoneSession({
+        shopId, customerId: profile.customer.id, sessionId: verifiedSessionId, phone: member.phone_e164, connection,
+      }) || member.phone_e164 !== value)) throw phoneVerificationRequired();
+      if (!member || pendingCard(member)) {
         if (!(await programFor({ shopId, connection })).enabled) throw conflict('LOYALTY_DISABLED', 'Loyalty program disabled');
-        const customerId = profile.customer.id;
-        member = { id: crypto.randomUUID(), shopid: shopId, customer_id: customerId, phone_e164: value,
-          qr: crypto.randomBytes(32).toString('hex'), balance: 0, reserved: 0, revision: 1 };
-        await repository.insertMember({ ...member, connection });
+        if (member) {
+          await repository.activateMember({ shopId, memberId: member.id, connection });
+          member.card_state = 'verified';
+        } else {
+          member = makeMember({ shopId, customerId: profile.customer.id, phone: value });
+          await repository.insertMember({ ...member, connection });
+        }
         if (marketingConsent) {
           await repository.setMarketingConsent({ shopId, memberId: member.id, marketingConsent, connection }); member.marketing_consent = 1;
         }
@@ -244,8 +269,9 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       const program = await programFor({ shopId, connection });
       if (!program.enabled) throw conflict('LOYALTY_DISABLED', 'Loyalty program disabled');
       let member = await repository.member({ shopId, customerId, connection });
+      if (pendingCard(member)) throw phoneVerificationRequired();
       if (!member) {
-        member = { id: crypto.randomUUID(), shopid: shopId, customer_id: customerId, qr: crypto.randomBytes(32).toString('hex'), balance: 0, reserved: 0, revision: 1 };
+        member = makeMember({ shopId, customerId });
         await repository.insertMember({ ...member, connection });
         if (marketingConsent) {
           await repository.setMarketingConsent({ shopId, memberId: member.id, marketingConsent, connection });
@@ -265,7 +291,9 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
     }),
     getMember: scope => transaction(scope, async connection => {
       const member = await repository.member({ ...scope, connection });
-      return member ? view(member, connection) : scope.customerId ? { member: null, program: await programFor({ ...scope, connection }) } : Promise.reject(missing());
+      if (member && !pendingCard(member)) return view(member, connection);
+      if (scope.customerId) return { member: null, program: await programFor({ ...scope, connection }) };
+      throw missing();
     }),
     listMembers: ({ shopId, page = 1, pageSize = 25, search = '' }) => transaction({ shopId }, async connection => {
       integer(page, 1, 1000000); integer(pageSize, 1, 100);
@@ -285,7 +313,9 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       const matches = await repository.lookupMembers({ shopId, ...lookup, connection });
       if (!matches.length) throw missing();
       if (matches.length > 1) throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Multiple memberships match this contact');
-      return view(await memberFor({ shopId, memberId: matches[0].id, connection }), connection, audience);
+      const member = await memberFor({ shopId, memberId: matches[0].id, connection });
+      if (lookup.kind === 'phone' && protectedCard(member)) throw phoneVerificationRequired();
+      return view(member, connection, audience);
     }),
     adjust: ({ shopId, memberId, points, reason, actorId }) => transaction({ shopId }, async connection => {
       integer(points, -1000000000); if (!points || typeof reason !== 'string' || !reason.trim() || reason.length > 1000 || /[\x00-\x1f\x7f]/.test(reason)) throw invalid();
@@ -308,7 +338,7 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       const source = await repository.sourceOrder({ shopId, orderId: orderValid(orderId), connection });
       if (!source || String(source.customer_account_id) !== String(customerId)) throw missing();
       const member = await repository.member({ shopId, customerId, connection });
-      if (!member || !(await programFor({ shopId, connection })).enabled) return null;
+      if (!member || pendingCard(member) || !(await programFor({ shopId, connection })).enabled) return null;
       return attachTo({ shopId, orderId, member, connection });
     },
     async attachProfileOrder({ connection, shopId, orderId, customerId }) {
@@ -317,7 +347,7 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       if (!source || String(source.customer_profile_id) !== String(customerId)
         || (source.customer_account_id && String(source.customer_account_id) !== String(customerId))) throw missing();
       const member = await repository.member({ shopId, customerId, connection });
-      if (!member || !(await programFor({ shopId, connection })).enabled) return null;
+      if (!member || pendingCard(member) || !(await programFor({ shopId, connection })).enabled) return null;
       return attachTo({ shopId, orderId, member, connection });
     },
     async attachIdentifiedOrder({ connection, shopId, orderId, memberId }) {
@@ -419,19 +449,41 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       await repository.saveOrder({ ...order, connection });
       return { discountCents, pointsCost: order.points_cost, reward: order.reward_snapshot };
     },
-    async settlePaidOrder({ connection, shopId, orderId, paymentKey, paidCents, tipCents = 0 }) {
+    async settlePaidOrder({ connection, shopId, orderId, paymentKey, paidCents, tipCents = 0, allowUnissued = true }) {
       if (!connection) throw invalid(); scopeValid({ shopId }); orderId = orderValid(orderId); integer(paidCents); eventValid(paymentKey);
       let order = await repository.order({ shopId, orderId, connection });
       if (!order) {
         const source = await repository.sourceOrder({ shopId, orderId, connection });
-        if (source && source.customer_account_id) await service.attachCustomerOrder({ connection, shopId, orderId, customerId: String(source.customer_account_id) });
-        else if (source && source.customer_profile_id) await service.attachProfileOrder({ connection, shopId, orderId, customerId: String(source.customer_profile_id) });
+        const owner = source?.customer_account_id || source?.customer_profile_id;
+        if (!owner) return { credited: false };
+        const program = await programFor({ shopId, connection });
+        if (!program.enabled) return { credited: false };
+        const customerId = String(owner);
+        const customer = await repository.customer({ shopId, customerId, connection });
+        if (!customer) return { credited: false };
+        let member = await repository.member({ shopId, customerId, connection });
+        if (!member && allowUnissued && paidCents > 0) {
+          let phone;
+          try { phone = normalizeLoyaltyLookup({ kind: 'phone', value: customer.contact_phone }).value; }
+          catch (error) { if (!(error instanceof DomainError)) throw error; }
+          if (phone) {
+            member = makeMember({ shopId, customerId, phone, cardState: 'pending' });
+            try { await repository.insertMember({ ...member, connection }); }
+            catch (error) {
+              if (error.code !== 'ER_DUP_ENTRY') throw error;
+              // A legacy card can already own this phone under a different profile.
+              member = await repository.member({ shopId, customerId, connection });
+            }
+          }
+        }
+        if (!member || (!allowUnissued && protectedCard(member))) return { credited: false };
+        await attachTo({ shopId, orderId, member, connection, program });
         order = await repository.order({ shopId, orderId, connection });
       }
       if (!order || order.status === 'paid') return { credited: false };
       const eventKey = `earn:${paymentKey}:${orderId}`;
       if (await repository.event({ shopId, eventKey, connection })) return { credited: false };
-      const member = await memberFor({ shopId, memberId: order.member_id, connection });
+      const member = await memberFor({ shopId, memberId: order.member_id, connection }, true);
       const program = order.rule_snapshot;
       if (order.status !== 'reserved') {
         const currentLines = await repository.lines({ shopId, orderId, connection });
@@ -468,7 +520,7 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
         targetRefunded = cumulativeRefundedCents;
       }
       if (targetRefunded > order.paid_cents) throw invalid();
-      const member = await memberFor({ shopId, memberId: order.member_id, connection });
+      const member = await memberFor({ shopId, memberId: order.member_id, connection }, true);
       order.refunded_cents = targetRefunded;
       const restored = refundRestitution({ pointsCost: order.points_cost, paidCents: order.paid_cents, refundedCents: order.refunded_cents, restoredPoints: order.restored_points });
       order.restored_points += restored; member.balance += restored;

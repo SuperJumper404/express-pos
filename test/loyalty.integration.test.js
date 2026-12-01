@@ -61,6 +61,43 @@ async function run() {
     assert.equal((await backfillCardNumbers({ pool })).updated, 1);
     assert.equal((await backfillCardNumbers({ pool })).updated, 0);
     assert.equal((await loyalty.getMember({ shopId: 7, customerId: '51' })).qr, alice.qr);
+    const guestNumber = '+33678901234';
+    const [guest] = await pool.query('INSERT INTO customers (shopid,name,contact_phone) VALUES (7,?,?)', ['Guest fixture', guestNumber]);
+    const guestId = String(guest.insertId);
+    await pool.query(`INSERT INTO orders (id,shopid,ordernumber,customer,customerID,operator,subtotal,created,finished,customer_profile_id)
+      VALUES (701,7,'LOYALTY-701','Guest',10,10,12,UTC_TIMESTAMP(),UTC_TIMESTAMP(),?),
+             (702,7,'LOYALTY-702','Guest',10,10,8,UTC_TIMESTAMP(),UTC_TIMESTAMP(),?),
+             (703,7,'LOYALTY-703','Guest',10,10,20,UTC_TIMESTAMP(),UTC_TIMESTAMP(),?)`, [guestId, guestId, guestId]);
+    const settleGuest = (orderId, paymentKey, paidCents, extras = {}) => paidTransaction(connection =>
+      loyalty.settlePaidOrder({ connection, shopId: 7, orderId, paymentKey, paidCents, ...extras }));
+    assert.deepEqual(await settleGuest(703, 'counter:703', 2000, { allowUnissued: false }), { credited: false });
+    await Promise.all([settleGuest(701, 'stripe:guest', 1200), settleGuest(702, 'mollie:guest', 800), settleGuest(701, 'counter:701', 1200)]);
+    const [unissued] = await readRows('SELECT id,balance,card_state,card_number FROM loyalty_members WHERE shopid=7 AND customer_id=?', [guestId]);
+    assert.deepEqual([Number(unissued.balance), unissued.card_state, unissued.card_number], [20, 'pending', null]);
+    assert.equal((await readRows('SELECT id FROM loyalty_wallet_jobs WHERE member_id=?', [unissued.id])).length, 0);
+    assert.equal((await backfillCardNumbers({ pool })).updated, 0);
+    assert.equal((await loyalty.listMembers({ shopId: 7, search: 'Guest fixture' })).total, 0);
+    assert.equal((await loyalty.getMember({ shopId: 7, customerId: guestId })).member, null);
+    await assert.rejects(() => loyalty.enrollPhone({ shopId: 7, phone: guestNumber }), { code: 'LOYALTY_PHONE_VERIFICATION_REQUIRED' });
+    const makeSession = async (channel, destination, hashLetter) => {
+      const [challenge] = await pool.query(`INSERT INTO customer_otp_challenges
+        (shopid,purpose,channel,destination,code_hash,browser_binding_hash,send_status,expires_at,verified_at,consumed_at,verified_customer_id)
+        VALUES (7,'login',?,?,REPEAT('a',64),REPEAT('b',64),'sent',DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE),UTC_TIMESTAMP(),UTC_TIMESTAMP(),?)`,
+      [channel, destination, guestId]);
+      const [session] = await pool.query(`INSERT INTO customer_sessions (shopid,customer_id,verified_challenge_id,token_hash,csrf_secret_hash,expires_at)
+        VALUES (7,?,?,?,REPEAT('e',64),DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE))`, [guestId, challenge.insertId, hashLetter.repeat(64)]);
+      return String(session.insertId);
+    };
+    const emailSession = await makeSession('email', 'guest@example.test', 'c');
+    await assert.rejects(() => loyalty.enrollPhone({ shopId: 7, phone: guestNumber, verifiedSessionId: emailSession }), { code: 'LOYALTY_PHONE_VERIFICATION_REQUIRED' });
+    const phoneSession = await makeSession('sms', guestNumber, 'd');
+    const claimed = await loyalty.enrollPhone({ shopId: 7, phone: '06 78 90 12 34', verifiedSessionId: phoneSession });
+    assert.equal(claimed.member.id, unissued.id);
+    assert.equal(claimed.member.balance, 20);
+    assert.match(claimed.member.cardNumber, /^\d{16}$/);
+    assert.equal((await loyalty.lookup({ shopId: 7, kind: 'qr', value: claimed.member.qr, audience: 'kiosk' })).available, 20);
+    await assert.rejects(() => loyalty.lookup({ shopId: 7, kind: 'phone', value: guestNumber, audience: 'kiosk' }), { code: 'LOYALTY_PHONE_VERIFICATION_REQUIRED' });
+    assert.deepEqual(await settleGuest(703, 'counter:703', 2000, { allowUnissued: false }), { credited: false });
     await loyalty.adjust({ shopId: 7, memberId: alice.id, points: 50, reason: 'Fixture balance', actorId: 10 });
     assert.equal((await loyalty.getMember({ shopId: 8, customerId: '52' })).balance, 0);
     await assert.rejects(() => loyalty.lookup({ shopId: 8, qr: alice.qr }), error => error.status === 404);

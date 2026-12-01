@@ -16,7 +16,7 @@ const buildSqlClientDirectoryRepository = ({ pool = require('../config/dbPool') 
       FROM customers c WHERE c.shopid=?`, [shopId]);
     const [identities] = await connection.query(`SELECT shopid,CAST(customer_id AS CHAR) AS customer_id,channel,destination,verified_at
       FROM customer_identities WHERE shopid=? AND verified_at IS NOT NULL`, [shopId]);
-    const [members] = await connection.query(`SELECT id,shopid,CAST(customer_id AS CHAR) AS customer_id,card_number,balance,reserved
+    const [members] = await connection.query(`SELECT id,shopid,CAST(customer_id AS CHAR) AS customer_id,card_number,balance,reserved,card_state
       FROM loyalty_members WHERE shopid=?`, [shopId]);
     const [archives] = await connection.query(`SELECT id,shopid,ordernumber,customer,phone,subtotal,created,CAST(customer_account_id AS CHAR) AS customer_account_id,CAST(customer_profile_id AS CHAR) AS customer_profile_id
       FROM archives WHERE shopid=? AND COALESCE(hidden_from_history,0)=0`, [shopId]);

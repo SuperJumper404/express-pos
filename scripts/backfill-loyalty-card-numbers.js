@@ -7,7 +7,7 @@ async function backfillCardNumbers({ pool, batchSize = 100 }) {
   const service = buildLoyalty({ repository: buildSqlLoyaltyRepository({ pool }), runInTransaction: transact });
   let updated = 0;
   while (true) {
-    const [rows] = await pool.query(`SELECT id,shopid FROM loyalty_members WHERE card_number IS NULL ORDER BY shopid,id LIMIT ${batchSize}`);
+    const [rows] = await pool.query(`SELECT id,shopid FROM loyalty_members WHERE card_number IS NULL AND card_state<>'pending' ORDER BY shopid,id LIMIT ${batchSize}`);
     if (!rows.length) return { updated };
     for (const row of rows) await transact(async connection => {
       await connection.query('SELECT id FROM shop WHERE id=? FOR UPDATE', [row.shopid]);
