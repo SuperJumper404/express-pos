@@ -4,10 +4,11 @@ const DomainError = require("../helpers/domainError");
 const { parseMoney } = require("../helpers/money");
 const { withTransaction } = require("../helpers/withTransaction");
 const { envSTRIPESTOCKRESERVATIONMINUTES } = require("../helpers/env");
-const { quoteOrderItems, quoteDeliveryOrder } = require("./m_orderQuote");
+const { quoteOrderItems, quoteDeliveryOrder, quoteDeliveryItems } = require("./m_orderQuote");
 const { buildDeliveryQuotes } = require("./m_deliveryQuotes");
 const { buildDeliveryOrders } = require("./m_deliveryOrders");
 const { isOrderTakerAccess } = require("../helpers/staffAccess");
+const { isDeliveryOperator } = require("../helpers/deliveryAuthorization");
 const { adjustProductStock } = require("../helpers/productStockMutation");
 const { assertNoActiveTerminalPayment } = require("../helpers/terminalOrderPayment");
 
@@ -81,7 +82,7 @@ const sqlRepository = {
   ).then((rows) => rows[0] || null),
 
   findDeliveryEditor: ({ userId, shopId, connection }) => queryResult(connection,
-    "SELECT id, access FROM users WHERE id = ? AND shopid = ?", [userId, shopId]).then(rows => rows[0] || null),
+    "SELECT id, access, module_permissions FROM users WHERE id = ? AND shopid = ? AND status = 1", [userId, shopId]).then(rows => rows[0] || null),
 
   lockDetails: ({ orderId, shopId, connection }) => queryResult(
     connection,
@@ -343,6 +344,7 @@ const validateAmendInput = (input = {}) => {
     addressResolutionToken: input.addressResolutionToken,
     deliveryExpectedVersion: input.deliveryExpectedVersion,
     deliveryIdempotencyKey: input.deliveryIdempotencyKey,
+    deliveryEditScope: input.deliveryEditScope,
     discountType: input.discountType,
     discountValue: input.discountValue,
   };
@@ -438,6 +440,7 @@ const buildOrderEditingModule = ({
       const resolved = await deliveryOrders.resolveDeliveryOrder({ shopId, deliveryId: order.delivery_id, connection });
       deliveryOrders.assertEditable(resolved);
       order.delivery_version = resolved.delivery.version;
+      order.delivery_fee_cents = resolved.delivery.charge.feeCents;
     } else if (!isOrderEditable(order)) {
       throw new DomainError(
         422,
@@ -501,10 +504,19 @@ const buildOrderEditingModule = ({
         shopId: amendment.shopId,
         connection,
       });
+      const itemsOnly = amendment.deliveryEditScope === "items";
+      const addressOnly = amendment.deliveryEditScope === "address";
+      const requireDeliveryEditor = async () => {
+        const account = await repository.findDeliveryEditor({ userId: amendment.operatorId, shopId: amendment.shopId, connection });
+        const actor = account && { subject: "staff", shopId: amendment.shopId, ...account };
+        if (!actor || !isOrderTakerAccess(actor.access) || (addressOnly && !isDeliveryOperator(actor))) {
+          throw new DomainError(403, "DELIVERY_FORBIDDEN", "La modification de cette livraison n’est pas autorisée.");
+        }
+        return actor;
+      };
       if (!order) {
         if (typeof amendment.deliveryIdempotencyKey === "string") {
-          const actor = await repository.findDeliveryEditor({ userId: amendment.operatorId, shopId: amendment.shopId, connection });
-          if (!actor || !isOrderTakerAccess(actor.access)) throw new DomainError(403, "DELIVERY_FORBIDDEN", "Delivery edit is not authorized");
+          await requireDeliveryEditor();
           const requestHash = crypto.createHash("sha256").update(JSON.stringify(amendment)).digest("hex");
           const replay = await deliveryOrders.findEditReplay({ shopId: amendment.shopId, idempotencyKey: amendment.deliveryIdempotencyKey, requestHash, connection });
           if (replay) return replay;
@@ -516,33 +528,36 @@ const buildOrderEditingModule = ({
       }
       let deliveryContext;
       let deliveryCheckout;
+      if (amendment.deliveryEditScope && !order.delivery_id) throw invalidEditRequest("delivery_edit_scope");
       if (order.delivery_id) {
         deliveryContext = await deliveryOrders.resolveDeliveryOrder({ shopId: amendment.shopId, deliveryId: order.delivery_id, connection, forUpdate: true });
         order.delivery_version = deliveryContext.delivery.version;
+        const actor = await requireDeliveryEditor();
         const requestHash = crypto.createHash("sha256").update(JSON.stringify(amendment)).digest("hex");
         if (typeof amendment.deliveryIdempotencyKey === "string") {
           const replay = await deliveryOrders.findEditReplay({ shopId: amendment.shopId, idempotencyKey: amendment.deliveryIdempotencyKey, requestHash, connection });
           if (replay) return replay;
         }
         deliveryOrders.assertEditable(deliveryContext);
+        if (amendment.deliveryEditScope && (order.payment_status !== "unpaid" || order.payment_provider)) {
+          throw new DomainError(409, "DELIVERY_EDIT_NOT_ALLOWED", "La livraison doit être à encaisser pour être modifiée.");
+        }
         if ((order.payment_provider === "stripe" && typeof input.prepareStripeReplacement !== "function")
           || (order.payment_status === "requires_payment" && order.payment_provider !== "stripe")) {
           throw new DomainError(409, "DELIVERY_EDIT_NOT_ALLOWED", "Engaged payment must be settled before delivery repricing");
         }
         if (!amendment.items.length) throw new DomainError(409, "DELIVERY_EDIT_NOT_ALLOWED", "Delivery cancellation requires its explicit workflow");
-        if (typeof amendment.deliveryQuoteToken !== "string" || typeof amendment.addressResolutionToken !== "string"
+        if ((!itemsOnly && (typeof amendment.deliveryQuoteToken !== "string" || typeof amendment.addressResolutionToken !== "string"))
           || !Number.isInteger(amendment.deliveryExpectedVersion) || amendment.deliveryExpectedVersion < 1
           || typeof amendment.deliveryIdempotencyKey !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(amendment.deliveryIdempotencyKey)) {
           throw new DomainError(409, "DELIVERY_QUOTE_CHANGED", "An explicit quote and revision must be confirmed");
         }
         if (deliveryContext.delivery.version !== amendment.deliveryExpectedVersion) throw new DomainError(409, "DELIVERY_VERSION_CONFLICT", "Delivery changed");
-        const actor = await repository.findDeliveryEditor({ userId: amendment.operatorId, shopId: amendment.shopId, connection });
-        if (!actor || !isOrderTakerAccess(actor.access)) throw new DomainError(403, "DELIVERY_FORBIDDEN", "Delivery edit is not authorized");
         deliveryCheckout = {
           ...amendment, actorId: amendment.operatorId, sessionSubject: "staff", requestHash,
-          actor: { subject: "staff", shopId: amendment.shopId, id: actor.id, access: actor.access },
-          discountType: amendment.discountType === undefined ? order.discount_type || "none" : amendment.discountType,
-          discountValue: amendment.discountValue === undefined ? Number(order.discount_value || 0) : amendment.discountValue,
+          actor,
+          discountType: amendment.deliveryEditScope || amendment.discountType === undefined ? order.discount_type || "none" : amendment.discountType,
+          discountValue: amendment.deliveryEditScope || amendment.discountValue === undefined ? Number(order.discount_value || 0) : amendment.discountValue,
         };
       } else if (!isOrderEditable(order)) {
         throw new DomainError(
@@ -578,10 +593,8 @@ const buildOrderEditingModule = ({
         connection,
       });
 
-      const currentRevision = buildContentRevision(
-        order,
-        revisionItems(details, snapshots, legacyCustomizations),
-      );
+      const currentItems = revisionItems(details, snapshots, legacyCustomizations);
+      const currentRevision = buildContentRevision(order, currentItems);
       if (currentRevision !== amendment.contentRevision) {
         throw new DomainError(
           409,
@@ -589,6 +602,15 @@ const buildOrderEditingModule = ({
           "La commande a ete modifiee depuis son chargement.",
           { content_revision: currentRevision },
         );
+      }
+
+      if (addressOnly) {
+        const canonical = items => JSON.stringify(items.map(item => JSON.stringify(item)).sort());
+        const stored = currentItems.map(item => [String(item.productid), String(item.qty), sortedChoiceIds(item)]);
+        const submitted = amendment.items.map(item => [String(item.productId), String(item.quantity), item.selectedChoiceIds.map(String).sort((a, b) => a.localeCompare(b))]);
+        if (canonical(stored) !== canonical(submitted)) {
+          throw new DomainError(409, "DELIVERY_EDIT_CONTENT_CHANGED", "Rechargez la livraison. Les articles se modifient dans Commandes.");
+        }
       }
 
       let quote = {
@@ -602,7 +624,8 @@ const buildOrderEditingModule = ({
         : amendment.isTakeaway;
       if (amendment.items.length) {
         try {
-          quote = deliveryContext ? await quoteDeliveryOrder({ checkout: deliveryCheckout, connection, deliveryQuotes, quoteItems }) : await quoteItems({
+          quote = itemsOnly ? await quoteDeliveryItems({ checkout: deliveryCheckout, feeCents: deliveryContext.delivery.charge.feeCents, connection, quoteItems })
+            : deliveryContext ? await quoteDeliveryOrder({ checkout: deliveryCheckout, connection, deliveryQuotes, quoteItems }) : await quoteItems({
             shopId: amendment.shopId,
             items: amendment.items,
             isTakeaway: nextIsTakeaway,
@@ -622,6 +645,20 @@ const buildOrderEditingModule = ({
           "Le prix de la commande a change.",
           { server_quote: quote.serverQuote },
         );
+      }
+
+      if (addressOnly) {
+        if (quote.deliveryQuote.itemsTotalCents !== cents(order.subtotal_before_discount) ||
+            cents(quote.discount.amount) !== cents(order.discount_amount || 0)) {
+          throw new DomainError(409, "DELIVERY_EDIT_CONTENT_CHANGED", "Les prix des articles ont changé. Enregistrez d’abord la commande avec ses prix à jour.");
+        }
+        const orderUpdate = await repository.updateOrder({ orderId: order.id, shopId: amendment.shopId, changes: { subtotal: quote.total }, connection });
+        if (!orderUpdate.affectedRows) throw new DomainError(409, "ORDER_EDIT_CONFLICT", "La commande a changé.");
+        return deliveryOrders.reviseDeliveryForOrder({
+          checkout: deliveryCheckout, previous: deliveryContext, quote: quote.deliveryQuote, connection,
+          result: { order_id: Number(order.id), total: quote.total, canceled: false,
+            content_revision: buildContentRevision({ ...order, delivery_version: order.delivery_version + 1 }, currentItems) },
+        });
       }
 
       const before = reservations.length

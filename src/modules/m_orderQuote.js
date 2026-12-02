@@ -174,6 +174,21 @@ const applyDeliveryDiscountToItems = (items, discountCents) => {
   });
 };
 
+// Content edits keep the accepted delivery charge and only reprice the products.
+const quoteDeliveryItems = async ({ checkout, feeCents, connection, quoteItems }) => {
+  const itemQuote = await quoteItems({ shopId: checkout.shopId, items: checkout.items, isTakeaway: true, connection });
+  const discount = { type: checkout.discountType, value: checkout.discountValue };
+  const itemsTotalCents = toCents(itemQuote.total);
+  const { itemsDiscountCents } = calculateDeliveryDiscount({ itemsTotalCents, ...discount });
+  const total = fromCents(itemsTotalCents - itemsDiscountCents + feeCents);
+  return {
+    ...itemQuote, total, deliveryQuote: { itemsTotalCents },
+    serverQuote: { ...itemQuote.serverQuote, total },
+    resolvedItems: applyDeliveryDiscountToItems(itemQuote.resolvedItems, itemsDiscountCents),
+    discount: { ...discount, amount: fromCents(itemsDiscountCents), total },
+  };
+};
+
 // Both checkout and explicit amendments compare signed intent with current server pricing.
 const quoteDeliveryOrder = async ({ checkout, connection, deliveryQuotes, allowFeeOverride = false, quoteItems = orderQuoteModule.quoteOrderItems }) => {
   const signed = deliveryQuotes.validateQuoteToken(checkout.deliveryQuoteToken, { shopId: checkout.shopId, connection });
@@ -208,4 +223,5 @@ module.exports = {
   buildOrderQuoteModule,
   quoteOrderItems: orderQuoteModule.quoteOrderItems,
   quoteDeliveryOrder,
+  quoteDeliveryItems,
 };
