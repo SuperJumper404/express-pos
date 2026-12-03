@@ -283,8 +283,9 @@ const buildCourierCashSummary = async ({ shopId, openedAt, closedAt, archivedOrd
     JOIN deliveries d ON d.id=c.delivery_id AND d.shopid=c.shopid AND d.origin_order_id=p.order_id
     WHERE c.shopid=? AND c.method='cash' AND c.delivery_id IN (?)`, [shopId, archivedIds]) : [];
   const courierSales = sum(sales.map(row => row.amount_cents));
-  const { normalizePaymentMethod } = require("../helpers/paymentMethod");
-  const cashSales = sum(archivedOrders.filter(row => normalizePaymentMethod(row.payment, row.payment_provider) === normalizePaymentMethod("cash"))
+  const { normalizePaymentMethod, orderPaymentEntries } = require("../helpers/paymentMethod");
+  const cashSales = sum(archivedOrders.flatMap(orderPaymentEntries)
+    .filter(row => normalizePaymentMethod(row.payment, row.payment_provider) === "Espèces")
     .map(row => require("../helpers/deliveryMoney").toCents(row.subtotal)));
   return {
     collected_cents: sum(collections.map(row => row.amount_cents)), received_cents: sum(remittances.map(row => row.received_cents)),

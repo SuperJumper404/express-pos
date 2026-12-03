@@ -39,6 +39,7 @@ const normalizePaymentMethod = (payment, provider) => {
   if (["espece", "especes", "cash"].includes(paymentKey)) {
     return "Espèces";
   }
+  if (paymentKey === "mixte") return "Mixte";
   if (["cheque", "cheques"].includes(paymentKey)) {
     return "Chèque";
   }
@@ -61,8 +62,18 @@ const normalizePaymentMethods = (methods) => [...new Set(
     .filter(Boolean),
 )];
 
+const orderPaymentEntries = (order = {}) => {
+  const { payment_parts: savedParts } = order;
+  const parts = typeof savedParts === "string" ? JSON.parse(savedParts) : savedParts;
+  if (!Array.isArray(parts) || !parts.length) return [order];
+  return parts.map(({ paymentMethod, amountCents }) => ({
+    ...order, subtotal: amountCents / 100, payment: paymentMethod, payment_provider: null,
+  }));
+};
+
 module.exports = {
   CANONICAL_PAYMENT_METHODS,
   normalizePaymentMethod,
   normalizePaymentMethods,
+  orderPaymentEntries,
 };

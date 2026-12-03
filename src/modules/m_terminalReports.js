@@ -1,6 +1,11 @@
+const excludeCashSplit = `NOT EXISTS (
+  SELECT 1 FROM cash_register_split_parts part
+  WHERE part.shopid = p.shopid AND part.terminal_key = p.idempotency_key
+)`;
+
 // Attachments are informational and may share orders: never join them into money totals.
 const mGetStandaloneReportPayments = async ({ shopId, from, to, unclosed = false, closedAt, connection = require('../config/dbPool') }) => {
-  const clauses = ["p.shopid = ?", "p.payment_kind = 'standalone'", "p.status = 'succeeded'"];
+  const clauses = ["p.shopid = ?", "p.payment_kind = 'standalone'", "p.status = 'succeeded'", excludeCashSplit];
   const values = [shopId];
   const eventAt = 'COALESCE(p.confirmed_at, p.created_at)';
   if (from) { clauses.push(`${eventAt} >= ?`); values.push(from); }
@@ -24,4 +29,4 @@ const standaloneReportEntries = payments => uniqueStandalonePayments(payments).m
   created: row.confirmed_at, archived_at: row.confirmed_at,
 }));
 
-module.exports = { mGetStandaloneReportPayments, standalonePaymentSummary, standaloneReportEntries };
+module.exports = { mGetStandaloneReportPayments, standalonePaymentSummary, standaloneReportEntries, excludeCashSplit };

@@ -1,6 +1,7 @@
 const { standalonePaymentDto } = require("../helpers/standaloneTerminalPayment");
 const { toCents } = require("../helpers/deliveryMoney");
 const { resolveTerminalCardTicket } = require("../helpers/stripeTerminalCardTicket");
+const { excludeCashSplit } = require("./m_terminalReports");
 
 const ERRORS = {
   TERMINAL_INVALID_INPUT: [422, "Parametres de l'historique invalides."],
@@ -193,7 +194,8 @@ const buildTerminalPaymentHistoryModule = ({ connection, withTransaction, delive
       SELECT p.id, ${historyText("'terminal_payment'")}, COALESCE(p.confirmed_at, p.created_at), ${historyText("CONCAT('TPE #', p.id)")},
       NULL, NULL, ${historyText("cashier.username")}, NULL, p.amount_cents / 100,
       ${historyText("p.status")}, ${historyText("p.status")}
-      FROM stripe_terminal_payments p ${paymentDisplayJoins} WHERE p.shopid = ? AND p.payment_kind = 'standalone' ${paymentSearch}
+      FROM stripe_terminal_payments p ${paymentDisplayJoins}
+      WHERE p.shopid = ? AND p.payment_kind = 'standalone' AND ${excludeCashSplit} ${paymentSearch}
       UNION ALL
       SELECT s.id, ${historyText("'settlement'")}, s.created_at, ${historyText("CONCAT('Encaissement table ', s.table_reference)")},
       ${historyText("s.table_reference")}, NULL, NULL, NULL, s.total_amount, ${historyText("'paid'")}, ${historyText("'3'")}
@@ -222,7 +224,7 @@ const buildTerminalPaymentHistoryModule = ({ connection, withTransaction, delive
         originalorderID: resolved.delivery.origin_order_id, payment_order_id: resolved.delivery.origin_order_id,
         delivery_status: deliveryStatus, financials, ...financials };
     }));
-    const payments = paymentIds.length ? await query(`${historyPaymentProjection} WHERE p.shopid = ? AND p.payment_kind = 'standalone'
+    const payments = paymentIds.length ? await query(`${historyPaymentProjection} WHERE p.shopid = ? AND p.payment_kind = 'standalone' AND ${excludeCashSplit}
       AND p.id IN (${paymentIds.map(() => "?").join(", ")})`, [shopId, ...paymentIds]) : [];
     const settlements = settlementIds.length ? await query(`SELECT s.* FROM cash_register_settlements s
       WHERE s.shopid = ? AND s.id IN (${settlementIds.map(() => "?").join(", ")})`, [shopId, ...settlementIds]) : [];

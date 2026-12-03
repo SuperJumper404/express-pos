@@ -116,6 +116,9 @@ const sanitizeArchivedOrder = (order) => ({
 
 const sanitizeSettlement = (settlement) => ({
   ...pickFields(settlement, settlementFields),
+  ...(Array.isArray(settlement?.paymentParts) && {
+    paymentParts: settlement.paymentParts.map((row) => pickFields(row, ["paymentMethod", "amountCents"])),
+  }),
   archivedOrders: Array.isArray(settlement && settlement.archivedOrders)
     ? settlement.archivedOrders.map(sanitizeArchivedOrder) : [],
   vatBreakdown: Array.isArray(settlement && settlement.vatBreakdown)
@@ -150,9 +153,11 @@ const getDefaultSettlementService = () => {
 
 const buildCashRegisterSettlementsController = ({
   settlementService,
+  splitService,
   logger = console,
 } = {}) => {
   const service = () => settlementService || getDefaultSettlementService();
+  const split = () => splitService || require("../modules/m_cashRegisterSplit").buildCashRegisterSplit();
 
   const sendError = (res, error) => {
     if (error instanceof DomainError) {
@@ -215,7 +220,33 @@ const buildCashRegisterSettlementsController = ({
     }
   };
 
-  return { createSettlement, getSettlement };
+  const handleSplit = (action) => async (req, res) => {
+    try {
+      if (![req.shopid, req.id, req.params.id].every(isPositiveInteger)) throw invalidInput();
+      const data = await action({
+        shopId: Number(req.shopid),
+        cashierId: Number(req.id),
+        orderId: Number(req.params.id),
+      }, req);
+      return custom(res, 200, "Encaissement en plusieurs parts.", null, data);
+    } catch (error) {
+      return sendError(res, error);
+    }
+  };
+
+  return {
+    createSettlement,
+    getSettlement,
+    getSplit: handleSplit((context) => split().get(context)),
+    addSplitPart: handleSplit((context, req) => split().add(context, req.body || {})),
+    cancelSplitPart: handleSplit((context, req) => split().cancel(context, req.params.requestId)),
+    finishSplit: handleSplit(async ({ shopId, cashierId, orderId }) => sanitizeSettlement(
+      await service().createSettlement({
+        shopId, actorId: cashierId, orderIds: [orderId], selectionOnly: true,
+        split: true, paymentMethod: "Mixte", idempotencyKey: `split-order:${orderId}`,
+      }),
+    )),
+  };
 };
 
 module.exports = {

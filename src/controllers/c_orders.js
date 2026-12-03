@@ -689,6 +689,7 @@ exports.orderByToken = async (req, res) => {
 };
 
 const { mGetStandaloneReportPayments, standalonePaymentSummary, standaloneReportEntries } = require('../modules/m_terminalReports');
+const { orderPaymentEntries } = require('../helpers/paymentMethod');
 
 exports.metrics = async (req, res) => {
 
@@ -708,7 +709,7 @@ exports.metrics = async (req, res) => {
   const allOrders = await mAllArchivedOrdersWithDetails(shopId, from, to);
   const standalone = await mGetStandaloneReportPayments({ shopId, from, to });
   const standaloneSummary = standalonePaymentSummary(standalone);
-  const receiptEntries = [...allOrders, ...standaloneReportEntries(standalone)];
+  const receiptEntries = [...allOrders.flatMap(orderPaymentEntries), ...standaloneReportEntries(standalone)];
   let metrics = {
     totalRevenue: Number(
       allOrders

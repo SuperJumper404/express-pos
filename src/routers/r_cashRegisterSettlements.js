@@ -6,6 +6,13 @@ const {
 } = require("../helpers/middleware/auth");
 
 const router = express.Router();
+const splitPath = "/cash-register/orders/:id/split";
+
+router
+  .get(splitPath, authentication, authorizeCashRegister, cashRegisterSettlements.getSplit)
+  .post(`${splitPath}/parts`, authentication, authorizeCashRegister, cashRegisterSettlements.addSplitPart)
+  .post(`${splitPath}/parts/:requestId/cancel`, authentication, authorizeCashRegister, cashRegisterSettlements.cancelSplitPart)
+  .post(`${splitPath}/finish`, authentication, authorizeCashRegister, cashRegisterSettlements.finishSplit);
 
 router
   .post(

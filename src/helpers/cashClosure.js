@@ -4,7 +4,7 @@ const moneyOrZero = (value) => {
 };
 
 const roundMoney = (value) => Number(moneyOrZero(value).toFixed(2));
-const { normalizePaymentMethod } = require("./paymentMethod");
+const { normalizePaymentMethod, orderPaymentEntries } = require("./paymentMethod");
 const { standalonePaymentSummary } = require('../modules/m_terminalReports');
 
 const TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z)?$/;
@@ -69,14 +69,15 @@ const buildPaymentSummary = (orders = []) => {
   const totals = new Map();
 
   orders.forEach((order) => {
-    const payment = normalizePaymentMethod(
-      order && order.payment,
-      order && order.payment_provider,
-    ) || "Carte bancaire";
-    const current = totals.get(payment) || { payment, orders_count: 0, total: 0 };
-    current.orders_count += 1;
-    current.total = roundMoney(current.total + moneyOrZero(order && order.subtotal));
-    totals.set(payment, current);
+    const methods = new Set();
+    for (const entry of orderPaymentEntries(order || {})) {
+      const payment = normalizePaymentMethod(entry.payment, entry.payment_provider) || "Carte bancaire";
+      const current = totals.get(payment) || { payment, orders_count: 0, total: 0 };
+      if (!methods.has(payment)) current.orders_count += 1;
+      methods.add(payment);
+      current.total = roundMoney(current.total + moneyOrZero(entry.subtotal));
+      totals.set(payment, current);
+    }
   });
 
   return Array.from(totals.values());

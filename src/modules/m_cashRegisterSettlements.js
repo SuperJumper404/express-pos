@@ -210,8 +210,8 @@ const buildCashRegisterSettlementModule = ({ connection = pool } = {}) => {
            (shopid, service_point_id, table_reference, payment_method,
             subtotal_before_discount, discount_type, discount_value,
             discount_amount, total_amount, stripe_terminal_payment_id,
-            idempotency_key, request_fingerprint, created_by_user_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            idempotency_key, request_fingerprint, created_by_user_id, payment_parts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           data.shopid,
           data.service_point_id,
@@ -226,6 +226,7 @@ const buildCashRegisterSettlementModule = ({ connection = pool } = {}) => {
           data.idempotency_key,
           data.request_fingerprint,
           data.created_by_user_id,
+          data.payment_parts || null,
         ],
       );
       return first(await query(

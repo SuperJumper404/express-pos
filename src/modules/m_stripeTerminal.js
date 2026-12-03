@@ -1,6 +1,7 @@
 const { resolveCommercialOrder } = require("./m_deliveryOrders");
 const { toCents } = require("../helpers/deliveryMoney");
 const { CARD_WAIT_TIMEOUT_MS, STALE_CREATION_TIMEOUT_MS } = require("../helpers/terminalCardWait");
+const { openCashSplitSql } = require("../helpers/terminalOrderPayment");
 
 const queryWith = async (connection, sql, params = []) => {
   if (typeof connection.promise === "function") {
@@ -495,7 +496,8 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     const sortedIds = [...orderIds].sort((a, b) => a - b);
     const orders = await query(
       `SELECT o.*, CAST(o.delivery_id AS CHAR) AS delivery_id,
-              CAST(o.customer_account_id AS CHAR) AS customer_account_id FROM orders o
+              CAST(o.customer_account_id AS CHAR) AS customer_account_id,
+              ${openCashSplitSql("o")} AS has_cash_split FROM orders o
        WHERE o.shopid = ? AND o.id IN (${sortedIds.map(() => "?").join(", ")})
        ORDER BY o.id FOR UPDATE`,
       [shopId, ...sortedIds],
@@ -505,6 +507,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
       || Number(order.shopid) !== Number(shopId)
       || !(order.delivery_id == null ? [1, 2, 3] : [3]).includes(Number(order.status))
       || order.payment_status !== "unpaid"
+      || Number(order.has_cash_split) === 1
       || order.stripe_terminal_payment_id != null
       || (order.delivery_id != null && (order.payment_provider != null || order.stripe_payment_intent_id != null))
     ))) throw new Error("Invalid Terminal order selection");

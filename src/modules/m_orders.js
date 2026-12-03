@@ -16,7 +16,7 @@ const { assertMollieOrderSettled } = require("../helpers/mollieOrderPayment");
 const deliveryOrders = require("./m_deliveryOrders");
 const { toCents, assertCents } = require("../helpers/deliveryMoney");
 const { recordRegisterSettlement } = require("./m_deliveryRegisterPayments");
-const { assertNoActiveTerminalPayment, assertTerminalOrderCanBeDiscarded } = require("../helpers/terminalOrderPayment");
+const { assertNoActiveTerminalPayment, assertTerminalOrderCanBeDiscarded, openCashSplitSql } = require("../helpers/terminalOrderPayment");
 const { linkQrCheckoutArchive } = require("./m_qrCheckoutRecovery");
 
 const queryResult = async (connection, sql, params = []) => {
@@ -453,6 +453,7 @@ const buildOrderArchiveModule = ({
     shopId,
     discount = {},
     settlementId,
+    allowCashRegisterSplit = false,
     operatorId,
     lockedOrder,
   }, callMode) => {
@@ -477,7 +478,7 @@ const buildOrderArchiveModule = ({
     assertMollieOrderSettled(order);
 
     if (order.delivery_id == null && repository.assertNoActiveTerminalPayment) {
-      await repository.assertNoActiveTerminalPayment({ connection, shopId: order.shopid, orderId: order.id });
+      await repository.assertNoActiveTerminalPayment({ connection, shopId: order.shopid, orderId: order.id, ...(allowCashRegisterSplit && { allowSplit: true }) });
     }
 
     let deliveryContext;
@@ -740,6 +741,7 @@ module.exports = {
                 CAST(orders.customer_account_id AS CHAR) AS customer_account_id,
                 service_points.name AS service_point_name,
                 stock_reservations.stock_reservation_status,
+                ${openCashSplitSql("orders")} AS has_cash_split,
                 pending_terminal.id AS pending_terminal_payment_id, pending_terminal.provider AS terminal_provider,
                 CASE WHEN orders.payment_status = 'paid'
                   AND (orders.payment_provider = 'stripe_terminal' OR orders.payment_provider = 'mollie_terminal')
@@ -1371,9 +1373,12 @@ module.exports = {
       // Étape 1 : Récupérer les commandes archivées dans la plage de dates
       const query1 = `
       SELECT archives.*, CAST(archives.delivery_id AS CHAR) AS delivery_id,
-        CAST(archives.customer_account_id AS CHAR) AS customer_account_id, service_points.name AS service_point_name
+        CAST(archives.customer_account_id AS CHAR) AS customer_account_id, service_points.name AS service_point_name,
+        settlements.payment_parts
       FROM archives 
       LEFT JOIN service_points ON service_points.id = archives.service_point_id
+      LEFT JOIN cash_register_settlements settlements
+        ON settlements.id = archives.cash_register_settlement_id AND settlements.shopid = archives.shopid
       WHERE archives.shopid = ? 
         AND DATE(archives.created) BETWEEN ? AND ? 
         AND COALESCE(archives.hidden_from_history, 0) = 0

@@ -3,6 +3,7 @@ const DomainError = require("../helpers/domainError");
 const { parseMoney } = require("../helpers/money");
 const { normalizePaymentMethod } = require("../helpers/paymentMethod");
 const { TERMINAL_PAYMENT_METHOD } = require("../helpers/stripeTerminal");
+const { readParts, confirmedParts, isWaiting, assertOrderCanSplit } = require("../modules/m_cashRegisterSplit");
 const {
   isCashRegisterOrderDueAndArchivable,
 } = require("../helpers/cashRegisterPayment");
@@ -54,11 +55,13 @@ const normalizeInput = (input = {}) => {
     || (discountType === "percent" && discountValue > 100)) invalid("discount_value");
   if (typeof input.idempotencyKey !== "string" || !input.idempotencyKey.trim()
     || input.idempotencyKey.trim().length > 191) invalid("idempotency_key");
+  if (input.split !== true && /^split-order:/i.test(input.idempotencyKey.trim())) invalid("idempotency_key");
   return {
     shopId: Number(input.shopId),
     actorId: input.actorId == null ? null : Number(input.actorId),
     orderIds: normalizeOrderIds(input.orderIds),
     selectionOnly: input.selectionOnly === true,
+    split: input.split === true,
     paymentMethod,
     discountType: discountValue > 0 ? discountType : "none",
     discountValue: discountValue > 0 ? discountValue : 0,
@@ -141,11 +144,12 @@ const orderAmountCents = (order) => {
 
 const requestFingerprint = (input) => crypto.createHash("sha256").update(JSON.stringify([
   input.orderIds,
-  input.actorId,
+  input.split ? null : input.actorId,
   input.paymentMethod,
   input.discountType,
   input.discountValue.toFixed(2),
   input.terminalPaymentId,
+  ...(input.split ? ["split"] : []),
 ])).digest("hex");
 
 const receiptOrderDto = (order = {}) => {
@@ -164,6 +168,9 @@ const receiptDto = (receipt, idempotentReplay) => ({
   tableReference: receipt.tableReference == null
     ? receipt.table_reference : receipt.tableReference,
   paymentMethod: receipt.paymentMethod == null ? receipt.payment_method : receipt.paymentMethod,
+  ...((receipt.payment_parts || receipt.paymentParts) && {
+    paymentParts: typeof receipt.payment_parts === "string" ? JSON.parse(receipt.payment_parts) : (receipt.payment_parts || receipt.paymentParts),
+  }),
   subtotalBeforeDiscount: Number(receipt.subtotalBeforeDiscount == null
     ? receipt.subtotal_before_discount : receipt.subtotalBeforeDiscount),
   discountType: receipt.discountType == null ? receipt.discount_type : receipt.discountType,
@@ -220,7 +227,7 @@ const buildCashRegisterSettlementService = ({
       return receiptDto(receipt, true);
     }
 
-    if (input.terminalPaymentId == null && typeof reconcileOrderBeforeSettlement === "function") {
+    if (!input.split && input.terminalPaymentId == null && typeof reconcileOrderBeforeSettlement === "function") {
       const orders = await settlementStore.listOrdersForSettlement({
         shopId: input.shopId,
         orderIds: input.orderIds,
@@ -353,6 +360,16 @@ const buildCashRegisterSettlementService = ({
       }
 
       const firstOrder = orders[0];
+      let parts;
+      if (input.split) {
+        assertOrderCanSplit(firstOrder);
+        const rows = await readParts({ shopId: input.shopId, orderId: firstOrder.id, connection: store.connection });
+        parts = confirmedParts(rows);
+        if (orders.length !== 1 || parts.length < 1 || rows.some(isWaiting) ||
+            parts.reduce((sum, part) => sum + part.amountCents, 0) !== subtotalCents) {
+          fail(409, "CASH_SPLIT_INCOMPLETE", "Encaissez le solde de la commande avant de la clôturer.");
+        }
+      }
       const tableReference = firstOrder.service_point_name || firstOrder.customer
         || String(firstOrder.service_point_id == null ? firstOrder.customerID
           : firstOrder.service_point_id);
@@ -362,6 +379,7 @@ const buildCashRegisterSettlementService = ({
           ? null : Number(firstOrder.service_point_id),
         table_reference: String(tableReference),
         payment_method: input.paymentMethod,
+        ...(parts && { payment_parts: JSON.stringify(parts) }),
         subtotal_before_discount: fromCents(subtotalCents),
         discount_type: discountCents > 0 ? discountType : "none",
         discount_value: discountCents > 0 ? discountValue : 0,
@@ -384,6 +402,7 @@ const buildCashRegisterSettlementService = ({
             discountValue: fromCents(discountsByOrder.get(order.id)),
           },
           settlementId: settlement.id,
+          ...(input.split && { allowCashRegisterSplit: true }),
           lockedOrder: order,
         });
         const archivedTotal = archived && archived.archive && parseMoney(archived.archive.subtotal);
