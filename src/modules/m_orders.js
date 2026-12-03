@@ -74,6 +74,11 @@ const archiveSqlRepository = {
     "SELECT * FROM archives WHERE id = ? LIMIT 1",
     [archiveId],
   ).then((rows) => rows[0] || null),
+  findArchiveDetailsByArchiveId: ({ archiveId, connection }) => queryResult(
+    connection,
+    "SELECT * FROM archivesdetail WHERE orderid = ? ORDER BY id",
+    [archiveId],
+  ),
   findOrderDetails: ({ orderId, connection }) => queryResult(
     connection,
     "SELECT * FROM orderdetail WHERE orderid = ? ORDER BY id FOR UPDATE",

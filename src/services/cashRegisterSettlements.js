@@ -397,7 +397,7 @@ const buildCashRegisterSettlementService = ({
           orderId: order.id,
           paymentMethod: input.paymentMethod,
           shopId: input.shopId,
-          discount: {
+          discount: input.split ? {} : {
             discountType: discountsByOrder.get(order.id) > 0 ? "amount" : "none",
             discountValue: fromCents(discountsByOrder.get(order.id)),
           },

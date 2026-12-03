@@ -2,6 +2,7 @@ const pool = require("../config/dbPool");
 const { withTransaction } = require("../helpers/withTransaction");
 const DomainError = require("../helpers/domainError");
 const { assertNoActiveTerminalPayment } = require("../helpers/terminalOrderPayment");
+const { isCashRegisterOrderDueAndArchivable } = require("../helpers/cashRegisterPayment");
 
 const methodOptions = ["Espèces", "Carte bancaire", "Ticket restaurant", "Chèque", "TPE Stripe"];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -26,7 +27,8 @@ const splitTotal = rows => confirmedParts(rows).reduce((sum, part) => sum + part
 
 const assertOrderCanSplit = order => {
   if (!order) fail(404, "ORDER_NOT_FOUND", "Commande introuvable.");
-  if (Number(order.status) !== 3 || order.payment_status !== "unpaid" || order.payment_provider != null ||
+  if (!isCashRegisterOrderDueAndArchivable(order) ||
+      (order.payment_provider != null && order.payment_provider !== "counter") ||
       order.stripe_payment_intent_id != null || order.stripe_terminal_payment_id != null ||
       order.delivery_id != null || order.fulfillment_type === "delivery" || cents(order.subtotal) <= 0) {
     fail(409, "CASH_SPLIT_INELIGIBLE", "Cette commande ne peut pas être divisée.");
@@ -94,11 +96,13 @@ const buildCashRegisterSplit = ({
       [context.shopId, context.orderId, context.cashierId, key, amountCents, paymentMethod, terminalKey]);
       return { payment_status: terminalKey ? "creating" : "succeeded", cashier_id: context.cashierId };
     });
+    let terminalError;
     if (paymentMethod === "TPE Stripe" && part.payment_status === "creating") {
       if (Number(part.cashier_id) !== context.cashierId) fail(409, "CASH_SPLIT_CASHIER", "Reprenez la part sur la caisse qui l’a lancée.");
       try {
         await terminal().startStandalonePayment({ shopId: context.shopId, cashierUserId: context.cashierId, amountCents, attemptKey: key });
       } catch (error) {
+        terminalError = typeof error.code === "string" && error.statusCode ? error.code : "TERMINAL_RECOVERY_REQUIRED";
         // Only release a rejected attempt when no terminal payment was created.
         if (["TERMINAL_NO_READER", "TERMINAL_READER_BUSY", "TERMINAL_CONNECT_NOT_READY", "PAYMENT_PROVIDER_CHANGED"].includes(error.code)) {
           await query(connection, `UPDATE cash_register_split_parts p LEFT JOIN stripe_terminal_payments t
@@ -108,14 +112,22 @@ const buildCashRegisterSplit = ({
         }
       }
     }
-    return get(context);
+    const snapshot = await get(context);
+    return terminalError ? { ...snapshot, terminalError } : snapshot;
   };
   const cancel = async (context, requestId) => {
     const rows = await readParts({ ...context, connection });
     const part = rows.find(row => row.request_id === requestId && isWaiting(row));
-    if (part?.terminal_payment_id) await terminal().cancelStandalonePayment({
-      shopId: context.shopId, cashierUserId: part.cashier_id, paymentId: part.terminal_payment_id,
-    });
+    if (!part?.terminal_payment_id) return get(context);
+    try {
+      await terminal().cancelStandalonePayment({
+        shopId: context.shopId, cashierUserId: part.cashier_id, paymentId: part.terminal_payment_id,
+      });
+    } catch (error) {
+      const snapshot = await get(context);
+      return { ...snapshot, terminalError: typeof error.code === "string" && error.statusCode
+        ? error.code : "TERMINAL_RECOVERY_REQUIRED" };
+    }
     return get(context);
   };
   return { get, add, cancel };
