@@ -92,6 +92,8 @@ app.use((error, req, res, next) => {
 });
 // Personal API is independent of any stale staff bearer carried by this browser.
 app.use(`${prefix}`, routerCustomers);
+const { router: routerReceiptSms, runReceiptSms } = require("./src/routers/r_receiptSms");
+app.use(`${prefix}`, routerReceiptSms);
 app.use(`${prefix}`, require('./src/routers/r_loyalty'));
 app.use(`${prefix}/wallet/apple`, require('./src/routers/r_loyaltyWallet'));
 app.use(`${prefix}/mollie/terminal/webhook`, routerMollieTerminal.webhookRouter);
@@ -178,6 +180,11 @@ const startServer = async () => {
     console.error('Loyalty maintenance unavailable');
   }), 60 * 1000);
   loyaltyTimer.unref();
+  const runSmsMaintenance = buildNonOverlappingRunner(runReceiptSms, { info() {} });
+  const smsTimer = setInterval(() => runSmsMaintenance().catch(() => {
+    console.error("Receipt SMS queue unavailable");
+  }), 5000);
+  smsTimer.unref();
 
   app.listen(envPORT, "0.0.0.0", () => {
     console.log(`Server is running onn  http://localhosst:${envPORT || 5005}`);
