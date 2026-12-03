@@ -1,5 +1,5 @@
 const express = require("express");
-const { authentication, authorizeHistory } = require("../helpers/middleware/auth");
+const { authentication, authorizeCashRegister, authorizeHistory } = require("../helpers/middleware/auth");
 const { buildReceiptSms } = require("../services/receiptSms");
 const DomainError = require("../helpers/domainError");
 const { custom } = require("../helpers/response");
@@ -16,18 +16,23 @@ const route = (action, successStatus = 200) => async (req, res) => {
     return custom(res, 500, "Une erreur est survenue. Réessayez.", null, { code: "RECEIPT_SMS_ERROR" });
   }
 };
-const scope = req => {
-  const archiveId = Number(req.params.id);
+const scope = (req, field) => {
+  const id = Number(req.params.id);
   const shopId = Number(req.shopid);
-  if (![archiveId, shopId].every(value => Number.isSafeInteger(value) && value > 0)) {
+  if (![id, shopId].every(value => Number.isSafeInteger(value) && value > 0)) {
     throw new DomainError(404, "RECEIPT_NOT_FOUND", "Ticket introuvable.");
   }
-  return { archiveId, shopId };
+  return { [field]: id, shopId };
 };
 router.post("/receipt-sms/open", route(req => service.open(req.body?.token)));
-router.post("/receipts/:id/sms", authentication, authorizeHistory,
-  route(req => service.queue({ ...scope(req), phone: req.body?.phone, requestId: req.body?.requestId }), 202));
-router.get("/receipts/:id/sms/:requestId", authentication, authorizeHistory,
-  route(req => service.status({ ...scope(req), requestId: req.params.requestId })));
+for (const [path, field, authorize] of [
+  ["/receipts/:id/sms", "archiveId", authorizeHistory],
+  ["/cash-register/settlements/:id/sms", "settlementId", authorizeCashRegister],
+]) {
+  router.post(path, authentication, authorize,
+    route(req => service.queue({ ...scope(req, field), phone: req.body?.phone, requestId: req.body?.requestId }), 202));
+  router.get(`${path}/:requestId`, authentication, authorize,
+    route(req => service.status({ ...scope(req, field), requestId: req.params.requestId })));
+}
 
 module.exports = { router, runReceiptSms: service.run };

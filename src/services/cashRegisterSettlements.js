@@ -424,4 +424,5 @@ const buildCashRegisterSettlementService = ({
 module.exports = {
   allocateDiscount,
   buildCashRegisterSettlementService,
+  receiptDto,
 };

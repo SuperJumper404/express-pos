@@ -4,6 +4,8 @@ const { createTransactionRunner } = require("../helpers/withTransaction");
 const { normalizeCustomerDestination } = require("../helpers/customerIdentity");
 const DomainError = require("../helpers/domainError");
 const { buildReceiptSmsProviders } = require("./receiptSmsProviders");
+const { buildCashRegisterSettlementModule } = require("../modules/m_cashRegisterSettlements");
+const { receiptDto } = require("./cashRegisterSettlements");
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const unavailable = () => new DomainError(503, "RECEIPT_SMS_UNAVAILABLE", "L’envoi de tickets par SMS est indisponible.");
@@ -28,6 +30,10 @@ const linkOrigin = value => {
   return null;
 };
 const makeProof = (id, secret) => createHmac("sha256", secret).update(`receipt-sms:${id}`).digest("base64url");
+const publicShop = shop => pick(shop, ["shop_name", "shop_phone", "shop_adress", "shop_siret", "shop_naf",
+  "shop_vat_number", "activate_tva", "cash_register_number", "receipt_review_qr_url", "receipt_review_qr_label"]);
+const lineFields = ["name", "price", "qty", "total", "vat_rate", "unit_price_ht", "unit_vat", "total_ht", "total_vat"];
+
 const publicReceipt = (rows, shopInfo) => {
   if (!rows.length || !shopInfo) throw missing();
   const first = rows[0];
@@ -45,12 +51,32 @@ const publicReceipt = (rows, shopInfo) => {
   }
   return {
     order,
-    details: rows.filter(item => item.archiveDetailsId != null).map(item =>
-      pick(item, ["name", "price", "qty", "total", "vat_rate", "unit_price_ht", "unit_vat", "total_ht", "total_vat"])),
-    shopInfo: pick(shopInfo, ["shop_name", "shop_phone", "shop_adress", "shop_siret", "shop_naf",
-      "shop_vat_number", "activate_tva", "cash_register_number", "receipt_review_qr_url", "receipt_review_qr_label"]),
+    details: rows.filter(item => item.archiveDetailsId != null).map(item => pick(item, lineFields)),
+    shopInfo: publicShop(shopInfo),
   };
 };
+
+const publicSettlement = (receipt, shopInfo) => {
+  if (!receipt?.archivedOrders?.length || !shopInfo) throw missing();
+  const settlement = receiptDto(receipt, false);
+  return {
+    settlement: {
+      ...pick(settlement, ["id", "tableReference", "createdAt", "paymentMethod", "subtotalBeforeDiscount",
+        "discountType", "discountValue", "discountAmount", "totalAmount"]),
+      paymentParts: (settlement.paymentParts || []).map(part => pick(part, ["paymentMethod", "amountCents"])),
+      vatBreakdown: settlement.vatBreakdown.map(row => pick(row, ["vatRate", "totalHt", "totalVat", "totalTtc"])),
+      archivedOrders: settlement.archivedOrders.map(order => ({
+        ...pick(order, ["id", "ordernumber", "orderNumber"]),
+        details: order.details.map(line => pick(line, lineFields)),
+      })),
+    },
+    shopInfo: publicShop(shopInfo),
+  };
+};
+
+const target = ({ archiveId, settlementId }) => settlementId == null
+  ? { field: "archive_id", id: archiveId }
+  : { field: "settlement_id", id: settlementId };
 const dto = row => ({ requestId: row.request_id, provider: row.provider, status: row.state });
 
 const buildReceiptSms = ({
@@ -59,17 +85,27 @@ const buildReceiptSms = ({
   config = readSettings,
   providers = buildReceiptSmsProviders({ config }),
   readDetails = (archiveId, shopId) => require("../modules/m_orders").mDetailArchivedOrder(archiveId, shopId),
+  readSettlement = buildCashRegisterSettlementModule({ connection }).getSettlementReceipt,
 } = {}) => {
   const assertArchive = async (db, { archiveId, shopId }) => {
     const [row] = await query(db, `SELECT id FROM archives WHERE id = ? AND shopid = ?
       AND COALESCE(hidden_from_history, 0) = 0`, [archiveId, shopId]);
     if (!row) throw missing();
   };
-  const getRequest = async (db, { archiveId, shopId, requestId }) => (await query(db,
-    "SELECT * FROM receipt_sms WHERE archive_id = ? AND shop_id = ? AND request_id = ?",
-    [archiveId, shopId, requestId]))[0];
+  const assertTarget = async (db, scope) => {
+    if (scope.settlementId == null) return assertArchive(db, scope);
+    const [row] = await query(db, "SELECT id FROM cash_register_settlements WHERE id = ? AND shopid = ?",
+      [scope.settlementId, scope.shopId]);
+    if (!row) throw missing();
+  };
 
-  const queue = ({ archiveId, shopId, phone, requestId }) => {
+  const getRequest = async (db, scope) => {
+    const { field, id } = target(scope);
+    return (await query(db, `SELECT * FROM receipt_sms WHERE ${field} = ? AND shop_id = ? AND request_id = ?`,
+      [id, scope.shopId, scope.requestId]))[0];
+  };
+
+  const queue = ({ archiveId, settlementId, shopId, phone, requestId }) => {
     const cfg = config();
     if (typeof requestId !== "string" || !uuid.test(requestId)) {
       throw new DomainError(422, "RECEIPT_SMS_INVALID", "Cette demande d’envoi est invalide.");
@@ -77,10 +113,12 @@ const buildReceiptSms = ({
     let destination;
     try { destination = normalizeCustomerDestination({ channel: "sms", value: phone, countryCode: "FR" }); }
     catch (_) { throw new DomainError(422, "RECEIPT_SMS_PHONE", "Vérifiez le numéro de téléphone."); }
+    const scope = { archiveId, settlementId, shopId, requestId };
+    const { field, id } = target(scope);
     return transaction(async db => {
       await query(db, "SELECT id FROM shop WHERE id = ? FOR UPDATE", [shopId]);
-      await assertArchive(db, { archiveId, shopId });
-      const current = await getRequest(db, { archiveId, shopId, requestId });
+      await assertTarget(db, scope);
+      const current = await getRequest(db, scope);
       if (current) {
         if (current.destination !== destination) throw new DomainError(409, "RECEIPT_SMS_CONFLICT", "Ce numéro diffère de la demande d’envoi.");
         return dto(current);
@@ -89,15 +127,15 @@ const buildReceiptSms = ({
       if (cfg.recipients && !cfg.recipients.split(",").map(value => value.trim()).includes(destination)) {
         throw new DomainError(422, "RECEIPT_SMS_TEST_RECIPIENT", "Ce numéro ne fait pas partie des destinataires de test.");
       }
-      const [recent] = await query(db, `SELECT * FROM receipt_sms WHERE archive_id = ? AND shop_id = ?
+      const [recent] = await query(db, `SELECT * FROM receipt_sms WHERE ${field} = ? AND shop_id = ?
         AND destination = ? AND expires_at > UTC_TIMESTAMP() AND
         (state IN ('queued','sending','pending','uncertain') OR created_at > UTC_TIMESTAMP() - INTERVAL 60 SECOND)
-        ORDER BY created_at DESC LIMIT 1`, [archiveId, shopId, destination]);
+        ORDER BY created_at DESC LIMIT 1`, [id, shopId, destination]);
       if (recent) return dto(recent);
       await query(db, `INSERT INTO receipt_sms
-        (id,shop_id,archive_id,request_id,destination,created_at,next_check_at,expires_at)
-        VALUES (?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP() + INTERVAL 30 DAY)`,
-      [randomUUID(), shopId, archiveId, requestId, destination]);
+        (id,shop_id,archive_id,settlement_id,request_id,destination,created_at,next_check_at,expires_at)
+        VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP() + INTERVAL 30 DAY)`,
+      [randomUUID(), shopId, archiveId ?? null, settlementId ?? null, requestId, destination]);
       return { requestId, provider: "textbee", status: "queued" };
     });
   };
@@ -112,14 +150,18 @@ const buildReceiptSms = ({
     const { secret } = config();
     if (!uuid.test(id || "") || !/^[a-zA-Z0-9_-]{43}$/.test(proof || "") || extra !== undefined ||
         !(secret?.length >= 32) || !timingSafeEqual(Buffer.from(proof), Buffer.from(makeProof(id, secret)))) throw missing();
-    const [share] = await query(connection, `SELECT archive_id, shop_id FROM receipt_sms WHERE id = ?
+    const [share] = await query(connection, `SELECT archive_id, settlement_id, shop_id FROM receipt_sms WHERE id = ?
       AND expires_at > UTC_TIMESTAMP() AND state IN ('sending','pending','sent','delivered','uncertain')`, [id]);
     if (!share) throw missing();
-    await assertArchive(connection, { archiveId: share.archive_id, shopId: share.shop_id });
-    const rows = await readDetails(share.archive_id, share.shop_id);
     const [shop] = await query(connection, `SELECT shop_name,shop_phone,shop_adress,shop_siret,shop_naf,
       shop_vat_number,activate_tva,cash_register_number,receipt_review_qr_url,receipt_review_qr_label
       FROM shop WHERE id = ?`, [share.shop_id]);
+    if (share.settlement_id != null) {
+      const receipt = await readSettlement({ settlementId: Number(share.settlement_id), shopId: share.shop_id });
+      return publicSettlement(receipt, shop);
+    }
+    await assertArchive(connection, { archiveId: share.archive_id, shopId: share.shop_id });
+    const rows = await readDetails(share.archive_id, share.shop_id);
     return publicReceipt(rows, shop);
   };
 

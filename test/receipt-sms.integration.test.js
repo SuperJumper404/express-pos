@@ -3,6 +3,7 @@ const { test } = require("node:test");
 const { randomUUID } = require("node:crypto");
 const { withDeliveryDatabase } = require("./helpers/deliveryDatabase");
 const { buildReceiptSms } = require("../src/services/receiptSms");
+const { buildCashRegisterSettlementModule } = require("../src/modules/m_cashRegisterSettlements");
 
 test("receipt links are scoped and the SMS queue falls back only after a certain rejection", {
   skip: !process.env.DELIVERY_TEST_DATABASE_URL,
@@ -52,5 +53,52 @@ test("receipt links are scoped and the SMS queue falls back only after a certain
     assert.equal((await readRows("SELECT id FROM receipt_sms")).length, 2);
     await pool.query("UPDATE receipt_sms SET expires_at = UTC_TIMESTAMP()");
     await assert.rejects(service.open(token), { code: "RECEIPT_NOT_FOUND" });
+  });
+});
+
+test("a grouped receipt has its own SMS scope and shares every order without private fields", {
+  skip: !process.env.DELIVERY_TEST_DATABASE_URL,
+}, async () => {
+  await withDeliveryDatabase(async ({ pool, seedScenario, readRows }) => {
+    await seedScenario({ legacy: true });
+    const settlement = await buildCashRegisterSettlementModule({ connection: pool }).insertSettlement({
+      shopid: 7, service_point_id: null, table_reference: "Table 2", payment_method: "Mixte",
+      subtotal_before_discount: 34, discount_type: "fixed", discount_value: 4, discount_amount: 4, total_amount: 30,
+      stripe_terminal_payment_id: null, idempotency_key: randomUUID(), request_fingerprint: "a".repeat(64),
+      created_by_user_id: 10, payment_parts: JSON.stringify([{ paymentMethod: "Espèces", amountCents: 1500 },
+        { paymentMethod: "Carte", amountCents: 1500 }]),
+    });
+    const settlementId = Number(settlement.id);
+    const [order] = await readRows("SELECT * FROM archives WHERE id = 32");
+    await pool.query("UPDATE archives SET cash_register_settlement_id = ? WHERE id = 32", [settlementId]);
+    const second = { ...order, cash_register_settlement_id: settlementId, ordernumber: "GROUP-SMS-02", token: "PRIVATE_VALUE" };
+    delete second.id;
+    await pool.query("INSERT INTO archives SET ?", [second]);
+
+    const sentLinks = [];
+    const service = buildReceiptSms({
+      connection: pool,
+      config: () => ({ origin: "https://staging.example.test", secret: "test".repeat(12) }),
+      providers: { available: () => true, textbee: { send: async (_, message) => {
+        sentLinks.push(message.split(" : ")[1]);
+        return { state: "sent" };
+      } } },
+    });
+    const input = { settlementId, shopId: 7, requestId: randomUUID(), phone: "+33612345678" };
+    await assert.rejects(service.queue({ ...input, shopId: 8 }), { code: "RECEIPT_NOT_FOUND" });
+    assert.deepEqual(await service.queue(input), await service.queue(input));
+    await assert.rejects(service.status({ ...input, shopId: 8 }), { code: "RECEIPT_NOT_FOUND" });
+    await service.run();
+    assert.equal(sentLinks.length, 1);
+    assert.equal((await service.status(input)).status, "sent");
+    const payload = await service.open(new URL(sentLinks[0]).hash.slice(1));
+    assert.equal(payload.settlement.totalAmount, 30);
+    assert.equal(payload.settlement.discountAmount, 4);
+    assert.deepEqual(payload.settlement.paymentParts.map(part => part.amountCents), [1500, 1500]);
+    assert.deepEqual(payload.settlement.archivedOrders.map(row => row.ordernumber), [order.ordernumber, "GROUP-SMS-02"]);
+    assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_VALUE/);
+    const [share] = await readRows("SELECT archive_id, settlement_id FROM receipt_sms");
+    assert.equal(share.archive_id, null);
+    assert.equal(Number(share.settlement_id), settlementId);
   });
 });
