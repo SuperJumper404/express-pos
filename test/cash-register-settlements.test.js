@@ -343,6 +343,16 @@ test("groups only selected orders and replays the same receipt", async () => {
   assert.strictEqual(replay.idempotentReplay, true);
 });
 
+test("groups selected counter orders in a single receipt while leaving other orders open", async () => {
+  const f = fixture({ orders: baseOrders().map(order => ({
+    ...order, service_point_type: "counter", service_point_name: "Comptoir",
+  })) });
+  const input = manualInput({ selectionOnly: true, orderIds: [31, 12] });
+  const receipt = await f.service.createSettlement(input);
+  assert.deepStrictEqual(receipt.archivedOrders.map(order => order.sourceOrderId), [12, 31]);
+  assert.deepStrictEqual(f.state.orders.map(order => order.id), [22]);
+});
+
 test("rejects a manual settlement that omits another eligible table order", async () => {
   const f = fixture();
   await expectCode(

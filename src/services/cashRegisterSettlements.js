@@ -109,7 +109,7 @@ const allocateDiscount = (orders, discountCents, subtotalCents) => {
 const orderTableKey = (order) => (order.service_point_id == null
   ? `legacy:${Number(order.customerID)}` : `service-point:${Number(order.service_point_id)}`);
 
-const assertLockedOrders = ({ orders, orderIds, shopId, terminalPaymentId }) => {
+const assertLockedOrders = ({ orders, orderIds, shopId, terminalPaymentId, selectionOnly }) => {
   if (orders.length !== orderIds.length || orders.some((order, index) => (
     Number(order.id) !== orderIds[index]
     || Number(order.shopid) !== shopId
@@ -122,7 +122,7 @@ const assertLockedOrders = ({ orders, orderIds, shopId, terminalPaymentId }) => 
   ))) fail(409, "TABLE_ORDERS_CHANGED", "Table orders changed.");
   const tableKeys = new Set(orders.map(orderTableKey));
   if (tableKeys.size !== 1) fail(409, "TABLE_ORDERS_CHANGED", "Table orders changed.");
-  if (orders.some((order) => order.service_point_id != null
+  if (!selectionOnly && orders.some((order) => order.service_point_id != null
     && order.service_point_type !== "table")) {
     fail(409, "TABLE_ORDERS_CHANGED", "Table orders changed.");
   }
