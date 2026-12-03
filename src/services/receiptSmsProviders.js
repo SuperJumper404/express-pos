@@ -2,13 +2,25 @@ const textBeeId = /^[a-f0-9]{24}$/i;
 const twilioId = /^SM[a-f0-9]{32}$/i;
 const textBeeUrl = "https://api.textbee.dev/api/v1/gateway";
 
+const availableTextBeeDevices = (devices, timestamp) => {
+  if (!Array.isArray(devices)) return [];
+  return devices.flatMap(device => {
+    if (device?.enabled !== true || device.apiKeyRevoked === true || device.disconnectedAt ||
+        typeof device._id !== "string" || !textBeeId.test(device._id)) return [];
+    const heartbeat = Date.parse(device.lastHeartbeat);
+    const intervalMinutes = Math.max(2, Number(device.heartbeatIntervalMinutes) || 5);
+    const age = timestamp - heartbeat;
+    return age >= 0 && age <= intervalMinutes * 2 * 60000 ? [{ id: device._id, heartbeat }] : [];
+  }).sort((left, right) => right.heartbeat - left.heartbeat);
+};
+
 const requestJson = async (url, init) => {
   const res = await fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(6000) });
   return { status: res.status, body: await res.json().catch(() => null) };
 };
 
 const buildReceiptSmsProviders = ({ config, request = requestJson, now = Date.now }) => {
-  const textBeeAvailable = ({ apiKey, deviceId }) => Boolean(apiKey && textBeeId.test(deviceId || ""));
+  const textBeeAvailable = ({ apiKey }) => Boolean(apiKey);
   const twilioAvailable = ({ accountSid, authToken, from }) =>
     /^AC[a-f0-9]{32}$/i.test(accountSid || "") && Boolean(authToken && from);
   const textBeeRequest = (cfg, path, init) => request(new URL(textBeeUrl + path), {
@@ -35,30 +47,33 @@ const buildReceiptSmsProviders = ({ config, request = requestJson, now = Date.no
       async send(phone, message) {
         const cfg = config();
         if (!textBeeAvailable(cfg)) return { state: "rejected" };
+        let devices;
         try {
-          const result = await textBeeRequest(cfg, `/devices/${cfg.deviceId}`, { method: "GET" });
-          const device = result.body?.data;
-          const age = now() - Date.parse(device?.lastHeartbeat);
-          const heartbeatMinutes = Math.max(2, Number(device?.heartbeatIntervalMinutes) || 5);
-          if (result.status !== 200 || device?.enabled !== true ||
-              !Number.isFinite(age) || age > heartbeatMinutes * 2 * 60000) return { state: "rejected" };
+          const result = await textBeeRequest(cfg, "/devices", { method: "GET" });
+          if (result.status !== 200) return { state: "rejected" };
+          devices = availableTextBeeDevices(result.body?.data, now());
         } catch (_) {
           return { state: "rejected" };
         }
-        try {
-          const result = await textBeeRequest(cfg, "/send-sms", {
-            method: "POST", body: JSON.stringify({ deviceId: cfg.deviceId, recipients: [phone], message }),
-          });
-          const id = result.body?.data?.smsBatchId;
-          if (result.status === 200 && result.body?.data?.success === true && textBeeId.test(id || "")) {
-            return { state: "pending", id, deviceId: cfg.deviceId };
-          }
+        for (const { id: deviceId } of devices) {
+          try {
+            const result = await textBeeRequest(cfg, "/send-sms", {
+              method: "POST", body: JSON.stringify({ deviceId, recipients: [phone], message }),
+            });
+            const id = result.body?.data?.smsBatchId;
+            if (result.status === 200 && result.body?.data?.success === true && textBeeId.test(id || "")) {
+              return { state: "pending", id, deviceId };
+            }
+            if ([401, 429].includes(result.status)) break;
+            const reason = result.body?.error || result.body?.message;
+            if (result.status === 404 && /^device not found\.?$/i.test(reason || "")) continue;
+          } catch (_) { /* The POST may have reached TextBee. */ }
           // A timeout, proxy error or malformed success may follow a queued send.
-          if ([401, 429].includes(result.status)) return { state: "rejected" };
-        } catch (_) { /* The POST may have reached TextBee. */ }
-        return { state: "uncertain" };
+          return { state: "uncertain" };
+        }
+        return { state: "rejected" };
       },
-      async status(batchId, deviceId = config().deviceId) {
+      async status(batchId, deviceId) {
         const cfg = config();
         if (!cfg.apiKey || !textBeeId.test(batchId || "") || !textBeeId.test(deviceId || "")) return null;
         const result = await textBeeRequest(cfg, `/devices/${deviceId}/sms-batch/${batchId}`, { method: "GET" });

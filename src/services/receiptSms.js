@@ -15,7 +15,6 @@ const readSettings = () => ({
   secret: process.env.RECEIPT_SMS_LINK_SECRET,
   recipients: process.env.RECEIPT_SMS_TEST_RECIPIENTS,
   apiKey: process.env.TEXTBEE_API_KEY,
-  deviceId: process.env.TEXTBEE_DEVICE_ID,
   accountSid: process.env.RECEIPT_SMS_TWILIO_ACCOUNT_SID || process.env.CUSTOMER_SMS_TWILIO_ACCOUNT_SID,
   authToken: process.env.RECEIPT_SMS_TWILIO_AUTH_TOKEN || process.env.CUSTOMER_SMS_TWILIO_AUTH_TOKEN,
   from: process.env.RECEIPT_SMS_TWILIO_FROM || process.env.CUSTOMER_SMS_FROM,
