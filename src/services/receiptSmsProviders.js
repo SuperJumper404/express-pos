@@ -1,6 +1,6 @@
 const textBeeId = /^[a-f0-9]{24}$/i;
 const twilioId = /^SM[a-f0-9]{32}$/i;
-const textBeeUrl = "https://api.textbee.dev/api/v1/gateway";
+const defaultTextBeeBaseUrl = "https://api.textbee.dev";
 
 const availableTextBeeDevices = (devices, timestamp) => {
   if (!Array.isArray(devices)) return [];
@@ -23,9 +23,15 @@ const buildReceiptSmsProviders = ({ config, request = requestJson, now = Date.no
   const textBeeAvailable = ({ apiKey }) => Boolean(apiKey);
   const twilioAvailable = ({ accountSid, authToken, from }) =>
     /^AC[a-f0-9]{32}$/i.test(accountSid || "") && Boolean(authToken && from);
-  const textBeeRequest = (cfg, path, init) => request(new URL(textBeeUrl + path), {
-    ...init, headers: { "x-api-key": cfg.apiKey, "Content-Type": "application/json" },
-  });
+  const textBeeRequest = (cfg, path, init) => {
+    const baseUrl = new URL(cfg.textBeeBaseUrl || defaultTextBeeBaseUrl);
+    if (baseUrl.protocol !== "https:" || baseUrl.username || baseUrl.password) {
+      throw new Error("TextBee requires an HTTPS base URL without embedded credentials.");
+    }
+    return request(new URL("/api/v1/gateway" + path, baseUrl), {
+      ...init, headers: { "x-api-key": cfg.apiKey, "Content-Type": "application/json" },
+    });
+  };
   const twilioRequest = (cfg, path, init) => request(new URL(
     `https://api.twilio.com/2010-04-01/Accounts/${cfg.accountSid}/${path}.json`,
   ), {

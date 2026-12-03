@@ -14,11 +14,12 @@ const device = (letter, minutes, fields = {}) => ({
 const list = (...devices) => ({ status: 200, body: { data: devices } });
 const accepted = { status: 200, body: { data: { success: true, smsBatchId: "b".repeat(24) } } };
 
-test("TextBee chooses the device with the freshest heartbeat among available senders", async () => {
+test("TextBee uses its configured host and chooses the device with the freshest heartbeat", async () => {
   const calls = [];
-  const providers = buildReceiptSmsProviders({ config: () => ({ apiKey: config.apiKey }), now: () => now,
+  const providers = buildReceiptSmsProviders({
+    config: () => ({ apiKey: config.apiKey, textBeeBaseUrl: "https://sms.smarteat.fr/" }), now: () => now,
     request: async (url, init) => {
-      calls.push(url.pathname);
+      calls.push(url.href);
       if (init.method === "GET") return list(
         device("a", 16, { isDefault: true }), device("b", 0, { enabled: false }),
         device("d", 0, { apiKeyRevoked: true }), device("e", 4), device("f", 1),
@@ -31,7 +32,10 @@ test("TextBee chooses the device with the freshest heartbeat among available sen
   assert.deepEqual(await providers.textbee.send("+33612345678", "Ticket"), {
     state: "pending", id: "b".repeat(24), deviceId: "f".repeat(24),
   });
-  assert.deepEqual(calls, ["/api/v1/gateway/devices", "/api/v1/gateway/send-sms"]);
+  assert.deepEqual(calls, [
+    "https://sms.smarteat.fr/api/v1/gateway/devices",
+    "https://sms.smarteat.fr/api/v1/gateway/send-sms",
+  ]);
 });
 
 test("TextBee yields to Twilio without an SMS POST if every device is unavailable", async () => {
@@ -67,9 +71,14 @@ test("TextBee availability is checked before a send and a lost POST stays ambigu
 
 test("TextBee status distinguishes unavailable SIM from an ambiguous delivery", async () => {
   let message = { status: "failed", errorCode: "SIM_SLOT_EMPTY" };
-  const providers = buildReceiptSmsProviders({ config: () => config, request: async () => ({
-    status: 200, body: { data: { messages: [message] } },
-  }) });
+  const providers = buildReceiptSmsProviders({
+    config: () => ({ ...config, textBeeBaseUrl: "https://sms.smarteat.fr" }),
+    request: async (url) => {
+      assert.equal(url.origin, "https://sms.smarteat.fr");
+      assert.match(url.pathname, /^\/api\/v1\/gateway\/devices\/[a-f0-9]+\/sms-batch\/[a-f0-9]+$/);
+      return { status: 200, body: { data: { messages: [message] } } };
+    },
+  });
   assert.equal(await providers.textbee.status("a".repeat(24), "c".repeat(24)), "rejected");
   message = { status: "delivery_failed" };
   assert.equal(await providers.textbee.status("a".repeat(24), "c".repeat(24)), "uncertain");
