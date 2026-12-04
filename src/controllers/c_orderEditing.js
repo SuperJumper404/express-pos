@@ -49,6 +49,7 @@ const normalizeAmendBody = (body) => {
     "address_resolution_token",
     "delivery_expected_version",
     "delivery_idempotency_key",
+    "delivery_edit_scope",
     "discount_type",
     "discount_value",
   ]);
@@ -74,6 +75,9 @@ const normalizeAmendBody = (body) => {
     };
   });
   const isTakeaway = body.is_takeaway;
+  if (body.delivery_edit_scope !== undefined && !["items", "address"].includes(body.delivery_edit_scope)) {
+    throw invalidRequest("delivery_edit_scope");
+  }
   if (isTakeaway !== undefined
     && ![true, false, 1, 0, "1", "0"].includes(isTakeaway)) {
     throw invalidRequest("is_takeaway");
@@ -89,6 +93,7 @@ const normalizeAmendBody = (body) => {
     ...(body.address_resolution_token !== undefined && { addressResolutionToken: body.address_resolution_token }),
     ...(body.delivery_expected_version !== undefined && { deliveryExpectedVersion: body.delivery_expected_version }),
     ...(body.delivery_idempotency_key !== undefined && { deliveryIdempotencyKey: body.delivery_idempotency_key }),
+    ...(body.delivery_edit_scope !== undefined && { deliveryEditScope: body.delivery_edit_scope }),
     ...(body.discount_type !== undefined && { discountType: body.discount_type }),
     ...(body.discount_value !== undefined && { discountValue: body.discount_value }),
   };

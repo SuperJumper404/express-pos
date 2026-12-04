@@ -1,6 +1,7 @@
 const DomainError = require("../helpers/domainError");
 const { custom, failed } = require("../helpers/response");
 const { isOrderTakerAccess } = require("../helpers/staffAccess");
+const { isGoogleReference } = require("../helpers/deliveryAddressStorage");
 const { deliveryActor, deliveryEndpoint, deliveryMutation } = require("./c_courier");
 
 const forbidden = () => new DomainError(403, "DELIVERY_FORBIDDEN", "Access denied");
@@ -17,7 +18,13 @@ const buildDeliveryController = ({
   cash = require("../modules/m_courierCash").buildCourierCash(),
   refunds = require("../modules/m_deliveryRefunds").buildDeliveryRefunds(),
   tracking = require("../modules/m_deliveryTracking").buildDeliveryTracking(),
+  addressViews = require("../services/deliveryAddressViews").buildDeliveryAddressViews(),
 } = {}) => {
+  const withOriginDisplay = async (shopId, current) => {
+    if (!isGoogleReference(current.origin)) return current;
+    const { addressSnapshot, displayStatus } = await addressViews.hydrate({ shopId, addressSnapshot: current.origin });
+    return { ...current, originDisplay: displayStatus === "ready" && addressSnapshot.street ? addressSnapshot : null };
+  };
   const endpoint = work => async (req, res) => {
     res.set("Cache-Control", "no-store");
     try { return custom(res, 200, "OK", null, await work(req)); }
@@ -43,6 +50,7 @@ const buildDeliveryController = ({
       return tracking.rotate({ actor, privateCheckoutContext: body.privateCheckoutContext, deliveryId: req.params.id, idempotencyKey: body.idempotencyKey });
     }),
     list: deliveryEndpoint(req => dispatch.list({ actor: deliveryActor(req) })),
+    activeCount: deliveryEndpoint(req => dispatch.readActiveCount({ actor: deliveryActor(req) })),
     detail: deliveryEndpoint(req => dispatch.get({ actor: deliveryActor(req), deliveryId: req.params.id })),
     refund: deliveryEndpoint(req => {
       const body = req.body || {};
@@ -53,6 +61,11 @@ const buildDeliveryController = ({
         reason: body.reason, idempotencyKey: body.idempotencyKey });
     }),
     assign: deliveryEndpoint(req => dispatch.assign(deliveryMutation(req))),
+    cancel: deliveryEndpoint(req => {
+      const body = req.body || {};
+      if (Object.keys(body).some(key => !["reason", "expectedVersion", "idempotencyKey"].includes(key))) throw new DomainError(400, "DELIVERY_REQUEST_INVALID", "Motif ou version d’annulation invalide.");
+      return dispatch.cancel(deliveryMutation(req));
+    }),
     resolveIssue: deliveryEndpoint(req => dispatch.resolveIssue(deliveryMutation(req))),
     reportIssue: deliveryEndpoint(req => dispatch.reportIssue(deliveryMutation(req))),
     correctTerminal: deliveryEndpoint(req => {
@@ -121,16 +134,20 @@ const buildDeliveryController = ({
       return quotes.createQuote({ shopId: req.shopid, items, discount, addressResolutionToken: body.address_resolution_token,
         ...(body.delivery_fee_override_cents !== undefined && { deliveryFeeOverrideCents: body.delivery_fee_override_cents }) });
     }),
-    getSettings: endpoint(req => { requireAdmin(req); return settings.getSettings({ shopId: req.shopid }); }),
+    getSettings: endpoint(async req => {
+      requireAdmin(req);
+      return withOriginDisplay(req.shopid, await settings.getSettings({ shopId: req.shopid }));
+    }),
     availability: endpoint(async req => {
       requireQuoteActor(req);
       const current = await settings.getSettings({ shopId: req.shopid });
       return { enabled: current.enabled === true };
     }),
-    updateSettings: endpoint(req => {
+    updateSettings: endpoint(async req => {
       requireAdmin(req);
       const body = req.body || {};
-      return settings.updateSettings({ shopId: req.shopid, expectedRevision: body.expectedRevision, settings: body });
+      const updated = await settings.updateSettings({ shopId: req.shopid, expectedRevision: body.expectedRevision, settings: body });
+      return withOriginDisplay(req.shopid, updated);
     }),
   };
 };

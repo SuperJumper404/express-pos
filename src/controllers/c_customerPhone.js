@@ -18,7 +18,7 @@ const buildCustomerPhoneController = ({ service = require('../modules/m_customer
       if (staff) {
         if (!user || user.access == null || ![0,1,4,5].includes(Number(user.access)) || Number(user.status) !== 1
           || String(user.id) !== String(req.id) || String(user.shopid) !== String(req.shopid)
-          || (Number(user.access) !== 0 && !(parseModulePermissions(user.module_permissions, user.access) || []).some(key => ['orders', 'cashregister'].includes(key)))) throw forbidden();
+          || (Number(user.access) !== 0 && !(parseModulePermissions(user.module_permissions, user.access) || []).some(key => ['orders', 'cashregister', 'delivery'].includes(key)))) throw forbidden();
         await access.lookupQuota({ shopId, actorKey: `staff:${req.id}`, audience: 'staff' });
       } else {
         if (req.sessionSubject !== 'service_point' || req.orderSource !== 'table_qr') throw forbidden();
@@ -31,7 +31,9 @@ const buildCustomerPhoneController = ({ service = require('../modules/m_customer
         await access.lookupQuota({ shopId, actorKey: `phone-table:${table.servicePointId}`, audience: 'staff' });
       }
       const result = await service.resolve({ ...body, shopId });
-      const data = staff ? result : { status: result.status, phone: result.phone, created: result.created, profilePresent: Boolean(result.customer), loyalty: result.loyalty ? { available: result.loyalty.available } : null };
+      const data = staff ? result : { status: result.status, phone: result.phone, created: result.created, profilePresent: Boolean(result.customer),
+        loyalty: result.loyalty && !result.loyalty.requiresVerifiedPhone ? { available: result.loyalty.available } : null,
+        ...(result.loyalty?.requiresVerifiedPhone && { pointsRequireVerification: true }) };
       return custom(res, 200, 'OK', null, data);
     } catch (error) {
       return error instanceof DomainError ? failed(res, error.message, error.code, error.status) : failed(res, 'La fiche client est indisponible.', 'CUSTOMER_PHONE_UNAVAILABLE', 503);

@@ -17,7 +17,7 @@ const relativePath = (req, prefix) => {
 const isPersonalPath = path => /^\/(customer-auth|customer)(\/|$)/i.test(path);
 const isCustomerCorsRequest = (req, prefix = require("../config/prefix")) => {
   const path = relativePath(req, prefix);
-  return isPersonalPath(path) || ((/^\/(?:orders\/checkout|stripe\/payment-intents\/qr-table)\/?$/i.test(path) ||
+  return isPersonalPath(path) || ((/^\/(?:orders\/checkout|stripe\/payment-intents\/qr-table|mollie\/payments\/qr-table)\/?$/i.test(path) ||
     /^\/deliveries\/[1-9]\d{0,19}\/tracking-token\/?$/i.test(path)) &&
     (hasCustomerCookie(req) || hasLoyaltyCookie(req) || /(?:^|,)\s*x-csrf-token\s*(?:,|$)/i.test(req.headers["access-control-request-headers"] || "")));
 };
@@ -39,11 +39,11 @@ const buildCustomerCors = ({ prefix = require("../config/prefix"), allowedOrigin
     res.vary("Access-Control-Request-Headers");
     const headers = (req.headers["access-control-request-headers"] || "").toLowerCase().split(",").map(value => value.trim()).filter(Boolean);
     if (!["GET", "HEAD", "POST", "PATCH", "DELETE"].includes(req.headers["access-control-request-method"])
-      || headers.some(value => !["content-type", "x-csrf-token", "x-table-session", "authorization", "authentication", "accept"].includes(value))) {
+      || headers.some(value => !["content-type", "x-csrf-token", "x-table-session", "authorization", "authentication", "accept", "x-checkout-token"].includes(value))) {
       return failed(res, "Customer preflight refused", "CUSTOMER_ORIGIN_FORBIDDEN", 403);
     }
     res.set("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS");
-    res.set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Table-Session, Authorization, Authentication, Accept");
+    res.set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Table-Session, Authorization, Authentication, Accept, X-Checkout-Token");
     return res.status(204).end();
   }
   return next();

@@ -4,6 +4,7 @@ const DomainError = require("../helpers/domainError");
 const { withTransaction } = require("../helpers/withTransaction");
 const { assertNoActiveTerminalPayment } = require("../helpers/terminalOrderPayment");
 const { resolveDeliveryOrder, toDeliveryView } = require("./m_deliveryOrders");
+const { normalizeDeliveryAddress } = require("../services/deliveryAddressViews");
 const { readManualSources, manualRefundEligible } = require("./m_deliveryRegisterPayments");
 const { assertDeliveryActor, assertDeliveryOwner, isCourier, isDeliveryOperator, forbidden } = require("../helpers/deliveryAuthorization");
 
@@ -12,6 +13,7 @@ const query = async (connection, sql, values = []) => (await (connection || pool
 const invalid = () => new DomainError(400, "DELIVERY_REQUEST_INVALID", "Invalid delivery request");
 const conflict = (code = "DELIVERY_TRANSITION_INVALID", view) => new DomainError(409, code, "Delivery action conflicts with current state", view ? { delivery: view } : {});
 const closed = delivery => ["delivered", "failed", "canceled"].includes(delivery.delivery_status);
+const activeDeliveryStates = "delivery_status IN ('unassigned','assigned','in_transit','issue')";
 const date = value => new Date(value).toISOString().slice(0, 19).replace("T", " ");
 const snapshot = delivery => ({ deliveryStatus: delivery.delivery_status, courierId: delivery.courier_id, closedAt: delivery.closed_at });
 const journalTime = value => new Date(typeof value === "string" && /^\d{4}-\d{2}-\d{2} /.test(value) ? `${value.replace(" ", "T")}Z` : value).getTime();
@@ -41,6 +43,7 @@ const terminalContext = (events, delivery) => {
       journalTime(next.closedAt) !== journalTime(delivery.closed_at)) return refuse();
     let origin;
     if (source.event_type === "deliver" && delivery.delivery_status === "delivered" && previous.deliveryStatus === "in_transit") origin = previous;
+    if (source.event_type === "cancel" && delivery.delivery_status === "canceled" && ["unassigned", "assigned"].includes(previous.deliveryStatus)) origin = previous;
     if (source.event_type === "resolveIssue" && previous.deliveryStatus === "issue") {
       const action = json(source.result).action;
       const expected = { fail: "failed", cancel: "canceled", confirm_unpaid_delivery: "delivered" }[action];
@@ -49,7 +52,7 @@ const terminalContext = (events, delivery) => {
       origin = issue.event_type === "reportIssue" ? json(issue.previous_state) : json(issue.result).issueOrigin;
     }
     if (!operational(origin) || !sameCourier(origin)) return refuse();
-    const closures = events.filter(event => ["deliver", "resolveIssue", "correctTerminal"].includes(event.event_type)).flatMap(event => {
+    const closures = events.filter(event => ["deliver", "cancel", "resolveIssue", "correctTerminal"].includes(event.event_type)).flatMap(event => {
       const state = json(event.next_state);
       const result = json(event.result);
       return [state && ["delivered", "failed", "canceled"].includes(state.deliveryStatus) && state.closedAt, result && result.privacyClosedAt]
@@ -88,10 +91,14 @@ const repository = {
     const scope = `shopid = ?${isCourier(actor) ? " AND courier_id = ?" : ""}`;
     const values = isCourier(actor) ? [actor.shopId, actor.id] : [actor.shopId];
     return query(connection, `SELECT CAST(listed.id AS CHAR) AS id FROM (
-      (SELECT id, created_at FROM deliveries WHERE ${scope} AND delivery_status IN ('unassigned','assigned','in_transit','issue'))
+      (SELECT id, created_at FROM deliveries WHERE ${scope} AND ${activeDeliveryStates})
       UNION ALL
       (SELECT id, created_at FROM deliveries WHERE ${scope} AND delivery_status IN ('delivered','failed','canceled') ORDER BY created_at DESC, id DESC LIMIT 100)
     ) listed ORDER BY listed.created_at DESC, listed.id DESC`, [...values, ...values]);
+  },
+  countActive: async ({ shopId, connection }) => {
+    const [row] = await query(connection, `SELECT COUNT(*) AS active_count FROM deliveries WHERE shopid = ? AND ${activeDeliveryStates}`, [shopId]);
+    return Number(row.active_count);
   },
   items: async ({ order, orderKind, connection }) => {
     const archived = orderKind === "archive";
@@ -114,7 +121,7 @@ const repository = {
       CASE WHEN r.id IS NULL THEN u.terminal_requested_at END AS terminalRequestedAt,
       r.label AS terminalLabel,
       (SELECT COUNT(*) FROM deliveries d WHERE d.shopid = u.shopid AND d.courier_id = u.id AND d.delivery_status IN ('assigned','in_transit','issue')) AS missionCount
-      FROM users u LEFT JOIN stripe_terminal_readers r ON r.shopid=u.shopid AND r.active_assigned_user_id=u.id
+      FROM users u LEFT JOIN stripe_terminal_readers r ON r.shopid=u.shopid AND r.active_assigned_user_id=u.id AND r.provider='stripe'
       WHERE u.shopid = ? AND u.access = 6 ORDER BY u.id`, [shopId]),
   listFinancialHolders: ({ shopId, connection }) => query(connection,
     `SELECT u.id,u.username,u.status,(u.access=6) AS currentCourier FROM users u WHERE u.shopid=? AND
@@ -165,13 +172,19 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
     assertDeliveryOwner(effectiveActor, current.delivery);
     return { ...current, actor: effectiveActor };
   };
-  const project = async (current, connection) => {
-    if (!closed(current.delivery)) current.order.items = await repo.items({ ...current, connection });
+  const project = async (current, connection, detail = false) => {
+    const staff = isDeliveryOperator(current.actor);
+    const staffDetail = detail && staff;
+    if (!closed(current.delivery) || staffDetail) current.order.items = await repo.items({ ...current, connection });
     if (current.delivery.delivery_status === "issue") {
       const issue = await repo.findIssue({ shopId: current.delivery.shopid, deliveryId: current.delivery.id, connection });
       current.delivery.issue_origin = issue && (issue.event_type === "correctTerminal" ? json(issue.result).issueOrigin.deliveryStatus : json(issue.previous_state).deliveryStatus);
     }
-    return toDeliveryView(current);
+    const view = toDeliveryView(current);
+    if (staff) view.distanceMeters = current.delivery.distance_meters;
+    if (staffDetail && current.orderKind === "active") view.activeOrderId = current.order.id;
+    if (staffDetail && current.orderKind === "archive") view.archivedOrderId = current.order.id;
+    return view;
   };
   const target = async (actor, courierId, connection) => {
     if (!Number.isSafeInteger(courierId) || courierId <= 0) throw invalid();
@@ -198,7 +211,7 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
       const { actor, delivery, order } = current;
       const operator = isDeliveryOperator(actor);
       if (name === "correctTerminal" && Number(actor.access) !== 0) throw forbidden();
-      if (["assign", "resolveIssue"].includes(name) && !operator) throw forbidden();
+      if (["assign", "resolveIssue", "cancel"].includes(name) && !operator) throw forbidden();
       if (["pickup", "deliver"].includes(name) && !isCourier(actor)) throw forbidden();
       const event = await repo.findEvent({ shopId: actor.shopId, idempotencyKey, connection });
       if (event) {
@@ -207,6 +220,7 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
       }
       if (delivery.version !== expectedVersion) throw conflict("DELIVERY_VERSION_CONFLICT", await project(current, connection));
       const view = toDeliveryView(current);
+      if (name === "cancel" && !view.allowedActions.includes("cancel")) throw conflict("DELIVERY_CANCELLATION_NOT_ALLOWED");
       if (name !== "correctTerminal" && (closed(delivery) || view.acceptanceStatus !== "accepted")) throw conflict();
       const previous = snapshot(delivery);
       let correction;
@@ -219,6 +233,10 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
         if (!["unassigned", "assigned"].includes(delivery.delivery_status)) throw conflict();
         delivery.courier_id = await target(actor, input.courierId, connection);
         delivery.delivery_status = "assigned";
+      } else if (name === "cancel") {
+        if (!reason) throw invalid();
+        if (repo.assertNoActiveTerminalPayment) await repo.assertNoActiveTerminalPayment({ connection, shopId: actor.shopId, orderId: delivery.origin_order_id });
+        delivery.delivery_status = "canceled";
       } else if (name === "pickup") {
         if (delivery.delivery_status !== "assigned") throw conflict();
         if (Number(view.preparationStatus) !== 3) throw conflict("DELIVERY_PREPARATION_NOT_FINISHED");
@@ -276,11 +294,11 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
     }
   };
   return {
-    assign: mutate("assign"), pickup: mutate("pickup"), reportIssue: mutate("reportIssue"), resolveIssue: mutate("resolveIssue"), deliver: mutate("deliver"), correctTerminal: mutate("correctTerminal"),
+    assign: mutate("assign"), cancel: mutate("cancel"), pickup: mutate("pickup"), reportIssue: mutate("reportIssue"), resolveIssue: mutate("resolveIssue"), deliver: mutate("deliver"), correctTerminal: mutate("correctTerminal"),
     get: async ({ actor, deliveryId }) => {
-      const view = await runInTransaction(async connection => project(await resolve(actor, deliveryId, connection), connection));
+      const view = await runInTransaction(async connection => project(await resolve(actor, deliveryId, connection), connection, true));
       if (!view.addressSnapshot) return view;
-      const display = await addressViews.hydrate({ shopId: actor.shopId, addressSnapshot: view.addressSnapshot });
+      const display = await addressViews.hydrate({ shopId: actor.shopId, addressSnapshot: normalizeDeliveryAddress(view.addressSnapshot) });
       return { ...view, addressSnapshot: display.addressSnapshot, addressDisplayStatus: display.displayStatus };
     },
     list: async ({ actor }) => {
@@ -293,6 +311,11 @@ const buildDeliveryDispatch = ({ repository: repo = repository, runInTransaction
       }
       return views;
     },
+    readActiveCount: ({ actor }) => runInTransaction(async connection => {
+      const current = await reload(actor, connection);
+      if (!isDeliveryOperator(current)) throw forbidden();
+      return { count: await repo.countActive({ shopId: current.shopId, connection }) };
+    }),
     couriers: ({ actor, financialHolders = false }) => runInTransaction(async connection => {
       const current = await reload(actor, connection);
       if (!isDeliveryOperator(current)) throw forbidden();

@@ -136,7 +136,7 @@ const buildSqlWalletRepository = ({ pool = require("../config/dbPool") } = {}) =
   },
   async readMember({ shopid, member_id }) {
     const [[row]] = await pool.query(`SELECT m.*,p.config,p.wallet_asset_version,s.shop_name FROM loyalty_members m
-      JOIN loyalty_programs p ON p.shopid=m.shopid JOIN shop s ON s.id=m.shopid WHERE m.shopid=? AND m.id=?`, [shopid, member_id]);
+      JOIN loyalty_programs p ON p.shopid=m.shopid JOIN shop s ON s.id=m.shopid WHERE m.shopid=? AND m.id=? AND m.card_state<>'pending'`, [shopid, member_id]);
     if (!row) throw unavailable(); return { shopId: row.shopid, shopName: row.shop_name, member: row, program: { ...(typeof row.config === "string" ? JSON.parse(row.config) : row.config), walletAssetVersion: row.wallet_asset_version } };
   },
   async register({ serial, deviceId, pushToken }) {

@@ -17,6 +17,7 @@ const {
   findLegacyReadIdentity,
 } = require("../modules/m_orders");
 const { trustedDeliveryStaff, isNewDelivery } = require("../modules/m_deliveryTracking");
+const { normalizeDeliveryAddress } = require("../services/deliveryAddressViews");
 
 const { custom, success, failed } = require("../helpers/response");
 const DomainError = require("../helpers/domainError");
@@ -100,6 +101,8 @@ const buildOrderCollectionDiscountFields = (order = {}, discount = {}) => {
   };
 };
 
+const { isMolliePayment, assertMollieOrderSettled } = require("../helpers/mollieOrderPayment");
+
 const hasPendingStripePayment = (order = {}) =>
   order.payment_provider === "stripe" &&
   order.payment_status === "requires_payment" &&
@@ -135,6 +138,7 @@ const buildPendingStripeArchiveSync = ({
   markStripeOrderPayAtCounter: commitPayAtCounter = markStripeOrderPayAtCounter,
   findOrderById = mFindOrderById,
 } = {}) => async (order) => {
+  assertMollieOrderSettled(order);
   if (!shouldCancelPendingStripePayment(order)) {
     if (order.payment_provider === "stripe" && order.payment_status !== "paid") {
       throw new Error("Commande Stripe annulee ou echouee non encaissable");
@@ -186,24 +190,36 @@ const withoutInternalCustomerProfile = row => {
   return result;
 };
 
+const isQrTableRead = req => req.sessionSubject === "service_point" && req.orderSource === "table_qr";
+const serializePublicOrder = row => {
+  const result = withoutInternalCustomerProfile(row);
+  delete result.client_order_token;
+  delete result.client_order_payload_hash;
+  return result;
+};
+
+const readOrders = async (req, res, servicePointId) => {
+  try {
+    const options = { omitNewDeliveries: !trustedDeliveryStaff(req) };
+    const tableQr = isQrTableRead(req);
+    if (tableQr && !req.servicePointId) return custom(res, 403, "Session table requise.");
+    const rows = tableQr
+      ? await mOrdersbyUserId(req.servicePointId, req.shopid, { ...options, tableQrOnly: true })
+      : servicePointId !== undefined
+        ? await mOrdersbyUserId(servicePointId, req.shopid, options)
+        : await mAllOrder(req.shopid, options);
+    return success(res, "Commandes récupérées.", null,
+      rows.map(req.sessionSubject === "service_point" ? serializePublicOrder : withoutInternalCustomerProfile));
+  } catch (error) {
+    return failed(res, "Erreur serveur.", error.message);
+  }
+};
+
 exports.allOrder = async (req, res) => {
-  mAllOrder(req.shopid, { omitNewDeliveries: !trustedDeliveryStaff(req) })
-    .then((response) => {
-      success(res, "Commandes récupérées.", null, response.map(withoutInternalCustomerProfile));
-    })
-    .catch((error) => {
-      failed(res, "Erreur serveur.", error.message);
-    });
+  return readOrders(req, res);
 };
 exports.ordersbyUserId = async (req, res) => {
-  const servicePointId = req.query.servicePointId || req.query.userId;
-  mOrdersbyUserId(servicePointId, req.shopid, { omitNewDeliveries: !trustedDeliveryStaff(req) })
-    .then((response) => {
-      success(res, "Commandes récupérées.", null, response.map(withoutInternalCustomerProfile));
-    })
-    .catch((error) => {
-      failed(res, "Erreur serveur.", error.message);
-    });
+  return readOrders(req, res, req.query.servicePointId || req.query.userId || null);
 };
 const buildPendingStripeOrderSync = ({
   getStripe: getStripeClient = getStripe,
@@ -243,11 +259,18 @@ const buildPendingStripeOrderSync = ({
 const buildDetailOrderController = ({ archived = false, findIdentity = findLegacyReadIdentity,
   readDetails = archived ? mDetailArchivedOrder : mDetailOrder,
   syncPendingStripeOrder = buildPendingStripeOrderSync(),
-  customerPhone = require('../modules/m_customerPhone').buildCustomerPhoneService() } = {}) => async (req, res) => {
+  customerPhone = require('../modules/m_customerPhone').buildCustomerPhoneService(),
+  readDelivery = require('../modules/m_deliveryOrders').resolveDeliveryOrder,
+  addressViews = require('../services/deliveryAddressViews').buildDeliveryAddressViews() } = {}) => async (req, res) => {
   const id = req.params.id;
   try {
     const identity = await findIdentity({ id, shopId: req.shopid, ...(archived && { archived: true }) });
     if (!identity) return custom(res, 404, "Commande introuvable.", null, null);
+    const tableQr = isQrTableRead(req);
+    if (tableQr && (!req.servicePointId || String(identity.shopid) !== String(req.shopid) ||
+        String(identity.service_point_id) !== String(req.servicePointId) || identity.order_source !== "table_qr")) {
+      return custom(res, 404, "Commande introuvable.");
+    }
     if (isNewDelivery(identity) && (!trustedDeliveryStaff(req) || (archived && String(identity.shopid) !== String(req.shopid)))) {
       return custom(res, 404, "Commande introuvable.", null, null);
     }
@@ -257,18 +280,46 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
       rows = await readDetails(id, req.shopid);
     }
     const account = req.currentUser;
+    const shopId = Number(req.shopid);
+    const sameShop = String(identity.shopid) === String(req.shopid) && rows.every(row => String(row.shopid) === String(req.shopid));
     const permissions = account && require('../helpers/staffPermissions').parseModulePermissions(account.module_permissions, account.access);
     const profileAllowed = req.sessionSubject === 'staff' && account && Number(account.status) === 1
       && String(account.id) === String(req.id) && String(account.shopid) === String(req.shopid)
       && [0, 1, 4, 5].includes(Number(account.access))
       && (Number(account.access) === 0 || (permissions || []).some(key => ['orders', 'cashregister'].includes(key)))
-      && String(identity.shopid) === String(req.shopid) && rows.every(row => String(row.shopid) === String(req.shopid));
+      && sameShop;
     const first = rows[0];
-    const clientProfile = profileAllowed && first.customer_profile_id
-      ? await customerPhone.getSummary({ shopId: Number(req.shopid), customerId: String(first.customer_profile_id) }) : null;
-    const response = rows.map(row => {
-      const result = withoutInternalCustomerProfile(row);
+    const readDestination = async () => {
+      if (!sameShop || !trustedDeliveryStaff(req) || first.delivery_id == null) return null;
+      const context = await readDelivery({ shopId, deliveryId: String(first.delivery_id) });
+      const dossier = context?.delivery;
+      if (!dossier) return null;
+      const { address_snapshot: stored, contact_snapshot: contact } = dossier;
+      const recipient = typeof contact === 'string' ? JSON.parse(contact) : contact;
+      const phone = typeof recipient?.phone === 'string' ? recipient.phone.trim() : '';
+      if (!stored) return { phone };
+      const source = normalizeDeliveryAddress(typeof stored === 'string' ? JSON.parse(stored) : stored);
+      const { addressSnapshot } = await addressViews.hydrate({ shopId, addressSnapshot: source });
+      const fields = ['street', 'postalCode', 'city', 'complement', 'apartment', 'building', 'floor', 'intercom', 'instructions'];
+      const destination = Object.fromEntries(fields.filter(key => typeof addressSnapshot?.[key] === 'string' && addressSnapshot[key].trim())
+        .map(key => [key, addressSnapshot[key]]));
+      if (addressSnapshot?.provider === 'google_places' && destination.street) destination.provider = 'google_places';
+      return { address: destination, phone };
+    };
+    const destinationRead = readDestination();
+    const phone = String(first.phone ?? '').trim();
+    const profileRead = async () => {
+      if (!profileAllowed) return null;
+      if (first.customer_profile_id) return customerPhone.getSummary({ shopId, customerId: String(first.customer_profile_id) });
+      const number = phone || (await destinationRead)?.phone;
+      return number ? customerPhone.findExisting({ shopId, phone: number }) : null;
+    };
+    const [clientProfile, destination] = await Promise.all([profileRead(), destinationRead]);
+    const response = rows.map((row, index) => {
+      const result = req.sessionSubject === "service_point" ? serializePublicOrder(row) : withoutInternalCustomerProfile(row);
       if (clientProfile) result.clientProfile = clientProfile;
+      if (index === 0 && destination?.address) result.deliveryAddress = destination.address;
+      if (index === 0 && !phone && destination?.phone) result.phone = destination.phone;
       return result;
     });
     return success(res, "Détail de la commande récupéré.", null, response);
@@ -514,6 +565,10 @@ exports.collectOrderPayment = async (req, res) => {
       return custom(res, 404, "Commande introuvable.", null, null);
     }
 
+    assertMollieOrderSettled(orders[0]);
+    if (isMolliePayment(orders[0])) {
+      throw new DomainError(409, "MOLLIE_PAYMENT_ALREADY_HANDLED", "Cette commande est gérée par son paiement Mollie.");
+    }
     deliveryOrder = orders[0].delivery_id != null || orders[0].fulfillment_type === "delivery";
     if (deliveryOrder) requireDeliveryStaff(req, true);
     const result = deliveryOrder ? await collectDeliveryOrderPayment({
@@ -587,7 +642,7 @@ const buildArchiveOrderController = ({
       if (error instanceof DomainError) return custom(res, error.status, error.message, null, { code: error.code });
       return failed(res, "Impossible d'archiver la commande payee sur le terminal.");
     }
-    if (error instanceof DomainError && error.code === "STRIPE_PAYMENT_NOT_SETTLED") {
+    if (error instanceof DomainError && ["STRIPE_PAYMENT_NOT_SETTLED", "MOLLIE_PAYMENT_NOT_SETTLED"].includes(error.code)) {
       return custom(res, error.status, error.message, null, { code: error.code });
     }
     if (String(error.message || "").includes("Moyen de paiement requis")) {
@@ -634,6 +689,7 @@ exports.orderByToken = async (req, res) => {
 };
 
 const { mGetStandaloneReportPayments, standalonePaymentSummary, standaloneReportEntries } = require('../modules/m_terminalReports');
+const { orderPaymentEntries } = require('../helpers/paymentMethod');
 
 exports.metrics = async (req, res) => {
 
@@ -653,7 +709,7 @@ exports.metrics = async (req, res) => {
   const allOrders = await mAllArchivedOrdersWithDetails(shopId, from, to);
   const standalone = await mGetStandaloneReportPayments({ shopId, from, to });
   const standaloneSummary = standalonePaymentSummary(standalone);
-  const receiptEntries = [...allOrders, ...standaloneReportEntries(standalone)];
+  const receiptEntries = [...allOrders.flatMap(orderPaymentEntries), ...standaloneReportEntries(standalone)];
   let metrics = {
     totalRevenue: Number(
       allOrders

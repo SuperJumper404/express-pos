@@ -817,7 +817,7 @@ test("cashregister authorization rejects staff without permission and allows per
 test("every cashier Terminal route binds authentication and cashregister authorization", () => {
   const paths = ["../src/controllers/c_stripe", "../src/controllers/c_orderEditing", "../src/routers/r_stripe"].map(require.resolve);
   const previous = paths.map((p) => require.cache[p]);
-  require.cache[paths[0]] = { exports: Object.fromEntries(["getConnectStatus", "createConnectOnboardingLink", "createQrTablePaymentIntent", "cancelQrTablePaymentIntent", "markQrTablePaymentAtCounter", "refundPaidOrder", "handleWebhook"].map((name) => [name, () => {}])) };
+  require.cache[paths[0]] = { exports: Object.fromEntries(["getConnectStatus", "createConnectOnboardingLink", "createQrTablePaymentIntent", "resumeQrTablePaymentIntent", "getStripeQrPaymentStatus", "cancelQrTablePaymentIntent", "markQrTablePaymentAtCounter", "refundPaidOrder", "handleWebhook"].map((name) => [name, () => {}])) };
   require.cache[paths[1]] = { exports: { replacementPayment: () => {} } };
   delete require.cache[paths[2]];
   try {
@@ -998,6 +998,12 @@ test("default controller wires reservation SQL to one transaction connection and
       rollback: async () => { inTransaction = false; },
       release: () => { assert(!inTransaction); calls.push({ released: true }); },
       query: async (sql, params) => [await execute(sql, params, true)],
+      execute: async (sql, params) => {
+        assert(inTransaction);
+        assert.match(sql, /SELECT active_payment_provider FROM shop.*FOR SHARE/);
+        assert.deepEqual(params, [7]);
+        return [[{ active_payment_provider: "stripe" }]];
+      },
     }),
   };
   const paths = ["../src/config/dbPool", "../src/config/stripe", "../src/helpers/withTransaction", "../src/controllers/c_stripeTerminal"].map(require.resolve);

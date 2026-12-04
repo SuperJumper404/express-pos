@@ -1,6 +1,8 @@
 const { custom, failed } = require("../helpers/response");
 const { isStaffAccess } = require("../helpers/staffAccess");
 const { buildStripeTerminalModule: buildTerminalStore } = require("../modules/m_stripeTerminal");
+const { ensurePaymentProvider } = require("../modules/m_paymentProvider");
+const requireActiveStripe = (shopId, store) => ensurePaymentProvider(shopId, "stripe", store.connection);
 const buildStripeTerminalModule = options => buildTerminalStore({ ...options, loyalty: require('../modules/m_loyalty').buildLoyalty() });
 const { buildStripeTerminalReaderService, TerminalReaderError } = require("../services/stripeTerminalReaders");
 const { buildStripeTerminalPaymentService, TerminalPaymentError } = require("../services/stripeTerminalPayments");
@@ -14,6 +16,7 @@ const getDefaultPaymentService = () => {
     const { withTransaction } = require("../helpers/withTransaction");
     const { getStripe } = require("../config/stripe");
     defaultPaymentService = buildStripeTerminalPaymentService({
+      requireActiveStripe,
       stripe: {
         get terminal() { return getStripe().terminal; },
         get paymentIntents() { return getStripe().paymentIntents; },
@@ -76,6 +79,7 @@ const getDefaultKioskPaymentService = () => {
     const checkout = require("../modules/m_checkout");
     const { buildOrderArchiveModule } = require("../modules/m_orders");
     defaultKioskPaymentService = buildStripeTerminalKioskPaymentService({
+      requireActiveStripe,
       stripe: {
         get terminal() { return getStripe().terminal; },
         get paymentIntents() { return getStripe().paymentIntents; },
@@ -199,4 +203,4 @@ const buildStripeTerminalController = ({ readerService, paymentService, kioskPay
   };
 };
 
-module.exports = { buildStripeTerminalController, getDefaultPaymentService, getDefaultKioskPaymentService, ...buildStripeTerminalController() };
+module.exports = { pickCheckoutPayload, buildStripeTerminalController, getDefaultPaymentService, getDefaultKioskPaymentService, ...buildStripeTerminalController() };

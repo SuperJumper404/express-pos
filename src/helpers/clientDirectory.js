@@ -136,7 +136,8 @@ function buildClientDirectory({ shopId, customers = [], identities = [], members
     if (canManageLoyalty) {
       const member = cards.get(row.customerId);
       row.loyalty = member ? { id: member.id, cardNumber: member.card_number || null, balance: Number(member.balance),
-        reserved: Number(member.reserved), available: Number(member.balance) - Number(member.reserved) } : null;
+        reserved: Number(member.reserved), available: Number(member.balance) - Number(member.reserved),
+        ...(member.card_state === 'pending' && { cardPending: true }) } : null;
     }
     row.orders.sort((a, b) => String(b.created || '').localeCompare(String(a.created || '')));
     delete row._names;
@@ -146,15 +147,17 @@ function buildClientDirectory({ shopId, customers = [], identities = [], members
   return { rows: result, contacts, metrics: { clientCount: result.length, ordersWithPhone: withPhone,
     ordersWithoutPhone: visibleArchives.length - withPhone, inactiveOver30Days: result.filter(row => row.lastVisitDays > 30).length,
     returnRate: result.length ? Math.round(result.filter(row => row.orderCount > 1).length / result.length * 100) : 0,
-    ...(canManageLoyalty ? { memberCount: result.filter(row => row.loyalty).length } : {}) } };
+    ...(canManageLoyalty ? { memberCount: result.filter(hasCard).length } : {}) } };
 }
+
+const hasCard = row => Boolean(row.loyalty && !row.loyalty.cardPending);
 
 const selectClientRows = (rows, { q = '', filter = 'all' } = {}) => {
   const needle = text(q).toLocaleLowerCase('fr');
   const phoneNeedle = clientPhoneKey(q);
   return rows.filter(row => {
-    if (filter === 'members' && !row.loyalty) return false;
-    if (filter === 'nonmembers' && row.loyalty) return false;
+    if (filter === 'members' && !hasCard(row)) return false;
+    if (filter === 'nonmembers' && hasCard(row)) return false;
     if (filter === 'unmatched' && !['ambiguous', 'unmatched'].includes(row.reconciliation.status)) return false;
     if (filter === 'inactive' && !(row.lastVisitDays > 30)) return false;
     return !needle || [row.name, row.phone, row.email, ...row.aliases, row.loyalty?.id, row.loyalty?.cardNumber]
@@ -172,7 +175,7 @@ const clientDirectoryCsv = rows => {
   };
   return [headers, ...rows.map(row => [row.name, row.phone, row.email, row.aliases.join(', '), row.orderCount,
     row.totalSpent.toFixed(2), row.averageSpent.toFixed(2), row.firstOrderAt || '', row.lastVisitLabel,
-    ...(loyalty ? [row.loyalty?.cardNumber || row.loyalty?.id || '', row.loyalty?.balance ?? '', row.loyalty?.reserved ?? '', row.loyalty?.available ?? ''] : [])])]
+    ...(loyalty ? [hasCard(row) ? row.loyalty.cardNumber || row.loyalty.id : '', row.loyalty?.balance ?? '', row.loyalty?.reserved ?? '', row.loyalty?.available ?? ''] : [])])]
     .map(line => line.map(cell).join(';')).join('\r\n');
 };
 module.exports = { buildClientDirectory, selectClientRows, clientDirectoryCsv, clientPhoneKey };

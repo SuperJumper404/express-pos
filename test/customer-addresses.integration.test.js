@@ -28,20 +28,21 @@ test("customer SQL services, staff HTTP and legacy isolation", async t => {
     let first;
     await t.test("monotone labels, one default pointer, concurrent changes and oldest fallback", async () => {
       first = await service.saveAddress(input({ makeDefault: true }));
-      const second = await service.saveAddress(input());
-      const third = await service.saveAddress(input());
+      assert.equal((await service.saveAddress(input())).id, first.id);
+      const second = await service.saveAddress(input({ complement: "Porte C" }));
+      const third = await service.saveAddress(input({ complement: "Porte D" }));
       assert.deepEqual([first.label, second.label, third.label], ["Adresse 1", "Adresse 2", "Adresse 3"]);
       await service.deleteAddress({ shopId: 7, customerId: "51", addressId: second.id });
-      const fourth = await service.saveAddress(input());
+      const fourth = await service.saveAddress(input({ complement: "Porte E" }));
       assert.equal(fourth.label, "Adresse 4");
-      await Promise.all([third, fourth].map(address => service.saveAddress(input({ addressId: address.id, makeDefault: true }))));
+      await Promise.all([third, fourth].map(address => service.saveAddress({ shopId: 7, customerId: "51", addressId: address.id, makeDefault: true })));
       let addresses = await service.listAddresses({ shopId: 7, customerId: "51" });
       assert.equal(addresses.filter(address => address.isDefault).length, 1);
       assert.deepEqual(addresses.map(address => address.label), ["Adresse 1", "Adresse 3", "Adresse 4"]);
       await service.deleteAddress({ shopId: 7, customerId: "51", addressId: addresses.find(address => address.isDefault).id });
       addresses = await service.listAddresses({ shopId: 7, customerId: "51" });
       assert.equal(addresses.find(address => address.isDefault).id, first.id);
-      const parallel = await Promise.all([service.saveAddress(input()), service.saveAddress(input())]);
+      const parallel = await Promise.all(["Porte F", "Porte G"].map(complement => service.saveAddress(input({ complement }))));
       assert.deepEqual(parallel.map(address => address.label).sort(), ["Adresse 5", "Adresse 6"]);
     });
     await t.test("ownership checks and SQL composite relations reject cross-shop/customer access", async () => {

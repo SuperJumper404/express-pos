@@ -4,6 +4,7 @@ const { buildCashClosureSnapshot } = require("../helpers/cashClosure");
 const { buildCourierCashSummary, cashPostingTime } = require("./m_courierCash");
 const { mGetStandaloneReportPayments } = require('./m_terminalReports');
 const { validateCashDeclaration, buildCashReconciliation } = require('../helpers/cashReconciliation');
+const { openCashSplitSql } = require('../helpers/terminalOrderPayment');
 
 const queryResult = async (sql, params = [], connection = pool) => {
   const [result] = await connection.query(sql, params);
@@ -112,9 +113,11 @@ const getArchivedOrdersForPeriod = ({ shopId, openedAt, closedAt, connection = p
   params.push(closedAt);
 
   return queryResult(
-    `SELECT archives.*, CAST(archives.delivery_id AS CHAR) AS delivery_id,
+    `SELECT archives.*, settlements.payment_parts, CAST(archives.delivery_id AS CHAR) AS delivery_id,
             DATE_FORMAT(archives.archived_at, '%Y-%m-%d %H:%i:%s.%f') AS archived_at
      FROM archives
+     LEFT JOIN cash_register_settlements settlements
+       ON settlements.id = archives.cash_register_settlement_id AND settlements.shopid = archives.shopid
      WHERE archives.shopid = ?
        ${dateClause}
      ORDER BY archives.archived_at ASC`,
@@ -186,6 +189,13 @@ const mCloseCurrentCashClosure = ({ shopId, userId, declaration, expectedLastClo
     const previous = await getLastClosureForUpdate(shopId, connection);
     if (expectedLastClosureId !== undefined && String(expectedLastClosureId || '') !== String(previous ? previous.id : '')) {
       const error = new Error('La caisse a déjà été clôturée. Actualisez le rapport avant de recommencer.');
+      error.statusCode = 409;
+      throw error;
+    }
+    const openSplits = await queryResult(`SELECT o.id FROM orders o
+      WHERE o.shopid = ? AND ${openCashSplitSql("o")} LIMIT 1`, [shopId], connection);
+    if (openSplits.length) {
+      const error = new Error("Terminez les paiements en plusieurs parts avant de clôturer la caisse.");
       error.statusCode = 409;
       throw error;
     }

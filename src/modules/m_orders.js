@@ -12,10 +12,12 @@ const { parseMoney } = require("../helpers/money");
 const { withTransaction } = require("../helpers/withTransaction");
 const { buildStripeTerminalModule } = require("./m_stripeTerminal");
 const DomainError = require("../helpers/domainError");
+const { assertMollieOrderSettled } = require("../helpers/mollieOrderPayment");
 const deliveryOrders = require("./m_deliveryOrders");
 const { toCents, assertCents } = require("../helpers/deliveryMoney");
 const { recordRegisterSettlement } = require("./m_deliveryRegisterPayments");
-const { assertNoActiveTerminalPayment, assertTerminalOrderCanBeDiscarded } = require("../helpers/terminalOrderPayment");
+const { assertNoActiveTerminalPayment, assertTerminalOrderCanBeDiscarded, openCashSplitSql } = require("../helpers/terminalOrderPayment");
+const { linkQrCheckoutArchive } = require("./m_qrCheckoutRecovery");
 
 const queryResult = async (connection, sql, params = []) => {
   const [result] = await (connection || pool).query(sql, params);
@@ -31,6 +33,7 @@ const assertNoPendingDeliveryTerminal = async ({ orderId, shopId, connection }) 
 
 const archiveSqlRepository = {
   assertNoActiveTerminalPayment,
+  linkQrCheckoutArchive,
   findTerminalAllocationForArchive: ({ shopId, orderId, paymentId, connection }) => (
     buildStripeTerminalModule({ connection }).findOrderAllocation({ shopId, orderId, paymentId })
   ),
@@ -57,6 +60,12 @@ const archiveSqlRepository = {
     "INSERT INTO archives SET ?",
     [archive],
   ),
+  linkMollieAllocationToArchive: ({ shopId, orderId, paymentId, archiveId, connection }) => queryResult(connection,
+    "UPDATE stripe_terminal_payment_orders SET mollie_archive_id=? WHERE shopid=? AND order_id=? AND terminal_payment_id=?",
+    [archiveId, shopId, orderId, paymentId]),
+  linkMollieQrToArchive: ({ shopId, orderId, archiveId, connection }) => queryResult(connection,
+    "UPDATE mollie_qr_attempts SET archive_id=? WHERE shop_id=? AND order_id=? AND state='paid'",
+    [archiveId, shopId, orderId]),
   linkTerminalAttachmentsToArchive: ({ shopId, orderId, archiveId, connection }) => queryResult(connection,
     "UPDATE stripe_terminal_payment_attachments SET archive_id = ? WHERE shopid = ? AND order_id = ? AND archive_id IS NULL",
     [archiveId, shopId, orderId]),
@@ -65,6 +74,11 @@ const archiveSqlRepository = {
     "SELECT * FROM archives WHERE id = ? LIMIT 1",
     [archiveId],
   ).then((rows) => rows[0] || null),
+  findArchiveDetailsByArchiveId: ({ archiveId, connection }) => queryResult(
+    connection,
+    "SELECT * FROM archivesdetail WHERE orderid = ? ORDER BY id",
+    [archiveId],
+  ),
   findOrderDetails: ({ orderId, connection }) => queryResult(
     connection,
     "SELECT * FROM orderdetail WHERE orderid = ? ORDER BY id FOR UPDATE",
@@ -444,6 +458,7 @@ const buildOrderArchiveModule = ({
     shopId,
     discount = {},
     settlementId,
+    allowCashRegisterSplit = false,
     operatorId,
     lockedOrder,
   }, callMode) => {
@@ -465,22 +480,23 @@ const buildOrderArchiveModule = ({
       connection,
     });
     if (!order) throw new Error("Commande introuvable");
+    assertMollieOrderSettled(order);
 
     if (order.delivery_id == null && repository.assertNoActiveTerminalPayment) {
-      await repository.assertNoActiveTerminalPayment({ connection, shopId: order.shopid, orderId: order.id });
+      await repository.assertNoActiveTerminalPayment({ connection, shopId: order.shopid, orderId: order.id, ...(allowCashRegisterSplit && { allowSplit: true }) });
     }
 
     let deliveryContext;
     if (order.delivery_id != null) {
+      if (discount.hiddenFromHistory) {
+        throw new DomainError(409, "DELIVERY_ARCHIVE_NOT_ALLOWED", "Annulez la livraison depuis le menu Livraison.");
+      }
       deliveryContext = await deliveryOrders.resolveDeliveryOrder({ shopId: order.shopid, deliveryId: order.delivery_id, connection, forUpdate: true });
       if (order.payment_status === "unpaid" && deliveryContext.delivery.delivery_status === "issue") {
         throw new DomainError(409, "DELIVERY_TRANSITION_INVALID", "Resolve the delivery issue before manual settlement");
       }
       if (Number(order.status) !== 3) {
         throw new DomainError(409, "DELIVERY_PREPARATION_NOT_FINISHED", "Delivery preparation must be finished before archive");
-      }
-      if (discount.hiddenFromHistory) {
-        throw new DomainError(409, "DELIVERY_ARCHIVE_NOT_ALLOWED", "Delivery cancellation requires its explicit workflow");
       }
       assertDeliverySettlementDiscount(order, discount);
       buildCashRegisterArchiveFields({ order, paymentMethod });
@@ -571,10 +587,24 @@ const buildOrderArchiveModule = ({
     if (loyalty) {
       if (hiddenFromHistory) await loyalty.release({ connection, shopId: Number(order.shopid), orderId: order.id });
       else if (archive.payment_status === 'paid') await loyalty.settlePaidOrder({ connection,
-        shopId: Number(order.shopid), orderId: order.id, paymentKey: `counter:${order.id}`, paidCents: cents(archive.subtotal) });
+        shopId: Number(order.shopid), orderId: order.id, paymentKey: `counter:${order.id}`, paidCents: cents(archive.subtotal),
+        allowUnissued: order.payment_status !== 'paid' });
     }
     const archiveResult = await repository.insertArchive({ archive, connection });
     const archiveOrderId = archiveResult.insertId;
+    if (order.order_source === "table_qr" && repository.linkQrCheckoutArchive) {
+      await repository.linkQrCheckoutArchive({ shopId: order.shopid, orderId: order.id, archiveId: archiveOrderId, connection });
+    }
+    if (order.payment_provider === "mollie") {
+      const linked = await repository.linkMollieQrToArchive({ shopId: order.shopid, orderId: order.id,
+        archiveId: archiveOrderId, connection });
+      if (linked.affectedRows !== 1) throw new Error("Missing Mollie QR payment");
+    }
+    if (order.payment_provider === "mollie_terminal" && order.stripe_terminal_payment_id != null) {
+      const linked = await repository.linkMollieAllocationToArchive({ shopId: order.shopid, orderId: order.id,
+        paymentId: order.stripe_terminal_payment_id, archiveId: archiveOrderId, connection });
+      if (linked.affectedRows !== 1) throw new Error("Missing Mollie terminal allocation");
+    }
     if (repository.linkTerminalAttachmentsToArchive) {
       await repository.linkTerminalAttachmentsToArchive({ shopId: order.shopid, orderId: order.id, archiveId: archiveOrderId, connection });
     }
@@ -716,12 +746,19 @@ module.exports = {
                 CAST(orders.customer_account_id AS CHAR) AS customer_account_id,
                 service_points.name AS service_point_name,
                 stock_reservations.stock_reservation_status,
+                ${openCashSplitSql("orders")} AS has_cash_split,
+                pending_terminal.id AS pending_terminal_payment_id, pending_terminal.provider AS terminal_provider,
                 CASE WHEN orders.payment_status = 'paid'
-                  AND orders.payment_provider = 'stripe_terminal'
+                  AND (orders.payment_provider = 'stripe_terminal' OR orders.payment_provider = 'mollie_terminal')
                   AND terminal_payment.status = 'succeeded'
                 THEN terminal_allocation.amount_cents ELSE NULL END AS stripe_terminal_amount_cents,
+                terminal_payment.mollie_payment_id AS provider_payment_id, terminal_payment.mollie_terminal_id AS provider_terminal_id,
                 terminal_payment.reader_label AS terminal_reader_label
          FROM orders
+         LEFT JOIN stripe_terminal_payments pending_terminal ON pending_terminal.shopid=orders.shopid
+           AND pending_terminal.id=(SELECT active.id FROM stripe_terminal_payment_orders a
+             JOIN stripe_terminal_payments active ON active.id=a.terminal_payment_id AND active.shopid=a.shopid
+             WHERE a.shopid=orders.shopid AND a.order_id=orders.id AND active.status IN ('creating','processing') LIMIT 1)
          LEFT JOIN service_points ON service_points.id = orders.service_point_id
          LEFT JOIN stripe_terminal_payment_orders terminal_allocation
            ON terminal_allocation.order_id = orders.id
@@ -765,19 +802,20 @@ module.exports = {
       });
     });
   },
-  mOrdersbyUserId: (servicePointId, shopid, { omitNewDeliveries = false } = {}) => {
+  mOrdersbyUserId: (servicePointId, shopid, { omitNewDeliveries = false, tableQrOnly = false } = {}) => {
     return new Promise((resolve, reject) => {
       const query = `SELECT orders.*, users.username
         FROM orders
         LEFT JOIN users ON orders.customerID = users.id
         WHERE orders.shopid = ?
           ${omitNewDeliveries ? "AND orders.delivery_id IS NULL AND COALESCE(orders.fulfillment_type,'') <> 'delivery'" : ""}
-          AND (
+          ${tableQrOnly ? "AND orders.service_point_id = ? AND orders.order_source = 'table_qr' AND orders.status <> 0" : `AND (
             orders.service_point_id = ?
             OR (orders.service_point_id IS NULL AND orders.customerID = ?)
-          )
+          )`}
         ORDER BY orders.created DESC`;
-      conn.query(query, [shopid, servicePointId, servicePointId], (err, result) => {
+      const parameters = tableQrOnly ? [shopid, servicePointId] : [shopid, servicePointId, servicePointId];
+      conn.query(query, parameters, (err, result) => {
         if (!err) {
           resolve(result);
         } else {
@@ -1340,9 +1378,12 @@ module.exports = {
       // Étape 1 : Récupérer les commandes archivées dans la plage de dates
       const query1 = `
       SELECT archives.*, CAST(archives.delivery_id AS CHAR) AS delivery_id,
-        CAST(archives.customer_account_id AS CHAR) AS customer_account_id, service_points.name AS service_point_name
+        CAST(archives.customer_account_id AS CHAR) AS customer_account_id, service_points.name AS service_point_name,
+        settlements.payment_parts
       FROM archives 
       LEFT JOIN service_points ON service_points.id = archives.service_point_id
+      LEFT JOIN cash_register_settlements settlements
+        ON settlements.id = archives.cash_register_settlement_id AND settlements.shopid = archives.shopid
       WHERE archives.shopid = ? 
         AND DATE(archives.created) BETWEEN ? AND ? 
         AND COALESCE(archives.hidden_from_history, 0) = 0
@@ -1402,16 +1443,22 @@ const buildAllArchivedOrdersQuery = (shopid, { omitNewDeliveries = false } = {})
   sql: `SELECT archives.*, CAST(archives.delivery_id AS CHAR) AS delivery_id,
                 CAST(archives.customer_account_id AS CHAR) AS customer_account_id,
                 service_points.name AS service_point_name,
-                CASE WHEN archives.payment_provider = 'stripe_terminal'
+                CASE WHEN archives.payment_provider IN ('stripe_terminal','mollie_terminal')
                   AND terminal_payment.status = 'succeeded'
                 THEN ROUND(archives.subtotal * 100) ELSE NULL END AS stripe_terminal_amount_cents,
                 CASE WHEN archives.payment_provider = 'stripe_terminal'
                   AND terminal_payment.status = 'succeeded'
                 THEN terminal_payment.stripe_charge_id ELSE NULL END AS stripe_terminal_charge_id
-                ,CASE WHEN archives.payment_provider = 'stripe_terminal'
+                ,CASE WHEN archives.payment_provider IN ('stripe_terminal','mollie_terminal')
                   AND terminal_payment.status = 'succeeded'
                 THEN terminal_payment.card_receipt_details ELSE NULL END AS stripe_terminal_card_receipt_details,
+                terminal_payment.mollie_payment_id AS provider_payment_id, terminal_payment.mollie_terminal_id AS provider_terminal_id,
                 terminal_payment.reader_label AS terminal_reader_label,
+                COALESCE(
+                  (SELECT original.order_id FROM stripe_terminal_payment_orders original WHERE original.shopid=archives.shopid
+                     AND original.mollie_archive_id=archives.id),
+                  (SELECT qr.order_id FROM mollie_qr_attempts qr WHERE qr.shop_id=archives.shopid AND qr.archive_id=archives.id)
+                ) AS payment_order_id,
                 settlements.table_reference AS settlement_table_reference,
                 settlements.total_amount AS settlement_total_amount,
                 settlements.payment_method AS settlement_payment_method,
@@ -1436,7 +1483,7 @@ const legacyAllArchivedOrders = module.exports.mAllArchivedOrders;
 const legacyAllOrders = module.exports.mAllOrder;
 // Preflight reads contain no address/details and never use a caller-less shop fallback.
 module.exports.findLegacyReadIdentity = async ({ id, shopId, archived = false }) => {
-  const rows = await queryResult(null, `SELECT shopid,CAST(delivery_id AS CHAR) delivery_id,fulfillment_type
+  const rows = await queryResult(null, `SELECT shopid, service_point_id, order_source, CAST(delivery_id AS CHAR) delivery_id,fulfillment_type
     FROM ${archived ? "archives" : "orders"} WHERE id=?${archived ? "" : " AND shopid=?"} LIMIT 1`, archived ? [id] : [id, shopId]);
   return rows[0] || null;
 };

@@ -7,7 +7,7 @@ const pool = require("../config/dbPool");
 
 const readAssignedTerminal = async ({ shopId, userId }) => {
   const [rows] = await pool.query(`SELECT u.terminal_requested_at, r.id AS reader_id, r.label
-    FROM users u LEFT JOIN stripe_terminal_readers r ON r.shopid=u.shopid AND r.active_assigned_user_id=u.id
+    FROM users u LEFT JOIN stripe_terminal_readers r ON r.shopid=u.shopid AND r.active_assigned_user_id=u.id AND r.provider='stripe'
     WHERE u.shopid=? AND u.id=? AND u.access=6 AND u.status=1`, [shopId, userId]);
   if (!rows[0]) throw forbidden();
   return { assigned: rows[0].reader_id != null, label: rows[0].label || null, requestedAt: rows[0].terminal_requested_at || null };
@@ -16,7 +16,7 @@ const readAssignedTerminal = async ({ shopId, userId }) => {
 const requestAssignedTerminal = async ({ shopId, userId }) => {
   await pool.query(`UPDATE users u SET terminal_requested_at=COALESCE(terminal_requested_at,UTC_TIMESTAMP())
     WHERE u.shopid=? AND u.id=? AND u.access=6 AND u.status=1 AND NOT EXISTS (
-      SELECT 1 FROM stripe_terminal_readers r WHERE r.shopid=u.shopid AND r.active_assigned_user_id=u.id
+      SELECT 1 FROM stripe_terminal_readers r WHERE r.shopid=u.shopid AND r.active_assigned_user_id=u.id AND r.provider='stripe'
     )`, [shopId, userId]);
   return readAssignedTerminal({ shopId, userId });
 };

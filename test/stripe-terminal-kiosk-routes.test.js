@@ -97,6 +97,8 @@ const invoke = async (handler, overrides = {}) => {
     "getConnectStatus",
     "createConnectOnboardingLink",
     "createQrTablePaymentIntent",
+    "resumeQrTablePaymentIntent",
+    "getStripeQrPaymentStatus",
     "cancelQrTablePaymentIntent",
     "markQrTablePaymentAtCounter",
     "refundPaidOrder",

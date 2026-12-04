@@ -1,6 +1,7 @@
 const { standalonePaymentDto } = require("../helpers/standaloneTerminalPayment");
 const { toCents } = require("../helpers/deliveryMoney");
 const { resolveTerminalCardTicket } = require("../helpers/stripeTerminalCardTicket");
+const { excludeCashSplit } = require("./m_terminalReports");
 
 const ERRORS = {
   TERMINAL_INVALID_INPUT: [422, "Parametres de l'historique invalides."],
@@ -65,13 +66,19 @@ const historyPaymentProjection = `SELECT p.*, cashier.username AS cashier_name, 
 const archiveProjection = `SELECT a.*, CAST(a.delivery_id AS CHAR) AS delivery_id,
   CAST(a.customer_account_id AS CHAR) AS customer_account_id, sp.name AS service_point_name,
   sp.name AS username,
-  CASE WHEN a.payment_provider = 'stripe_terminal' AND terminal_payment.status = 'succeeded'
+  CASE WHEN a.payment_provider IN ('stripe_terminal','mollie_terminal') AND terminal_payment.status = 'succeeded'
     THEN ROUND(a.subtotal * 100) ELSE NULL END AS stripe_terminal_amount_cents,
-  CASE WHEN a.payment_provider = 'stripe_terminal' AND terminal_payment.status = 'succeeded'
+  CASE WHEN a.payment_provider IN ('stripe_terminal','mollie_terminal') AND terminal_payment.status = 'succeeded'
     THEN terminal_payment.stripe_charge_id ELSE NULL END AS stripe_terminal_charge_id,
-  CASE WHEN a.payment_provider = 'stripe_terminal' AND terminal_payment.status = 'succeeded'
+  CASE WHEN a.payment_provider IN ('stripe_terminal','mollie_terminal') AND terminal_payment.status = 'succeeded'
     THEN terminal_payment.card_receipt_details ELSE NULL END AS stripe_terminal_card_receipt_details,
-  terminal_payment.reader_label AS terminal_reader_label
+  terminal_payment.mollie_payment_id AS provider_payment_id, terminal_payment.mollie_terminal_id AS provider_terminal_id,
+  terminal_payment.reader_label AS terminal_reader_label,
+  COALESCE(
+    (SELECT original.order_id FROM stripe_terminal_payment_orders original WHERE original.shopid=a.shopid
+       AND original.mollie_archive_id=a.id),
+    (SELECT attempt.order_id FROM mollie_qr_attempts attempt WHERE attempt.shop_id=a.shopid AND attempt.archive_id=a.id)
+  ) AS payment_order_id
   FROM archives a ${archiveJoins}
   LEFT JOIN stripe_terminal_payments terminal_payment ON terminal_payment.id = a.stripe_terminal_payment_id
     AND terminal_payment.shopid = a.shopid`;
@@ -187,7 +194,8 @@ const buildTerminalPaymentHistoryModule = ({ connection, withTransaction, delive
       SELECT p.id, ${historyText("'terminal_payment'")}, COALESCE(p.confirmed_at, p.created_at), ${historyText("CONCAT('TPE #', p.id)")},
       NULL, NULL, ${historyText("cashier.username")}, NULL, p.amount_cents / 100,
       ${historyText("p.status")}, ${historyText("p.status")}
-      FROM stripe_terminal_payments p ${paymentDisplayJoins} WHERE p.shopid = ? AND p.payment_kind = 'standalone' ${paymentSearch}
+      FROM stripe_terminal_payments p ${paymentDisplayJoins}
+      WHERE p.shopid = ? AND p.payment_kind = 'standalone' AND ${excludeCashSplit} ${paymentSearch}
       UNION ALL
       SELECT s.id, ${historyText("'settlement'")}, s.created_at, ${historyText("CONCAT('Encaissement table ', s.table_reference)")},
       ${historyText("s.table_reference")}, NULL, NULL, NULL, s.total_amount, ${historyText("'paid'")}, ${historyText("'3'")}
@@ -216,7 +224,7 @@ const buildTerminalPaymentHistoryModule = ({ connection, withTransaction, delive
         originalorderID: resolved.delivery.origin_order_id, payment_order_id: resolved.delivery.origin_order_id,
         delivery_status: deliveryStatus, financials, ...financials };
     }));
-    const payments = paymentIds.length ? await query(`${historyPaymentProjection} WHERE p.shopid = ? AND p.payment_kind = 'standalone'
+    const payments = paymentIds.length ? await query(`${historyPaymentProjection} WHERE p.shopid = ? AND p.payment_kind = 'standalone' AND ${excludeCashSplit}
       AND p.id IN (${paymentIds.map(() => "?").join(", ")})`, [shopId, ...paymentIds]) : [];
     const settlements = settlementIds.length ? await query(`SELECT s.* FROM cash_register_settlements s
       WHERE s.shopid = ? AND s.id IN (${settlementIds.map(() => "?").join(", ")})`, [shopId, ...settlementIds]) : [];

@@ -16,6 +16,8 @@ const origin = process.env.CUSTOMER_ALLOWED_ORIGINS;
 test("Task12 actual checkout routes, customer sessions and disposable SQL", async t => {
   await withDeliveryDatabase(async db => {
     await db.seedScenario();
+    await db.pool.query("UPDATE users SET module_permissions=? WHERE shopid=7 AND id=10",
+      [JSON.stringify(["orders", "cashregister", "delivery", "history"])]);
     require.cache[require.resolve("../src/config/dbPool")] = { exports: db.pool };
     require.cache[require.resolve("../src/config/db")] = { exports: db.pool.pool };
     if (Number(process.versions.node.split(".")[0]) < 22) require.cache[require.resolve("nanoid")] = { exports: await import("nanoid") };
@@ -49,7 +51,7 @@ test("Task12 actual checkout routes, customer sessions and disposable SQL", asyn
         address_resolution_token: addressToken, delivery_quote_token: quote.quoteToken,
         delivery_confirmation_secret: "d".repeat(64), items: [{ product_id: 21, quantity: 1, selected_product_step_choice_ids: [] }], ...extra };
     };
-    const readOrder = async id => (await db.readRows("SELECT *, CAST(customer_account_id AS CHAR) AS customer_account_id,CAST(delivery_id AS CHAR) AS delivery_id FROM orders WHERE id=?", [id]))[0];
+    const readOrder = async id => (await db.readRows("SELECT *, CAST(customer_account_id AS CHAR) AS customer_account_id,CAST(customer_profile_id AS CHAR) AS customer_profile_id,CAST(delivery_id AS CHAR) AS delivery_id FROM orders WHERE id=?", [id]))[0];
     await withProviderHttp(async boundary => {
       boundary.setResponse((req, res) => res.end(JSON.stringify(req.path.startsWith("/v3.1") ?
         { Messages: [{ Status: "success", To: [{ MessageUUID: "fixture" }] }] } : { messages: [{ id: "fixture" }] })));
@@ -89,10 +91,10 @@ test("Task12 actual checkout routes, customer sessions and disposable SQL", asyn
           await withHttp(app, async request => {
             const headers = (bearer, who) => ({ Authorization: `Bearer ${bearer}`, ...(who ? { Cookie: who.cookie, Origin: origin, "X-CSRF-Token": who.csrf } : {}) });
             const post = (body, bearer = staff, who, path = "/api/orders/checkout") => request(path, { method: "POST", body, headers: headers(bearer, who) });
-            const login = async (channel, shopId = 7) => {
+            const login = async (channel, shopId = 7, phone = "+33612345678") => {
               const binding = "task12-browser-binding-32-bytes-fixture";
               const started = await request("/api/customer-auth/challenges", { method: "POST", headers: { Origin: origin }, body: {
-                shopId, channel, destination: channel === "email" ? `guest-${++serial}@example.test` : "+33612345678", browserBinding: binding,
+                shopId, channel, destination: channel === "email" ? `guest-${++serial}@example.test` : phone, browserBinding: binding,
               } });
               assert.equal(started.status, 200);
               const result = await request("/api/customer-auth/verify", { method: "POST", headers: { Origin: origin }, body: {
@@ -126,6 +128,61 @@ test("Task12 actual checkout routes, customer sessions and disposable SQL", asyn
             const email = await login("email");
             assert.equal(email.id, "9007199254740993");
             const whatsapp = await login("whatsapp");
+            await t.test("guest delivery, click and collect and verified phone login share one customer profile", async () => {
+              const phone = "+33623456789";
+              const firstAddress = { ...snapshot, street: "5 rue Test" };
+              const created = await post({ name: "Client manuel", phone: "06 23 45 67 89",
+                addressResolutionToken: signAddressResolution({ shopId: 7, addressSnapshot: firstAddress }) }, staff, null, "/api/clients");
+              assert.equal(created.status, 200);
+              assert.equal(created.data.data.created, true);
+              const repeated = await post({ name: "Client manuel", phone }, staff, null, "/api/clients");
+              assert.deepEqual(repeated.data.data, { id: created.data.data.id, created: false });
+              assert.equal((await post({ name: "Client", phone }, web, null, "/api/clients")).status, 403);
+              const pos = await post(await attempt({ phone: "06 23 45 67 89" }));
+              const site = await post(await attempt({ phone: "+33623456789" }), web);
+              assert.equal(pos.status, 201);
+              assert.equal(site.status, 201);
+              const profileId = (await readOrder(pos.data.data.orderId)).customer_profile_id;
+              assert.equal(profileId, created.data.data.id);
+              assert.equal((await readOrder(site.data.data.orderId)).customer_profile_id, profileId);
+              assert.equal(site.data.data.customer_profile_id, undefined);
+              const pickup = await post(await attempt({ phone: "0623456789", fulfillment_type: "takeaway",
+                address_resolution_token: undefined, delivery_quote_token: undefined, delivery_confirmation_secret: undefined,
+                service_point_id: 71 }), web);
+              assert.equal(pickup.status, 201);
+              assert.equal((await readOrder(pickup.data.data.orderId)).customer_profile_id, profileId);
+              const who = await login("whatsapp", 7, "+33623456789");
+              assert.equal(who.id, profileId);
+              assert.equal((await request("/api/customer/profile?shopId=7", { headers: { Origin: origin } })).status, 401);
+              const authenticated = { Cookie: who.cookie, Origin: origin };
+              const profile = await request("/api/customer/profile?shopId=7", { headers: authenticated });
+              assert.equal(profile.status, 200);
+              assert.equal(profile.headers["cache-control"], "no-store");
+              assert.equal(profile.data.data.id, profileId);
+              assert.equal(profile.data.data.contactPhone, "+33623456789");
+              assert.equal((await request("/api/customer/profile?shopId=7&customerId=51", { headers: authenticated })).status, 400);
+              assert.equal((await request("/api/customer/profile?shopId=8", { headers: authenticated })).status, 401);
+              const addressPath = `/api/clients/${profileId}/addresses`;
+              // Simulate a pre-upgrade order whose address exists only in delivery snapshots.
+              const saved = await db.readRows("SELECT COUNT(*) count FROM customer_addresses WHERE shopid=7 AND customer_id=? AND last_used_at IS NOT NULL", [profileId]);
+              assert.equal(Number(saved[0].count), 1);
+              await db.pool.query("DELETE FROM customer_addresses WHERE shopid=7 AND customer_id=? AND last_used_at IS NOT NULL", [profileId]);
+              const book = await request(addressPath, { headers: headers(staff) });
+              assert.equal(book.status, 200);
+              assert.deepEqual(book.data.data.map(row => row.addressSnapshot.street), [snapshot.street, firstAddress.street]);
+              assert.ok(book.data.data[0].lastUsedAt);
+              assert.equal(book.data.data[1].lastUsedAt, null);
+              assert.equal((await request(addressPath, { headers: headers(web) })).status, 403);
+              assert.deepEqual((await request("/api/customer/addresses?shopId=7", { headers: authenticated })).data.data, []);
+              const privateId = book.data.data[0].id;
+              assert.equal((await request(`/api/customer/addresses/${privateId}?shopId=7`, {
+                method: "PATCH", headers: headers(web, who), body: { makeDefault: true },
+              })).status, 404);
+              const verified = await post(await attempt({ phone }), web, who);
+              assert.equal(verified.status, 201);
+              const ownBook = await request("/api/customer/addresses?shopId=7", { headers: authenticated });
+              assert.deepEqual(ownBook.data.data.map(row => row.id), [privateId]);
+            });
             await t.test("email and WhatsApp accounts attach only from verified same-shop cookie to order and dossier", async () => {
               for (const who of [email, whatsapp]) {
                 const result = await post(await attempt({ customer_account_id: "52" }), web, who);

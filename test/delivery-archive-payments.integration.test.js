@@ -84,6 +84,23 @@ async function main() {
       catch (error) { failures.push(name); console.log(`FAIL SQL ${name}: ${error.code || error.name}`); }
     };
 
+    await test("payment badge reads the active and archived payment method for authorized delivery staff", async () => {
+      const item = await make({ status: 3, paymentStatus: "paid" });
+      const actor = { subject: "staff", access: 0, shopId: 7, id: 10 };
+      const courier = { subject: "staff", access: 6, shopId: 7, id: 11 };
+      await db.pool.query("UPDATE orders SET payment='Espèces' WHERE id=?", [item.id]);
+      let current = await deliveryOrders.resolveDeliveryOrder({ shopId: 7, deliveryId: item.deliveryId });
+      assert.equal(deliveryOrders.toDeliveryView({ ...current, actor }).paymentMethod, "Espèces");
+      assert.equal(deliveryOrders.toDeliveryView({ ...current, actor: courier }).paymentStatus, "paid");
+      assert.equal(deliveryOrders.toDeliveryView(current).paymentMethod, undefined);
+      await orders.mArchiveOrder(item.id, undefined, 7);
+      await db.pool.query("UPDATE archives SET used_payment_method='Carte bancaire', payment_provider='stripe' WHERE delivery_id=?", [item.deliveryId]);
+      current = await deliveryOrders.resolveDeliveryOrder({ shopId: 7, deliveryId: item.deliveryId });
+      const display = deliveryOrders.toDeliveryView({ ...current, actor });
+      assert.equal(display.paymentMethod, "Carte bancaire");
+      assert.equal(display.paymentProvider, "stripe");
+    });
+
     await test("frozen checkout replay cannot start another Stripe payment after paid or archive", async () => {
       const item = await make({ status: 3, paymentStatus: "paid", stripe: true });
       const accepted = { orderId: item.id, total: 24, payment_status: "requires_payment", delivery: { id: item.deliveryId, paymentStatus: "requires_payment" } };

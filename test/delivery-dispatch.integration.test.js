@@ -50,6 +50,10 @@ async function main() {
     const detail = await dispatch.get({ actor: courier, deliveryId: "41" });
     assert.equal(detail.contactSnapshot.phone, "0700000000");
     assert.equal(detail.items[0].name, "Fixture product");
+    assert.equal(detail.activeOrderId, undefined, "courier detail has no link to the staff order");
+    const liveRestaurant = await dispatch.get({ actor: operator, deliveryId: "41" });
+    assert.equal(liveRestaurant.activeOrderId, 31);
+    assert.equal(liveRestaurant.addressSnapshot.street, liveRestaurant.addressSnapshot.line1);
     await db.pool.query("UPDATE orders SET status = 2 WHERE id = 31");
     await assert.rejects(dispatch.pickup(input(courier, 2, "pickup-not-ready")), { code: "DELIVERY_PREPARATION_NOT_FINISHED" });
     await db.pool.query("UPDATE orders SET status = 3 WHERE id = 31");
@@ -153,6 +157,14 @@ async function main() {
       assert.equal(final.id, "9007199254740993");
       assert.equal(final.addressSnapshot, undefined);
       assert.equal((await actualDriverDispatch.pickup(mutation(archive, courier, 2, "archive-pickup"))).contactSnapshot, undefined);
+      const finishedCourier = await actualDriverDispatch.get({ actor: courier, deliveryId: archive.deliveryId });
+      assert.equal(finishedCourier.items, undefined, "closed missions hide order contents from the courier");
+      const finishedRestaurant = await actualDriverDispatch.get({ actor: operator, deliveryId: archive.deliveryId });
+      assert.equal(finishedRestaurant.items[0].customizations[0].choice, "Large");
+      assert.equal(finishedRestaurant.activeOrderId, undefined, "the archive must not link to a live order");
+      const [archivedOrder] = await db.readRows("SELECT id FROM archives WHERE delivery_id=?", [archive.deliveryId]);
+      assert.equal(finishedRestaurant.archivedOrderId, archivedOrder.id);
+      console.log("PASS SQL shared active order link, archived restaurant articles and closed courier privacy");
     } finally { await legacyPool.end(); }
     console.log("PASS SQL archived ready pickup, customization and production-driver BIGINT event/delivery projection");
 

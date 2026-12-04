@@ -9,6 +9,7 @@ router.use("/mollie", (_req, res, next) => {
 });
 router.get("/mollie/connect/status", authentication, authAdmin, mollie.status);
 router.post("/mollie/connect/authorize", authentication, authAdmin, mollie.authorize);
+router.post("/mollie/connect/onboarding-link", authentication, authAdmin, mollie.onboardingLink);
 router.get("/mollie/oauth/callback", mollie.callback);
 router.post("/mollie/connect/confirm", authentication, authAdmin, mollie.confirm);
 

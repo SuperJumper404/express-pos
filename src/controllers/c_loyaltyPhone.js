@@ -2,6 +2,7 @@ const DomainError = require('../helpers/domainError');
 const { invalid } = require('../helpers/loyalty');
 const { custom, failed } = require('../helpers/response');
 const { buildLoyaltyPhoneSession, rawLoyaltyPhoneToken, setLoyaltyPhoneCookie, cookiePolicy } = require('../helpers/loyaltyPhoneSession');
+const { rawCustomerToken } = require('../helpers/middleware/customerAuth');
 const shopFor = req => {
   const query = req.query || {};
   if (Object.keys(query).some(key => key !== 'shopId') || typeof query.shopId !== 'string' || !/^[1-9]\d{0,9}$/.test(query.shopId) || Number(query.shopId) > 2147483647) throw invalid();
@@ -13,6 +14,7 @@ const fields = (req, allowed) => {
 };
 const denied = code => new DomainError(code === 'LOYALTY_SESSION_INVALID' ? 401 : 403, code, 'Loyalty access refused');
 const buildLoyaltyPhoneController = ({ loyalty = require('../modules/m_loyalty').buildLoyalty(), sessions = buildLoyaltyPhoneSession(),
+  customerSessions = require('../helpers/customerSession').buildCustomerSession(),
   tableContext = require('../helpers/middleware/loyaltyTableContext').buildLoyaltyTableContext(),
   access = require('../helpers/middleware/loyaltyAccess').buildLoyaltyAccess(), wallet, allowedOrigins } = {}) => {
   const originAllowed = req => (allowedOrigins === undefined ? require('../helpers/env').getCustomerSessionConfig().allowedOrigins : allowedOrigins).includes(req.headers.origin);
@@ -51,7 +53,12 @@ const buildLoyaltyPhoneController = ({ loyalty = require('../modules/m_loyalty')
       if (!table) throw denied('LOYALTY_TABLE_REQUIRED');
       await access.lookupQuota({ shopId, actorKey: `phone-ip:${req.ip}`, audience: 'kiosk' });
       await access.lookupQuota({ shopId, actorKey: `phone-table:${table.servicePointId}`, audience: 'staff' });
-      const { member, customerId } = await loyalty.enrollPhone({ shopId, ...body });
+      const rawToken = req.headers['x-csrf-token'] && rawCustomerToken(req);
+      const customer = rawToken ? await customerSessions.read({ rawToken, shopId }) : null;
+      const verifiedSessionId = customer && customerSessions.verifyCsrf({
+        session: customer, token: req.headers['x-csrf-token'], origin: req.headers.origin,
+      }) ? customer.id : null;
+      const { member, customerId } = await loyalty.enrollPhone({ shopId, ...body, ...(verifiedSessionId && { verifiedSessionId }) });
       const issued = sessions.create({ shopId, customerId, memberId: member.id });
       setLoyaltyPhoneCookie(req, res, issued);
       return { member, program: member.program, session: issued.session, canEnroll: true };

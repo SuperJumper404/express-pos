@@ -247,6 +247,7 @@ const makeAmendHarness = ({
   failSnapshotInsert = false,
   legacy = false,
   reservationsReleased = false,
+  delivery = false,
 } = {}) => {
   let state = {
     order: {
@@ -295,6 +296,8 @@ const makeAmendHarness = ({
     nextSnapshotId: 200,
   };
   const events = [];
+  if (delivery) Object.assign(state.order, { delivery_id: "18", delivery_version: 2, is_takeaway: 1,
+    payment_provider: null, subtotal: 31, subtotal_before_discount: 27, discount_type: "none", discount_value: 0, discount_amount: 0 });
   const withTransaction = async (work) => {
     const before = cloneAmendState(state);
     events.push("begin");
@@ -309,6 +312,7 @@ const makeAmendHarness = ({
     }
   };
   const repository = {
+    findDeliveryEditor: async () => ({ id: 9, access: 0 }),
     findOrder: async ({ orderId, shopId }) => (
       state.order.id === Number(orderId) && state.order.shopid === Number(shopId)
         ? { ...state.order }
@@ -448,6 +452,7 @@ const makeAmendHarness = ({
       return {
         ...item,
         unitPrice,
+        vatRate: 10,
         lineTotal: unitPrice * item.quantity,
         steps: choice ? [{
           product_step_id: 5,
@@ -487,6 +492,25 @@ const makeAmendHarness = ({
     withTransaction,
     quoteOrderItems,
     now: () => new Date("2026-07-25T10:00:00.000Z"),
+    ...(delivery && {
+      deliveryOrders: {
+        resolveDeliveryOrder: async () => ({ delivery: { version: 2, charge: { feeCents: 400 } } }),
+        assertEditable() {},
+        findEditReplay: async () => null,
+        reviseDeliveryForOrder: async ({ checkout, quote, result }) => {
+          events.push(["reviseDelivery", checkout.deliveryEditScope, quote.addressSnapshot]);
+          return result;
+        },
+      },
+      deliveryQuotes: (() => {
+        const quote = { items: [
+          { productId: 10, quantity: 2, selectedChoiceIds: [101] },
+          { productId: 20, quantity: 1, selectedChoiceIds: [] },
+        ], discount: { type: "none", value: 0 }, itemsTotalCents: 2700, itemsDiscountCents: 0, grandTotalCents: 3200,
+        addressSnapshot: { street: "1 rue de Test" } };
+        return { validateQuoteToken: () => quote, createQuote: async () => quote };
+      })(),
+    }),
   });
   const revision = () => buildContentRevision(state.order, state.details.map((detail) => ({
     ...detail,
@@ -1300,11 +1324,33 @@ const runCancellationRaceContract = async () => {
   assert.strictEqual(finishingOutcome.error.code, "ORDER_STATUS_TRANSITION_INVALID");
 };
 
+const runDeliveryEditScopeContracts = async () => {
+  const common = { deliveryExpectedVersion: 2, deliveryIdempotencyKey: "fixture" };
+  const content = makeAmendHarness({ delivery: true });
+  const edited = await content.amend({ ...common, deliveryEditScope: "items", expectedTotal: 47 });
+  assert.strictEqual(edited.total, 47);
+  assert.deepStrictEqual(content.events.find(event => event[0] === "reviseDelivery"), ["reviseDelivery", "items", undefined]);
+  assert.deepStrictEqual(content.getState().details.map(line => Number(line.qty)), [3, 1]);
+
+  const address = makeAmendHarness({ delivery: true });
+  const addressDraft = { ...common, deliveryEditScope: "address", deliveryQuoteToken: "quote", addressResolutionToken: "verified", expectedTotal: 32 };
+  await assert.rejects(() => address.amend(addressDraft), error => error.code === "DELIVERY_EDIT_CONTENT_CHANGED");
+  const initialDetails = address.getState().details.map(line => ({ ...line }));
+  const result = await address.amend({ ...addressDraft, items: [
+    { productId: 10, quantity: 2, selectedChoiceIds: [101] },
+    { productId: 20, quantity: 1, selectedChoiceIds: [] },
+  ] });
+  assert.strictEqual(result.total, 32);
+  assert.deepStrictEqual(address.getState().details, initialDetails);
+  assert.deepStrictEqual(address.events.find(event => event[0] === "reviseDelivery"), ["reviseDelivery", "address", { street: "1 rue de Test" }]);
+};
+
 runEligibilityContracts();
 runRevisionContracts();
 runEditableReadContracts()
   .then(runControllerContracts)
   .then(runAmendOrderContracts)
+  .then(runDeliveryEditScopeContracts)
   .then(runStripeAmendControllerContracts)
   .then(runEmptyCartCancellationContract)
   .then(runLegacyRevisionSymmetryContract)

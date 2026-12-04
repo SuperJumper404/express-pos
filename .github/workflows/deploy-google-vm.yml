@@ -59,9 +59,28 @@ jobs:
           if [[ -n "$COMPOSE_OVERRIDE" ]]; then compose_args+=(-p backend -f "$COMPOSE_OVERRIDE"); fi
           compose() { docker compose "${compose_args[@]}" "$@"; }
 
-          # Affiche l’état des conteneurs en mode vérification.
+          decrypt_and_verify_env() {
+            docker run --rm -v "$PWD:/app" -w /app -e DOTENV_PRIVATE_KEY node:20-alpine \
+              npx --yes @dotenvx/dotenvx@1.55.1 decrypt --ops-off -f "$ENV_FILE"
+            if grep -q "encrypted:" "$ENV_FILE"; then exit 1; fi
+            chmod 600 "$ENV_FILE"
+            docker run --rm -v "$PWD:/app:ro" -w /app node:20-alpine \
+              node --env-file="$ENV_FILE" scripts/verify-google-production-env.js
+          }
+
+          # Vérifie aussi la configuration de la version cible avant toute migration.
           cd "$APP_DIR"
-          if [[ "$OPERATION" == preflight ]]; then compose ps; exit 0; fi
+          if [[ "$OPERATION" == preflight ]]; then
+            compose ps
+            CHECK_DIR=$(mktemp -d)
+            trap 'rm -rf -- "$CHECK_DIR"' EXIT
+            git clone --quiet --branch "$BRANCH" https://github.com/SuperJumper404/express-pos.git "$CHECK_DIR/source"
+            cd "$CHECK_DIR/source"
+            git merge-base --is-ancestor "$DEPLOY_SHA" HEAD
+            git checkout --quiet --detach "$DEPLOY_SHA"
+            decrypt_and_verify_env
+            exit 0
+          fi
           test "$OPERATION" = deploy
           : "${DOTENV_PRIVATE_KEY:?DOTENV_PRIVATE_KEY is missing}"
           # Évite deux déploiements simultanés et sauvegarde MySQL.
@@ -83,11 +102,8 @@ jobs:
             git checkout -B "$BRANCH" "$DEPLOY_SHA"
           fi
           if [[ -n "$COMPOSE_OVERRIDE" ]]; then cp -p "$APP_DIR/$COMPOSE_OVERRIDE" "$COMPOSE_OVERRIDE"; fi
-          docker run --rm -v "$PWD:/app" -w /app -e DOTENV_PRIVATE_KEY node:20-alpine \
-            npx --yes @dotenvx/dotenvx@1.55.1 decrypt --ops-off -f "$ENV_FILE"
+          decrypt_and_verify_env
           unset DOTENV_PRIVATE_KEY
-          if grep -q "encrypted:" "$ENV_FILE"; then exit 1; fi
-          chmod 600 "$ENV_FILE"
 
           # Applique les migrations et garde l’ancien dossier en sauvegarde.
           migrations_dir="$PWD/db/migrations"

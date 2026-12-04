@@ -3,7 +3,10 @@ const { custom, failed } = require('../helpers/response');
 const { parseModulePermissions } = require('../helpers/staffPermissions');
 const invalid = () => new DomainError(400, 'CLIENT_DIRECTORY_INVALID', 'Vérifiez les paramètres clients.');
 const forbidden = () => new DomainError(403, 'CLIENT_DIRECTORY_FORBIDDEN', 'Accès clients non autorisé.');
-const buildClientDirectoryController = ({ service = require('../modules/m_clientDirectory').buildClientDirectoryService() } = {}) => {
+const buildClientDirectoryController = ({ service = require('../modules/m_clientDirectory').buildClientDirectoryService(),
+  customers = require('../modules/m_customers').buildCustomers(),
+  phoneProfiles = require('../modules/m_customerPhone').buildCustomerPhoneService(),
+  addressViews = require('../services/deliveryAddressViews').buildDeliveryAddressViews() } = {}) => {
   const scope = (req, adminOnly = false) => {
     const user = req.currentUser;
     if (req.sessionSubject !== 'staff' || !user || !user.id || !user.shopid || user.access == null
@@ -34,7 +37,28 @@ const buildClientDirectoryController = ({ service = require('../modules/m_client
   const json = work => endpoint(async (req, res) => custom(res, 200, 'OK', null, await work(req)));
   return {
     list: json(req => service.list({ ...scope(req), ...query(req) })),
+    create: json(req => {
+      const { shopId } = scope(req);
+      if (Object.keys(req.query || {}).length) throw invalid();
+      return customers.createDirectoryProfile({ shopId, ...body(req, ['name', 'phone', 'addressResolutionToken', 'complement', 'instructions']) });
+    }),
+    addresses: json(req => {
+      const { shopId } = scope(req);
+      if (Object.keys(req.query || {}).length) throw invalid();
+      return customers.listAddresses({ shopId, customerId: req.params.id });
+    }),
+    addressDisplay: json(async req => {
+      const { shopId } = scope(req);
+      if (Object.keys(req.query || {}).length) throw invalid();
+      const { addressSnapshot } = await customers.getAddress({ shopId, customerId: req.params.id, addressId: req.params.addressId });
+      return addressViews.hydrate({ shopId, addressSnapshot });
+    }),
     detail: json(req => { const owned = scope(req); if (Object.keys(req.query || {}).length) throw invalid(); return service.detail({ ...owned, id: req.params.id }); }),
+    updateContact: json(req => {
+      const { shopId } = scope(req);
+      if (Object.keys(req.query || {}).length) throw invalid();
+      return phoneProfiles.updateContact({ shopId, customerId: req.params.id, ...body(req, ['name', 'phone']) });
+    }),
     exportCsv: endpoint(async (req, res) => {
       const csv = await service.exportCsv({ ...scope(req), ...query(req) });
       res.set('Content-Type', 'text/csv; charset=utf-8');

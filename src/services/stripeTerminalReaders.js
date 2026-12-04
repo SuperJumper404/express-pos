@@ -55,6 +55,7 @@ const readerStatus = (status) => status === "online" ? "online" : "offline";
 const readerDto = (reader) => ({
   id: reader.id,
   label: reader.label,
+  ...(reader.provider === "mollie" && { provider: "mollie", providerTerminalId: reader.mollie_terminal_id }),
   serialNumber: reader.serial_number || null,
   deviceType: reader.device_type || null,
   status: readerStatus(reader.status),
@@ -270,7 +271,7 @@ const buildStripeTerminalReaderService = ({ stripe, terminalStore, staffStore })
     const payment = await terminalStore.findActivePaymentForReader({ shopId, readerId: reader.id });
     if (payment && Number(payment.shopid) === shopId && Number(payment.cashier_user_id) === userId
       && Number(payment.terminal_reader_id) === Number(reader.id) && ["creating", "processing"].includes(payment.status)) {
-      result.activePayment = { id: payment.id, paymentKind: payment.payment_kind || "order",
+      result.activePayment = { ...(payment.provider === "mollie" && { provider: "mollie" }), id: payment.id, paymentKind: payment.payment_kind || "order",
         status: payment.status, amountCents: payment.amount_cents, currency: payment.currency };
     }
     return result;

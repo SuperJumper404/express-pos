@@ -13,6 +13,7 @@ const {
 } = require("../helpers/stripeTerminalCardTicket");
 
 const ERRORS = {
+  PAYMENT_PROVIDER_CHANGED: [409, "Le prestataire de paiement a changé. Actualisez cette page."],
   DELIVERY_REQUOTE_REQUIRED: [409, "Les changements de prix livraison exigent un devis confirme."],
   TERMINAL_INVALID_INPUT: [422, "Parametres du paiement invalides."],
   TERMINAL_INVALID_ORDERS: [409, "Ces commandes ne peuvent pas etre encaissees sur le terminal."],
@@ -51,7 +52,7 @@ const matchingAction = (reader, intentId) => reader.action
   && reader.action.process_payment_intent
   && reader.action.process_payment_intent.payment_intent === intentId;
 
-const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore }) => {
+const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore, requireActiveStripe }) => {
   const databaseTransaction = async (work, run = terminalStore.withTransaction) => {
     for (let attempt = 1; ; attempt += 1) {
       try { return await run(work); }
@@ -66,6 +67,7 @@ const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore })
   const safe = (operation) => async (input) => {
     try { return await operation(input); }
     catch (error) {
+      if (error.code === "PAYMENT_PROVIDER_CHANGED") fail(error.code);
       if (error instanceof TerminalPaymentError) throw error;
       fail("TERMINAL_INTERNAL_ERROR");
     }
@@ -405,6 +407,9 @@ const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore })
       if (!shop || Number(shop.id) !== shopId || !shop.stripe_account_id || Number(shop.stripe_charges_enabled) !== 1) {
         fail("TERMINAL_CONNECT_NOT_READY");
       }
+      if (requireActiveStripe && !orders.every(order => order.delivery_id != null || order.fulfillment_type === "delivery")) {
+        await requireActiveStripe(shopId, store);
+      }
       let amounts;
       try {
         amounts = allocateTerminalOrderAmounts({
@@ -468,6 +473,7 @@ const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore })
         if (existing) return { session: existing, reader: assigned };
         if (await store.findActivePaymentForReader({ shopId, readerId: assigned.id, forUpdate: true })) fail("TERMINAL_READER_BUSY");
         if (!shop || Number(shop.id) !== shopId || !shop.stripe_account_id || Number(shop.stripe_charges_enabled) !== 1) fail("TERMINAL_CONNECT_NOT_READY");
+        if (requireActiveStripe) await requireActiveStripe(shopId, store);
         const saved = await store.createStandalonePaymentSession({ shopId, cashierUserId, readerId: assigned.id,
           idempotencyKey, connectedAccountId: shop.stripe_account_id, amountCents: input.amountCents,
           applicationFeeAmount: calculateTerminalApplicationFee(input.amountCents, shop.stripe_commission_percent) });

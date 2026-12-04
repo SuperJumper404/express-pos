@@ -15,6 +15,13 @@ const {
 
 const COUNTER_PAYMENT_METHOD = "Paiement au comptoir";
 
+class BusyKioskReader extends Error {
+  constructor(payment) {
+    super("Kiosk reader already has an active payment");
+    this.payment = payment;
+  }
+}
+
 const fail = (code) => { throw new TerminalPaymentError(code); };
 
 const positiveId = (value) => {
@@ -55,6 +62,7 @@ const oldEnoughForRecovery = (session) => {
 };
 
 const buildStripeTerminalKioskPaymentService = ({
+  requireActiveStripe,
   stripe,
   terminalStore,
   checkout,
@@ -75,6 +83,7 @@ const buildStripeTerminalKioskPaymentService = ({
 
   const safe = (operation) => async (input) => {
     try { return await operation(input); } catch (error) {
+      if (error.code === "PAYMENT_PROVIDER_CHANGED") fail(error.code);
       if (error instanceof TerminalPaymentError || require('../helpers/loyaltyTerminalError')(error)) throw error;
       fail("TERMINAL_INTERNAL_ERROR");
     }
@@ -354,53 +363,32 @@ const buildStripeTerminalKioskPaymentService = ({
     const normalized = checkout.normalizeCheckoutRequestBody
       ? checkout.normalizeCheckoutRequestBody(body, { paymentModeOverride: "stripe_terminal_kiosk" })
       : { ...body, paymentMode: "stripe_terminal_kiosk" };
-    const checkoutResult = await checkout.createCheckout({
-      ...normalized,
-      shopId,
-      sessionSubject: "service_point",
-      servicePointId,
-      orderSource: "borne",
-      paymentMode: "stripe_terminal_kiosk",
-    });
-    const order = await terminalStore.findKioskTerminalOrder({
-      shopId,
-      orderId: positiveId(checkoutResult.orderId),
-    });
-    if (!order) fail("TERMINAL_INVALID_ORDERS");
-    const existing = await terminalStore.findActiveKioskPaymentForOrder({
-      shopId,
-      orderId: order.id,
-      servicePointId,
-    });
-    if (existing) {
-      if (await recoverActivePayment(existing, reader)) {
-        if (recovered) fail("TERMINAL_RECOVERY_REQUIRED");
-        return startPaymentAttempt(input, true);
-      }
-      return dto(existing);
-    }
-
     const shop = await shopStore.findShop({ shopId });
-    if (!shop || Number(shop.id) !== shopId || !shop.stripe_account_id
-      || Number(shop.stripe_charges_enabled) !== 1) fail("TERMINAL_CONNECT_NOT_READY");
-    const amountCents = toStripeAmount(order.subtotal);
-    if (amountCents < 50) fail("TERMINAL_INVALID_INPUT");
-    const applicationFeeAmount = calculateTerminalApplicationFee(amountCents, shop.stripe_commission_percent);
-    const idempotencyToken = String(normalized.clientOrderToken || body.client_order_token || order.id);
-    const reserved = await databaseTransaction(async (store) => {
-      const activePayment = await store.findActiveKioskPaymentForOrder({
-        shopId,
-        orderId: order.id,
-        servicePointId,
-      });
-      if (activePayment) return { existing: await dto(activePayment, store) };
+    const reserved = await databaseTransaction(async store => {
+      // Keep creation of the pending kiosk order and its local terminal reservation
+      // on the same transaction so a provider switch cannot strand that order.
+      const checkoutStore = checkout.buildCheckoutModule
+        ? checkout.buildCheckoutModule({ withTransaction: work => work(store.connection) }) : checkout;
+      const result = await checkoutStore.createCheckout({ ...normalized, shopId, sessionSubject: "service_point",
+        servicePointId, orderSource: "borne", paymentMode: "stripe_terminal_kiosk" });
+      const order = await store.findKioskTerminalOrder({ shopId, orderId: positiveId(result.orderId) });
+      if (!order) fail("TERMINAL_INVALID_ORDERS");
+      const existing = await store.findActiveKioskPaymentForOrder({ shopId, orderId: order.id, servicePointId });
+      if (existing) return { existing };
+      if (!shop || Number(shop.id) !== shopId || !shop.stripe_account_id
+        || Number(shop.stripe_charges_enabled) !== 1) fail("TERMINAL_CONNECT_NOT_READY");
+      const amountCents = toStripeAmount(order.subtotal);
+      if (amountCents < 50) fail("TERMINAL_INVALID_INPUT");
+      const applicationFeeAmount = calculateTerminalApplicationFee(amountCents, shop.stripe_commission_percent);
+      const idempotencyToken = String(normalized.clientOrderToken || body.client_order_token || order.id);
       const activeReaderPayment = await store.findActivePaymentForReader({
         shopId,
         readerId: reader.id,
       });
-      if (activeReaderPayment) return { activeReaderPayment };
+      if (activeReaderPayment) throw new BusyKioskReader(activeReaderPayment);
       let saved;
       try {
+        if (requireActiveStripe) await requireActiveStripe(shopId, store);
         saved = await store.createKioskPaymentSession({
           shopId,
           readerId: reader.id,
@@ -428,6 +416,9 @@ const buildStripeTerminalKioskPaymentService = ({
       return {
         session: await store.findPaymentSession({ shopId, paymentId: saved.insertId }),
       };
+    }).catch(error => {
+      if (error instanceof BusyKioskReader) return { activeReaderPayment: error.payment };
+      throw error;
     });
     if (reserved.activeReaderPayment) {
       if (await recoverActivePayment(reserved.activeReaderPayment, reader)) {
@@ -436,7 +427,13 @@ const buildStripeTerminalKioskPaymentService = ({
       }
       fail("TERMINAL_READER_BUSY");
     }
-    if (reserved.existing) return reserved.existing;
+    if (reserved.existing) {
+      if (await recoverActivePayment(reserved.existing, reader)) {
+        if (recovered) fail("TERMINAL_RECOVERY_REQUIRED");
+        return startPaymentAttempt(input, true);
+      }
+      return dto(reserved.existing);
+    }
     const result = await terminalStore.withPaymentCreationLock({
       shopId,
       paymentId: reserved.session.id,

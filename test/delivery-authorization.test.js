@@ -49,6 +49,18 @@ async function main() {
       list: operation, get: operation, pickup: operation, deliver: operation, reportIssue: operation, availability: operation,
     } }),
   }));
+  const queueScopes = [];
+  const dispatch = require("../src/modules/m_deliveryDispatch").buildDeliveryDispatch({
+    runInTransaction: work => work({ query: async (sql, values) => {
+      if (!sql.includes("COUNT(*)")) return [[users.get(Number(values[1]))]];
+      assert.match(sql, /FROM deliveries WHERE shopid = \? AND delivery_status IN \('unassigned','assigned','in_transit','issue'\)/);
+      queueScopes.push(values);
+      return [[{ active_count: "2" }]];
+    } }),
+  });
+  app.use("/baseurl/api/v1", require("../src/routers/r_delivery").buildDeliveryRouter({ authentication,
+    controller: require("../src/controllers/c_delivery").buildDeliveryController({ dispatch }),
+  }));
   app.get("/baseurl/api/v1/legacy-public-order", (req, res) => res.json({ privateLegacy: true }));
   app.use("/baseurl/api/v1", require("../src/routers/r_users"));
   app.use("/baseurl/api/v1", authentication, (req, res) => res.json({ sentinel: true, access: req.access, subject: req.sessionSubject }));
@@ -69,6 +81,20 @@ async function main() {
     }
     for (const path of ["/delivery/address-suggestions", "/customer/address-suggestions"]) assert.equal((await call(path, "POST", { access: 0 }, { input: "60 rue Test", sessionToken: "fixture" })).status, 403);
     for (const [method, path] of [["GET", "/courier/deliveries"], ["GET", "/courier/deliveries/41"], ["POST", "/courier/deliveries/41/pickup"], ["GET", "/courier/cash-balance"]]) assert.equal((await call(path, method)).status, 200);
+    assert.equal((await call("/delivery/active-count", "GET", { access: 0 })).status, 403, "a courier cannot read the restaurant count");
+    assert.equal((await call("/deliveries/41/cancel", "POST", { access: 0 }, {})).status, 403);
+    users.get(11).access = 1;
+    users.get(11).module_permissions = '["orders"]';
+    assert.equal((await call("/delivery/active-count")).status, 403, "a cashier needs the delivery module");
+    assert.equal((await call("/deliveries/41/cancel", "POST", {}, {})).status, 403);
+    users.get(11).module_permissions = '["orders","stocks","delivery"]';
+    assert.equal((await call("/deliveries/41/cancel", "POST", {}, { shopId: 8 })).status, 400);
+    const activeCount = await call("/delivery/active-count");
+    assert.equal(activeCount.status, 200);
+    assert.deepEqual(activeCount.body.data, { count: 2 });
+    assert.equal((await call("/delivery/active-count", "GET", { shopid: 8 })).status, 403);
+    assert.deepEqual(queueScopes, [[7]]);
+    users.get(11).access = 6;
     for (const malformedAccess of [null, undefined]) {
       users.get(11).access = malformedAccess;
       for (const [method, path] of [["GET", "/reports/z/current"], ["POST", "/reports/z/close"], ["GET", "/reports/z"], ["GET", "/reports/z/1"],

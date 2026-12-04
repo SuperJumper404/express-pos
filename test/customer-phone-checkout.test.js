@@ -12,6 +12,7 @@ function fixture({ member = true, qr = false } = {}) {
   const program = normalizeProgram({ enabled: true });
   const loyaltyRepository = {
     program: async () => ({ config: program, version: 1 }),
+    customer: async ({ shopId, customerId }) => shopId === 7 && customerId === '10' ? { id: '10', contact_phone: '+33612345678' } : null,
     member: async ({ shopId, customerId, memberId }) => member && shopId === 7 && (customerId === '10' || memberId === card.id) ? card : null,
     sourceOrder: async ({ orderId }) => state.orders.find(o => o.id === orderId),
     order: async ({ orderId }) => state.loyaltyOrders.find(o => o.order_id === orderId),
@@ -95,13 +96,32 @@ test('phone context mismatch rejects before insertion and matching context keeps
   assert.equal(f.state.orders[0].customer_account_id, '10'); assert.equal(f.state.orders[0].customer_profile_id, '10');
 });
 
-test('ineligible staff, kiosk, web and inactive table never resolve a profile', async () => {
-  for (const mode of ['permissions', 'inactive-staff', 'kiosk', 'web', 'inactive-table']) {
-    const f = fixture({ qr: ['web', 'inactive-table'].includes(mode) });
+test('click and collect links the guest phone profile in the checkout transaction', async () => {
+  const f = fixture({ qr: true, member: false });
+  f.input.orderSource = 'web';
+  f.point.type = 'click_collect';
+  await f.checkout.createCheckout(f.input);
+  assert.equal(f.state.orders[0].customer_profile_id, '10');
+  assert.equal(f.state.orders[0].customer_account_id, undefined);
+  assert.equal(f.state.resolutions.length, 1);
+});
+
+test('a signed-in website checkout can use a different pickup contact without adopting another profile', async () => {
+  const f = fixture({ qr: true });
+  f.input.orderSource = 'web';
+  f.point.type = 'click_collect';
+  await f.checkout.createCheckout({ ...f.input, verifiedCustomer: { shopId: 7, customerId: '11' } });
+  assert.equal(f.state.orders[0].customer_account_id, '11');
+  assert.equal(f.state.orders[0].customer_profile_id, undefined);
+  assert.equal(f.state.resolutions.length, 0);
+});
+
+test('ineligible staff, kiosk and inactive table never resolve a profile', async () => {
+  for (const mode of ['permissions', 'inactive-staff', 'kiosk', 'inactive-table']) {
+    const f = fixture({ qr: mode === 'inactive-table' });
     if (mode === 'permissions') f.actor.module_permissions = ['borne'];
     if (mode === 'inactive-staff') f.actor.status = 0;
     if (mode === 'kiosk') f.point.type = 'kiosk';
-    if (mode === 'web') { f.input.orderSource = 'web'; f.point.type = 'click_collect'; }
     if (mode === 'inactive-table') f.point.is_active = 0;
     try { await f.checkout.createCheckout(f.input); } catch (error) { assert.equal(error.code, 'SERVICE_POINT_INVALID'); }
     assert.equal(f.state.resolutions.length, 0, mode);

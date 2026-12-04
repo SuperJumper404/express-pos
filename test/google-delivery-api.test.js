@@ -34,6 +34,41 @@ test("postal display hydrates a reference without GPS or persistence and degrade
   const offline = buildDeliveryAddressViews({ places: { resolve: async () => { throw new Error("offline"); } } });
   assert.equal((await offline.hydrate({ shopId: 7, addressSnapshot: ref })).displayStatus, "unavailable");
 });
+test("delivery settings show the configured Google departure address to admins only", async () => {
+  const { buildDeliveryAddressViews } = require("../src/services/deliveryAddressViews");
+  const origin = { provider: "google_places", placeId: "fixture-place" };
+  const saved = { shopId: 7, revision: 4, enabled: true, origin };
+  const lookups = [];
+  let offline = false;
+  const addressViews = buildDeliveryAddressViews({ places: { resolve: async input => {
+    lookups.push(input);
+    if (offline) throw new Error("offline");
+    return resolved;
+  } } });
+  const settings = { getSettings: async () => saved, updateSettings: async () => saved };
+  const controller = buildDeliveryController({ settings, addressViews, quotes: {}, dispatch: {}, cash: {}, refunds: {}, tracking: {} });
+  const read = async (handler, access) => {
+    const res = { headers: {}, set(key, value) { this.headers[key] = value; },
+      status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
+    await controller[handler]({ id: 10, shopid: 7, access, sessionSubject: "staff" }, res);
+    return res;
+  };
+  assert.equal((await read("getSettings", 1)).code, 403);
+  assert.deepEqual((await read("availability", 1)).body.data, { enabled: true });
+  assert.deepEqual(lookups, []);
+  const response = await read("getSettings", 0);
+  assert.equal(response.headers["Cache-Control"], "no-store");
+  assert.deepEqual(response.body.data.origin, origin);
+  assert.equal(response.body.data.originDisplay.street, resolved.street);
+  assert.equal(response.body.data.originDisplay.latitude, undefined);
+  assert.equal(saved.origin.street, undefined);
+  assert.deepEqual(lookups, [{ shopId: 7, placeId: origin.placeId }]);
+  offline = true;
+  const updated = await read("updateSettings", 0);
+  assert.equal(updated.code, 200);
+  assert.equal(updated.body.data.revision, 4);
+  assert.equal(updated.body.data.originDisplay, null);
+});
 test("selection proofs bind restaurant, kind and expiry before any Google Details call", async () => {
   const f = fixture();
   const search = await f.quotes.suggestAddresses({ shopId: 7, input: "60 rue Francois 1er", sessionToken });

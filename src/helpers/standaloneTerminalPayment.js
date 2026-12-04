@@ -2,6 +2,8 @@ const { buildTerminalCardTicket } = require('./stripeTerminalCardTicket');
 
 const standalonePaymentDto = (session, intent = null) => ({
   id: Number(session.id),
+  ...(session.provider === "mollie" && { provider: "mollie", providerPaymentId: session.mollie_payment_id,
+    providerTerminalId: session.mollie_terminal_id }),
   paymentKind: 'standalone',
   readerId: Number(session.terminal_reader_id),
   readerLabel: session.reader_label || null,

@@ -13,6 +13,12 @@ const routerShop = require("./src/routers/r_shop");
 const routerPrinting = require("./src/routers/r_printing");
 const routerStripe = require("./src/routers/r_stripe");
 const routerMollie = require("./src/routers/r_mollie");
+const routerMollieQr = require("./src/routers/r_mollieQr");
+const routerMollieQrRefunds = require("./src/routers/r_mollieQrRefunds");
+const routerMollieTerminal = require("./src/routers/r_mollieTerminal");
+const { runMollieQrMaintenance } = require("./src/services/mollieQr");
+const { runMollieQrRefundMaintenance } = require("./src/services/mollieQrRefunds");
+const routerPaymentProvider = require("./src/routers/r_paymentProvider");
 const routerCustomizations = require("./src/routers/r_customizations");
 const routerServicePoints = require("./src/routers/r_servicePoints");
 const routerDelivery = require("./src/routers/r_delivery");
@@ -66,7 +72,7 @@ app.use((req, res, next) => {
   );
   res.header(
     "Access-Control-Allow-Headers",
-    "Origin, X-Requested-With, Content-Type, Accept, Authorization, Authentication",
+    "Origin, X-Requested-With, Content-Type, Accept, Authorization, Authentication, X-Checkout-Token",
   );
   if (req.method === "OPTIONS") return res.status(204).end();
   next();
@@ -86,8 +92,11 @@ app.use((error, req, res, next) => {
 });
 // Personal API is independent of any stale staff bearer carried by this browser.
 app.use(`${prefix}`, routerCustomers);
+const { router: routerReceiptSms, runReceiptSms } = require("./src/routers/r_receiptSms");
+app.use(`${prefix}`, routerReceiptSms);
 app.use(`${prefix}`, require('./src/routers/r_loyalty'));
 app.use(`${prefix}/wallet/apple`, require('./src/routers/r_loyaltyWallet'));
+app.use(`${prefix}/mollie/terminal/webhook`, routerMollieTerminal.webhookRouter);
 app.use(`${prefix}`, require("./src/helpers/middleware/auth").authenticationIfPresent);
 app.get(`${prefix}`, function (req, res) {
   res.json({ msg: "Hai" });
@@ -103,6 +112,10 @@ app.use(`${prefix}`, routerShop);
 app.use(`${prefix}`, routerPrinting);
 app.use(`${prefix}`, routerStripe.routers);
 app.use(`${prefix}`, routerMollie);
+app.use(`${prefix}`, routerMollieQr);
+app.use(`${prefix}`, routerMollieQrRefunds);
+app.use(`${prefix}`, routerMollieTerminal.routers);
+app.use(`${prefix}`, routerPaymentProvider);
 app.use(`${prefix}`, routerCustomizations);
 app.use(`${prefix}`, routerServicePoints);
 app.use(`${prefix}`, routerDelivery);
@@ -142,6 +155,17 @@ const startServer = async () => {
     });
   }, 60 * 1000);
   reservationReleaseTimer.unref();
+  const mollieMaintenance = [
+    runMollieQrMaintenance,
+    runMollieQrRefundMaintenance,
+    routerMollieTerminal.runMollieTerminalMaintenance,
+  ].map((task) => buildNonOverlappingRunner(task, { info() {} }));
+  const mollieTimer = setInterval(() => {
+    for (const run of mollieMaintenance) {
+      run().catch(() => console.error("Mollie payment maintenance unavailable; retrying"));
+    }
+  }, 60 * 1000);
+  mollieTimer.unref();
   const runTerminalMaintenance = buildNonOverlappingRunner(runStripeTerminalMaintenance, { info() {} });
   const terminalTimer = setInterval(() => runTerminalMaintenance().catch(() => {
     console.error('Terminal card wait maintenance unavailable; retrying');
@@ -156,6 +180,11 @@ const startServer = async () => {
     console.error('Loyalty maintenance unavailable');
   }), 60 * 1000);
   loyaltyTimer.unref();
+  const runSmsMaintenance = buildNonOverlappingRunner(runReceiptSms, { info() {} });
+  const smsTimer = setInterval(() => runSmsMaintenance().catch(() => {
+    console.error("Receipt SMS queue unavailable");
+  }), 5000);
+  smsTimer.unref();
 
   app.listen(envPORT, "0.0.0.0", () => {
     console.log(`Server is running onn  http://localhosst:${envPORT || 5005}`);

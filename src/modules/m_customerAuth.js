@@ -100,6 +100,8 @@ const buildSqlCustomerAuthRepository = ({ pool = require("../config/dbPool") } =
   },
   async consume({ connection, challenge, now }) {
     const timestamp = sqlTime(now);
+    const phoneLogin = challenge.purpose === "login" && ["sms", "whatsapp"].includes(challenge.channel);
+    if (phoneLogin) await connection.query("SELECT id FROM shop WHERE id=? FOR UPDATE", [challenge.shopid]);
     const [[identity]] = await connection.query("SELECT CAST(customer_id AS CHAR) AS customerId FROM customer_identities WHERE shopid=? AND channel=? AND destination=? FOR UPDATE", [challenge.shopid, challenge.channel, challenge.destination]);
     let customerId = identity && identity.customerId;
     if (challenge.purpose === "link" && customerId && customerId !== challenge.customer_id) {
@@ -111,6 +113,17 @@ const buildSqlCustomerAuthRepository = ({ pool = require("../config/dbPool") } =
       if (challenge.purpose === "login") {
         customerId = await require('../helpers/customerGlobalIdentity').findVerifiedCustomerAccount({ connection,
           shopId: challenge.shopid, channel: challenge.channel, destination: challenge.destination });
+      }
+      if (phoneLogin && !customerId) {
+        const { buildCustomerPhoneService, buildSqlCustomerPhoneRepository } = require("./m_customerPhone");
+        const profile = await buildCustomerPhoneService({ repository: buildSqlCustomerPhoneRepository({ pool }) }).resolve({
+          shopId: challenge.shopid, phone: challenge.destination, verifiedPhoneLogin: true, connection,
+        });
+        if (profile.status === "ambiguous") {
+          await connection.query("UPDATE customer_otp_challenges SET invalidated_at=? WHERE id=?", [timestamp, challenge.id]);
+          return { error: new DomainError(409, "CUSTOMER_IDENTITY_CONFLICT", "Ce numéro doit être rattaché à votre fiche existante.") };
+        }
+        customerId = profile.customer.id;
       }
       if (challenge.purpose === "login" && !customerId) {
         await connection.query("INSERT INTO customers (shopid,created_at,updated_at) VALUES (?,?,?)", [challenge.shopid, timestamp, timestamp]);

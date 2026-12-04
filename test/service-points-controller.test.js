@@ -118,6 +118,19 @@ const controller = buildServicePointsController({
   assert.strictEqual(tableAccessResponse.payload.data.service_point_id, 3);
   assert.strictEqual(tableAccessResponse.payload.data.source, "table_qr");
 
+  const unavailableTableAccess = response();
+  const unavailableController = buildServicePointsController({
+    findServicePoint: async () => { throw new Error("Database unavailable"); },
+  });
+  await unavailableController.createTableAccessSession({
+    body: { token: signServicePointAccessToken({ servicePointId: 3, shopId: 8, source: "table_qr", version: 1 }) },
+  }, unavailableTableAccess);
+  assert.strictEqual(unavailableTableAccess.statusCode, 503);
+  assert.strictEqual(unavailableTableAccess.payload.data.code, "TABLE_ACCESS_UNAVAILABLE");
+  const invalidTableAccess = response();
+  await unavailableController.createTableAccessSession({ body: { token: "invalid-table-proof" } }, invalidTableAccess);
+  assert.strictEqual(invalidTableAccess.statusCode, 401);
+
   const clickAndCollectResponse = response();
   await controller.createClickAndCollectSession(
     { params: { shopid: "8" } },

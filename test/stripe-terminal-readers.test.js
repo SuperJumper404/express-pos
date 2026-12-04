@@ -597,7 +597,7 @@ test("router binds all six reader endpoints with auth and preserves web/connect 
   const editingPath = require.resolve("../src/controllers/c_orderEditing");
   const routerPath = require.resolve("../src/routers/r_stripe");
   const previous = [stripePath, editingPath, routerPath].map((path) => require.cache[path]);
-  const legacy = Object.fromEntries(["getConnectStatus", "createConnectOnboardingLink", "createQrTablePaymentIntent", "cancelQrTablePaymentIntent", "markQrTablePaymentAtCounter", "refundPaidOrder", "handleWebhook"].map((name) => [name, () => {}]));
+  const legacy = Object.fromEntries(["getConnectStatus", "createConnectOnboardingLink", "createQrTablePaymentIntent", "resumeQrTablePaymentIntent", "getStripeQrPaymentStatus", "cancelQrTablePaymentIntent", "markQrTablePaymentAtCounter", "refundPaidOrder", "handleWebhook"].map((name) => [name, () => {}]));
   require.cache[stripePath] = { exports: legacy };
   require.cache[editingPath] = { exports: { replacementPayment: () => {} } };
   delete require.cache[routerPath];
@@ -620,12 +620,13 @@ test("router binds all six reader endpoints with auth and preserves web/connect 
     const connect = routers.stack.find((layer) => layer.route.path === "/stripe/connect/status").route;
     assert.deepStrictEqual(connect.stack.map((layer) => layer.handle), [authentication, authAdmin, legacy.getConnectStatus]);
     const web = routers.stack.find((layer) => layer.route.path === "/stripe/payment-intents/qr-table").route;
-    assert.equal(web.stack.length, 4);
+    assert.equal(web.stack.length, 5);
     assert.equal(web.stack[0].handle, authentication);
-    assert.equal(web.stack[2].handle, customerMiddleware.requireCustomerCsrfIfPresent);
-    assert.equal(web.stack[3].handle, legacy.createQrTablePaymentIntent);
+    assert.equal(web.stack[1].handle, legacy.resumeQrTablePaymentIntent);
+    assert.equal(web.stack[3].handle, customerMiddleware.requireCustomerCsrfIfPresent);
+    assert.equal(web.stack[4].handle, legacy.createQrTablePaymentIntent);
     const anonymous = { body: {}, headers: {}, shopid: 7 }; let continued = false;
-    await web.stack[1].handle(anonymous, { set() {} }, () => { continued = true; });
+    await web.stack[2].handle(anonymous, { set() {} }, () => { continued = true; });
     assert.equal(continued, true); assert.equal(anonymous.customerSession, null);
     assert.strictEqual(webhookRouter.stack[0].route.stack[0].handle, legacy.handleWebhook);
   } finally {

@@ -93,3 +93,13 @@ test('ambiguous canonical profile enrollment creates no membership', async () =>
   await assert.rejects(f.service.enrollPhone({ shopId: 7, phone: '0612345678' }), { code: 'LOYALTY_LOOKUP_AMBIGUOUS' });
   assert.equal(f.members.length, 0); assert.equal(f.customers.length, 0);
 });
+
+test('a staff-edited contact number does not grant access to an existing legacy card', async () => {
+  const f = fixture();
+  f.customers.push({ id: '42', shopId: 7, phone: '+33623456789' });
+  f.members.push({ id: 'existing', shopid: 7, customer_id: '42', card_number: '0001234567890123', phone_e164: '+33612345678', balance: 85, reserved: 5, revision: 1 });
+  f.customerPhone.resolve = async () => ({ status: 'resolved', staffEditedPhone: true, customer: f.customers[0] });
+  await assert.rejects(f.service.enrollPhone({ shopId: 7, phone: '+33623456789' }), { code: 'LOYALTY_CONTACT_PHONE_UNVERIFIED' });
+  assert.equal((await f.service.enrollPhone({ shopId: 7, phone: '+33612345678' })).member.id, 'existing');
+  assert.equal(f.members[0].balance, 85);
+});

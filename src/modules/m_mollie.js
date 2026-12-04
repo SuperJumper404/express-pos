@@ -1,5 +1,6 @@
 const pool = require("../config/dbPool");
 const { withTransaction } = require("../helpers/withTransaction");
+const DomainError = require("../helpers/domainError");
 
 async function beginAttempt({ shopId, staffId, stateHash }) {
   await pool.execute(
@@ -35,10 +36,57 @@ async function stageConnection({ shopId, stateHash, organizationId, organization
   return result.affectedRows === 1;
 }
 
+function beginOnboarding({ shopId, staffId, stateHash }, create) {
+  return withTransaction(async (conn) => {
+    // Reserve the shop's attempt before creating a link. Concurrent requests reuse the same invitation.
+    await conn.execute(
+      `INSERT INTO mollie_oauth_attempts (shopid, staff_id, state_hash, expires_at)
+       VALUES (?, ?, ?, UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE state_used = state_used`,
+      [shopId, staffId, stateHash],
+    );
+    const [[attempt]] = await conn.execute(
+      `SELECT IF(client_link_expires_at > UTC_TIMESTAMP(), client_link_id, NULL) AS active_client_link,
+              (expires_at > UTC_TIMESTAMP() AND organization_id IS NOT NULL) AS pending_confirmation
+       FROM mollie_oauth_attempts WHERE shopid = ? FOR UPDATE`,
+      [shopId],
+    );
+    // Confirmation locks the same OAuth attempt before writing this connection.
+    const [[connection]] = await conn.execute(
+      "SELECT shopid FROM mollie_connections WHERE shopid = ?", [shopId],
+    );
+    if (connection) {
+      throw new DomainError(409, "MOLLIE_ALREADY_CONNECTED", "Un compte Mollie est déjà associé à cet établissement.");
+    }
+    if (attempt.pending_confirmation) {
+      throw new DomainError(409, "MOLLIE_CONFIRMATION_PENDING", "Confirmez d’abord le compte Mollie en attente.");
+    }
+
+    const activeClientLink = attempt.active_client_link;
+    if (!activeClientLink && !create) {
+      throw new DomainError(422, "MOLLIE_OWNER_REQUIRED", "Renseignez le nom légal de l’entreprise et les coordonnées du responsable.");
+    }
+
+    const clientLinkId = activeClientLink || await create();
+    await conn.execute(
+      `UPDATE mollie_oauth_attempts SET staff_id = ?, state_hash = ?,
+         expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 60 MINUTE), state_used = 0,
+         organization_id = NULL, organization_name = NULL, encrypted_tokens = NULL,
+         client_link_id = ?,
+         client_link_expires_at = IF(?, client_link_expires_at, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 DAY))
+       WHERE shopid = ?`,
+      [staffId, stateHash, clientLinkId, Boolean(activeClientLink), shopId],
+    );
+    return clientLinkId;
+  });
+}
+
 async function getStatus({ shopId, staffId }) {
   const [rows] = await pool.execute(
     `SELECT c.organization_id, c.organization_name,
-       a.state_hash AS pending_id, a.organization_id AS pending_org_id, a.organization_name AS pending_name
+       a.state_hash AS pending_id, a.organization_id AS pending_org_id, a.organization_name AS pending_name,
+       EXISTS (SELECT 1 FROM mollie_oauth_attempts m
+               WHERE m.shopid = s.id AND m.client_link_id IS NOT NULL
+                 AND m.client_link_expires_at > UTC_TIMESTAMP()) AS onboarding_started
      FROM shop s LEFT JOIN mollie_connections c ON c.shopid = s.id
      LEFT JOIN mollie_oauth_attempts a ON a.shopid = s.id AND a.staff_id = ?
        AND a.expires_at > UTC_TIMESTAMP() AND a.organization_id IS NOT NULL
@@ -48,6 +96,7 @@ async function getStatus({ shopId, staffId }) {
   const row = rows[0] || {};
   return {
     connection: row.organization_id ? { id: row.organization_id, name: row.organization_name } : null,
+    onboardingStarted: Boolean(row.onboarding_started),
     pending: row.pending_id ? { id: row.pending_id, organizationId: row.pending_org_id, name: row.pending_name } : null,
   };
 }
@@ -80,4 +129,4 @@ function confirmConnection({ shopId, staffId, pendingId }) {
   });
 }
 
-module.exports = { beginAttempt, claimAttempt, stageConnection, getStatus, confirmConnection };
+module.exports = { beginAttempt, beginOnboarding, claimAttempt, stageConnection, getStatus, confirmConnection };

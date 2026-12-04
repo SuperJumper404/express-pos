@@ -17,6 +17,40 @@ test('additive profile migration has scoped FKs and preserves canonical contacts
   assert.doesNotMatch(down, /DELETE FROM|DROP TABLE|TRUNCATE/);
 });
 
+test('MySQL contact edit preserves order ownership and loyalty points while checking the new number', {
+  skip: !process.env.DELIVERY_TEST_DATABASE_URL && 'explicit local disposable DELIVERY_TEST_DATABASE_URL required',
+}, async () => {
+  await withDeliveryDatabase(async ({ pool, seedScenario }) => {
+    await seedScenario();
+    const service = buildCustomerPhoneService({
+      repository: buildSqlCustomerPhoneRepository({ pool }),
+      runInTransaction: async work => {
+        const connection = await pool.getConnection();
+        try { await connection.beginTransaction(); const result = await work(connection); await connection.commit(); return result; }
+        catch (error) { await connection.rollback(); throw error; }
+        finally { connection.release(); }
+      },
+    });
+    const old = '+33612345678';
+    const { customer } = await service.resolve({ shopId: 7, phone: old, name: 'Avant correction' });
+    const taken = await service.resolve({ shopId: 7, phone: '0623456789' });
+    await pool.query('UPDATE archives SET customer_profile_id=? WHERE shopid=7 AND id=32', [customer.id]);
+    await pool.query(`INSERT INTO loyalty_members (id,shopid,customer_id,qr,phone_e164,balance,card_state)
+      VALUES (UUID(),7,?,REPEAT('b',64),?,31,'pending')`, [customer.id, old]);
+    await assert.rejects(() => service.updateContact({ shopId: 7, customerId: customer.id, name: 'Non enregistré', phone: taken.phone }),
+      { code: 'CUSTOMER_PHONE_IN_USE' });
+    assert.equal((await service.getSummary({ shopId: 7, customerId: customer.id })).customer.name, 'Avant correction');
+    const edited = await service.updateContact({ shopId: 7, customerId: customer.id, name: 'Camille', phone: '06 34 56 78 90' });
+    assert.deepEqual(edited, { id: customer.id, name: 'Camille', phone: '+33634567890' });
+    const [[archive]] = await pool.query('SELECT CAST(customer_profile_id AS CHAR) AS owner FROM archives WHERE shopid=7 AND id=32');
+    assert.equal(archive.owner, customer.id);
+    const [[member]] = await pool.query('SELECT phone_e164,balance,card_state FROM loyalty_members WHERE shopid=7 AND customer_id=?', [customer.id]);
+    assert.deepEqual({ ...member, balance: Number(member.balance) }, { phone_e164: edited.phone, balance: 31, card_state: 'pending' });
+    assert.equal((await service.resolve({ shopId: 7, phone: edited.phone, verifiedPhoneLogin: true })).customer.id, customer.id);
+    assert.equal((await service.resolve({ shopId: 7, phone: old, verifiedPhoneLogin: true })).status, 'ambiguous');
+  });
+});
+
 test('MySQL phone resolution: concurrency, canonical aliases, tenants, no membership, migration round trip', { skip: !process.env.DELIVERY_TEST_DATABASE_URL && 'explicit local disposable DELIVERY_TEST_DATABASE_URL required; application credentials are never used' }, async () => {
   await withDeliveryDatabase(async ({ pool, seedScenario, readRows }) => {
     await seedScenario();

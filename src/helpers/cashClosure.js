@@ -4,7 +4,7 @@ const moneyOrZero = (value) => {
 };
 
 const roundMoney = (value) => Number(moneyOrZero(value).toFixed(2));
-const { normalizePaymentMethod } = require("./paymentMethod");
+const { normalizePaymentMethod, orderPaymentEntries } = require("./paymentMethod");
 const { standalonePaymentSummary } = require('../modules/m_terminalReports');
 
 const TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z)?$/;
@@ -69,14 +69,15 @@ const buildPaymentSummary = (orders = []) => {
   const totals = new Map();
 
   orders.forEach((order) => {
-    const payment = normalizePaymentMethod(
-      order && order.payment,
-      order && order.payment_provider,
-    ) || "Carte bancaire";
-    const current = totals.get(payment) || { payment, orders_count: 0, total: 0 };
-    current.orders_count += 1;
-    current.total = roundMoney(current.total + moneyOrZero(order && order.subtotal));
-    totals.set(payment, current);
+    const methods = new Set();
+    for (const entry of orderPaymentEntries(order || {})) {
+      const payment = normalizePaymentMethod(entry.payment, entry.payment_provider) || "Carte bancaire";
+      const current = totals.get(payment) || { payment, orders_count: 0, total: 0 };
+      if (!methods.has(payment)) current.orders_count += 1;
+      methods.add(payment);
+      current.total = roundMoney(current.total + moneyOrZero(entry.subtotal));
+      totals.set(payment, current);
+    }
   });
 
   return Array.from(totals.values());
@@ -139,10 +140,13 @@ const buildCashClosureSnapshot = ({
     if (first && (!bounds.opened_at || timestampSortKey(first) < timestampSortKey(bounds.opened_at))) bounds.opened_at = first;
   }
   const payments = buildPaymentSummary(periodOrders);
-  if (standalone.count) {
-    let terminal = payments.find(row => row.payment === 'TPE Stripe');
-    if (!terminal) { terminal = { payment: 'TPE Stripe', orders_count: 0, total: 0 }; payments.push(terminal); }
-    terminal.total = roundMoney(terminal.total + standalone.total);
+  for (const provider of ['stripe', 'mollie']) {
+    const summary = standalonePaymentSummary((standalonePayments || []).filter(row => (row.provider || 'stripe') === provider));
+    if (!summary.count) continue;
+    const label = provider === 'mollie' ? 'TPE Mollie' : 'TPE Stripe';
+    let terminal = payments.find(row => row.payment === label);
+    if (!terminal) { terminal = { payment: label, orders_count: 0, total: 0 }; payments.push(terminal); }
+    terminal.total = roundMoney(terminal.total + summary.total);
   }
 
   return {

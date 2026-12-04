@@ -48,6 +48,57 @@ test('staff sees profile-only as no card and missing profile summaries remain ab
     assert.deepEqual(f.res.body.data[0].clientProfile, summary || undefined);
   }
 });
+test('an unlinked order finds the existing loyalty balance by phone without creating a fiche', async () => {
+  const f = fixture();
+  for (const row of f.rows) {
+    delete row.customer_profile_id;
+    row.phone = '06 12 34 56 78';
+  }
+  const calls = [];
+  const controller = buildDetailOrderController({ findIdentity: async () => f.rows[0], readDetails: async () => f.rows,
+    customerPhone: { findExisting: async scope => { calls.push(scope); return profile; } } });
+  await controller(f.req, f.res);
+  assert.deepEqual(calls, [{ shopId: 7, phone: '06 12 34 56 78' }]);
+  assert.equal(f.res.body.data[0].clientProfile.loyalty.available, 25);
+});
+test('delivery details expose the saved postal address and instructions only to same-shop staff', async () => {
+  for (const mode of ['delivery', 'archive', 'pickup', 'foreign', 'public']) {
+    const f = fixture({ archived: mode === 'archive' });
+    if (mode !== 'pickup') Object.assign(f.rows[0], { fulfillment_type: 'delivery', delivery_id: '21' });
+    if (mode === 'foreign') f.rows[0].shopid = 8;
+    if (mode === 'public') f.req.sessionSubject = 'service_point';
+    const calls = [];
+    const address = { street: '8 rue Test', city: 'Nice', complement: 'Étage 2', instructions: 'Sonner' };
+    const controller = buildDetailOrderController({ archived: mode === 'archive', findIdentity: async () => f.rows[0], readDetails: async () => f.rows,
+      customerPhone: { getSummary: async () => null },
+      readDelivery: async scope => { calls.push(scope); return { delivery: { address_snapshot: JSON.stringify({ ...address, latitude: 43.7, placeId: 'private' }) } }; },
+      addressViews: { hydrate: async ({ addressSnapshot }) => ({ addressSnapshot }) } });
+    await controller(f.req, f.res);
+    if (['delivery', 'archive'].includes(mode)) {
+      assert.deepEqual(calls, [{ shopId: 7, deliveryId: '21' }]);
+      assert.deepEqual(f.res.body.data[0].deliveryAddress, address);
+    } else {
+      assert.deepEqual(calls, [], mode);
+      assert.equal(f.res.body.data?.[0]?.deliveryAddress, undefined, mode);
+    }
+  }
+});
+test('the staff order gets legacy delivery address and phone from the same dossier when omitted from the order', async () => {
+  const f = fixture({ archived: true });
+  for (const row of f.rows) delete row.customer_profile_id;
+  Object.assign(f.rows[0], { fulfillment_type: 'delivery', delivery_id: '21' });
+  const lookups = [];
+  const controller = buildDetailOrderController({ archived: true, findIdentity: async () => f.rows[0], readDetails: async () => f.rows,
+    customerPhone: { findExisting: async scope => { lookups.push(scope); return profile; } },
+    readDelivery: async () => ({ delivery: { address_snapshot: JSON.stringify({ line1: '8 rue Test', apartment: 'B', instructions: 'Sonner' }),
+      contact_snapshot: { phone: '06 12 34 56 78' } } }),
+    addressViews: { hydrate: async ({ addressSnapshot }) => ({ addressSnapshot }) } });
+  await controller(f.req, f.res);
+  assert.equal(f.res.statusCode, 200);
+  assert.deepEqual(f.res.body.data[0].deliveryAddress, { street: '8 rue Test', apartment: 'B', instructions: 'Sonner' });
+  assert.equal(f.res.body.data[0].phone, '06 12 34 56 78');
+  assert.deepEqual(lookups, [{ shopId: 7, phone: '06 12 34 56 78' }]);
+});
 test('archive copies the internal profile without changing authenticated ownership', () => {
   assert.deepEqual(pickArchiveOrderFields({ customer_profile_id: profile.customer.id, customer_account_id: '22' }),
     { customer_profile_id: profile.customer.id, customer_account_id: '22' });

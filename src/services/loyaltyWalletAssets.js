@@ -48,9 +48,9 @@ const buildSqlAssetsRepository = () => {
         await connection.query('INSERT INTO loyalty_wallet_assets (version,shopid) VALUES (?,?)', [assetVersion, shopId]);
         await connection.query(`INSERT INTO loyalty_programs (shopid,config,wallet_asset_version) VALUES (?,?,?)
           ON DUPLICATE KEY UPDATE wallet_asset_version=VALUES(wallet_asset_version),version=version+1`, [shopId, JSON.stringify(normalizeProgram()), assetVersion]);
-        await connection.query('UPDATE loyalty_members SET revision=revision+1 WHERE shopid=?', [shopId]);
+        await connection.query("UPDATE loyalty_members SET revision=revision+1 WHERE shopid=? AND card_state<>'pending'", [shopId]);
         await connection.query(`INSERT IGNORE INTO loyalty_wallet_jobs (shopid,member_id,revision,next_attempt_at,created_at)
-          SELECT shopid,id,revision,UTC_TIMESTAMP(),UTC_TIMESTAMP() FROM loyalty_members WHERE shopid=?`, [shopId]);
+          SELECT shopid,id,revision,UTC_TIMESTAMP(),UTC_TIMESTAMP() FROM loyalty_members WHERE shopid=? AND card_state<>'pending'`, [shopId]);
         await connection.commit();
       } catch (error) { await connection.rollback(); throw error; } finally { connection.release(); }
     },

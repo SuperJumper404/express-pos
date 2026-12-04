@@ -79,6 +79,8 @@ const buildTerminalCardTicket = (session, intent = null) => {
     ...Object.fromEntries(Object.entries(freshDetails).filter(([, value]) => value != null)) };
   return {
     ...details,
+    ...(session?.provider === "mollie" && { provider: "mollie", providerPaymentId: session.mollie_payment_id,
+      providerTerminalId: session.mollie_terminal_id }),
     chargeId: safeText(charge.id) || safeText(session && session.stripe_charge_id),
     terminalPaymentId: session && session.id,
     amountCents: session && session.amount_cents,
