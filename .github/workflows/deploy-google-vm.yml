@@ -72,6 +72,38 @@ jobs:
           cd "$APP_DIR"
           if [[ "$OPERATION" == preflight ]]; then
             compose ps
+            docker inspect --format '{{range .NetworkSettings.Networks}}{{println .Gateway .IPAddress}}{{end}}' "$APP_CONTAINER" |
+              while read -r gateway address; do
+                if [[ -n "$gateway" ]]; then printf 'Backend network: gateway=%s address=%s\n' "$gateway" "$address"; fi
+              done
+            docker exec -i "$APP_CONTAINER" node - <<'PROBE'
+          const fs = require("node:fs");
+          const peers = new Set();
+          const sample = () => {
+            for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+              if (!fs.existsSync(file)) continue;
+              for (const line of fs.readFileSync(file, "utf8").split("\n").slice(1)) {
+                const [, local, remote, state] = line.trim().split(/\s+/);
+                if (!local?.endsWith(":138D") || !["01", "06", "08"].includes(state)) continue;
+                const value = remote.split(":")[0];
+                if (value.length === 8 || value.startsWith("0000000000000000FFFF0000")) {
+                  peers.add(value.slice(-8).match(/../g).reverse().map(byte => parseInt(byte, 16)).join("."));
+                }
+              }
+            }
+          };
+          (async () => {
+            const interval = setInterval(sample, 5);
+            try {
+              for (let count = 0; count < 8; count++) {
+                const response = await fetch("https://api.smarteat.fr/baseurl/api/v1/testapi", { signal: AbortSignal.timeout(2500) });
+                if (!response.ok) throw new Error("Public ingress probe failed");
+                await response.arrayBuffer();
+              }
+            } finally { clearInterval(interval); }
+            console.log("Observed backend socket peers: " + [...peers].sort().join(","));
+          })().catch(() => { console.log("Public ingress probe unavailable."); });
+          PROBE
             CHECK_DIR=$(mktemp -d)
             trap 'rm -rf -- "$CHECK_DIR"' EXIT
             git clone --quiet --branch "$BRANCH" https://github.com/SuperJumper404/express-pos.git "$CHECK_DIR/source"
