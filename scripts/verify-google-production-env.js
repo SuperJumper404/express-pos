@@ -1,4 +1,5 @@
 const { X509Certificate, createPrivateKey, createPublicKey } = require("node:crypto");
+const { isIP } = require("node:net");
 const { readMollieConfig } = require("../src/services/mollieOAuth");
 
 const env = process.env;
@@ -8,13 +9,16 @@ const configured = key => Boolean(env[key]?.trim()) && !env[key].startsWith("enc
 const productionOrigins = ["https://caisse.smarteat.fr", "https://app.smarteat.fr"];
 const allowedOrigins = (env.CUSTOMER_ALLOWED_ORIGINS || "").split(",").map(value => value.trim());
 
-for (const key of ["DATABASE_URL", "MYSQL_ROOT_PASSWORD", "GOOGLE_PLACES_API_KEY", "CUSTOMER_TRUSTED_PROXIES",
+for (const key of ["DATABASE_URL", "MYSQL_ROOT_PASSWORD", "GOOGLE_PLACES_API_KEY",
   "APPLE_WALLET_PASS_TYPE_ID", "APPLE_WALLET_TEAM_ID", "TEXTBEE_API_KEY"]) {
   check(key, configured(key));
 }
 for (const key of ["DELIVERY_TOKEN_SECRET", "CUSTOMER_AUTH_SECRET", "RECEIPT_SMS_LINK_SECRET"]) {
   check(key, configured(key) && Buffer.byteLength(env[key]) >= 32);
 }
+check("Customer session signing key separation", env.CUSTOMER_AUTH_SECRET !== env.JWTKEY);
+check("CUSTOMER_TRUSTED_PROXIES", configured("CUSTOMER_TRUSTED_PROXIES")
+  && env.CUSTOMER_TRUSTED_PROXIES.split(",").every(value => isIP(value.trim())));
 check("CUSTOMER_ALLOWED_ORIGINS", productionOrigins.every(origin => allowedOrigins.includes(origin))
   && allowedOrigins.every(origin => productionOrigins.includes(origin)));
 check("RECEIPT_SMS_PUBLIC_ORIGIN", productionOrigins.includes(env.RECEIPT_SMS_PUBLIC_ORIGIN));
