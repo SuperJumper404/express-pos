@@ -102,3 +102,57 @@ test("a grouped receipt has its own SMS scope and shares every order without pri
     assert.equal(Number(share.settlement_id), settlementId);
   });
 });
+
+test("standalone TPE receipts share only confirmed payments and masked card details", {
+  skip: !process.env.DELIVERY_TEST_DATABASE_URL,
+}, async () => {
+  await withDeliveryDatabase(async ({ pool, seedScenario }) => {
+    await seedScenario({ legacy: true });
+    const seedPayment = async (provider, overrides = {}) => {
+      const [result] = await pool.query("INSERT INTO stripe_terminal_payments SET ?", [{
+        shopid: 7, provider, terminal_reader_id: 21, cashier_user_id: 10, payment_kind: "standalone",
+        idempotency_key: randomUUID(), stripe_connected_account_id: "PRIVATE_ACCOUNT",
+        status: "succeeded", amount_cents: 233, application_fee_amount: 0, currency: "eur", reader_label: "Comptoir",
+        confirmed_at: "2026-12-03 14:36:00",
+        card_receipt_details: JSON.stringify({
+          brand: "visa", funding: "credit", last4: "4242", pan: "PRIVATE_PAN", authorizationCode: "PRIVATE_AUTH",
+        }),
+        ...overrides,
+      }]);
+      return result.insertId;
+    };
+    const stripe = await seedPayment("stripe");
+    const mollie = await seedPayment("mollie", { card_receipt_details: null, mollie_payment_id: "PRIVATE_MOLLIE_ID" });
+    const pending = await seedPayment("stripe", { status: "processing" });
+    const attached = await seedPayment("stripe", { payment_kind: "order" });
+    const sentLinks = [];
+    const service = buildReceiptSms({
+      connection: pool,
+      config: () => ({ origin: "https://staging.example.test", secret: "test".repeat(12) }),
+      providers: { available: () => true, textbee: { send: async (_, message) => {
+        sentLinks.push(message.split(" : ")[1]);
+        return { state: "sent" };
+      } } },
+    });
+    const input = { terminalPaymentId: stripe, shopId: 7, requestId: randomUUID(), phone: "+33612345678" };
+    await assert.rejects(service.queue({ ...input, shopId: 8 }), { code: "RECEIPT_NOT_FOUND" });
+    for (const id of [pending, attached]) {
+      await assert.rejects(service.queue({ ...input, terminalPaymentId: id }), { code: "RECEIPT_NOT_FOUND" });
+    }
+    assert.deepEqual(await service.queue(input), await service.queue(input));
+    const other = { ...input, terminalPaymentId: mollie, requestId: randomUUID() };
+    await service.queue(other);
+    await service.run();
+    assert.equal(sentLinks.length, 2);
+    assert.equal((await service.status(input)).status, "sent");
+    await assert.rejects(service.status({ ...input, shopId: 8 }), { code: "RECEIPT_NOT_FOUND" });
+    const tokens = sentLinks.map(url => new URL(url).hash.slice(1));
+    const receipts = await Promise.all(tokens.map(token => service.open(token)));
+    const card = receipts.find(receipt => receipt.terminalPayment.id === stripe).terminalPayment;
+    assert.equal(card.amountCents, 233);
+    assert.equal(card.readerLabel, "Comptoir");
+    assert.deepEqual(card.cardTicket, { brand: "visa", last4: "4242", funding: "credit" });
+    assert.deepEqual(receipts.find(receipt => receipt.terminalPayment.id === mollie).terminalPayment.cardTicket, {});
+    assert.doesNotMatch(JSON.stringify(receipts), /PRIVATE_/);
+  });
+});

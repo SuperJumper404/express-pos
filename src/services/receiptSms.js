@@ -6,6 +6,7 @@ const DomainError = require("../helpers/domainError");
 const { buildReceiptSmsProviders } = require("./receiptSmsProviders");
 const { buildCashRegisterSettlementModule } = require("../modules/m_cashRegisterSettlements");
 const { receiptDto } = require("./cashRegisterSettlements");
+const { parseTerminalCardReceiptDetails } = require("../helpers/stripeTerminalCardTicket");
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const unavailable = () => new DomainError(503, "RECEIPT_SMS_UNAVAILABLE", "L’envoi de tickets par SMS est indisponible.");
@@ -74,9 +75,11 @@ const publicSettlement = (receipt, shopInfo) => {
   };
 };
 
-const target = ({ archiveId, settlementId }) => settlementId == null
-  ? { field: "archive_id", id: archiveId }
-  : { field: "settlement_id", id: settlementId };
+const target = ({ archiveId, settlementId, terminalPaymentId }) => {
+  if (terminalPaymentId != null) return { field: "terminal_payment_id", id: terminalPaymentId };
+  if (settlementId != null) return { field: "settlement_id", id: settlementId };
+  return { field: "archive_id", id: archiveId };
+};
 const dto = row => ({ requestId: row.request_id, provider: row.provider, status: row.state });
 
 const buildReceiptSms = ({
@@ -92,7 +95,16 @@ const buildReceiptSms = ({
       AND COALESCE(hidden_from_history, 0) = 0`, [archiveId, shopId]);
     if (!row) throw missing();
   };
+  const loadTerminalPayment = async (db, { terminalPaymentId, shopId }) => {
+    const [payment] = await query(db, `SELECT id, reader_label, amount_cents, created_at, confirmed_at, card_receipt_details
+      FROM stripe_terminal_payments WHERE id = ? AND shopid = ? AND payment_kind = 'standalone' AND status = 'succeeded'`,
+    [terminalPaymentId, shopId]);
+    if (!payment) throw missing();
+    return payment;
+  };
+
   const assertTarget = async (db, scope) => {
+    if (scope.terminalPaymentId != null) return loadTerminalPayment(db, scope);
     if (scope.settlementId == null) return assertArchive(db, scope);
     const [row] = await query(db, "SELECT id FROM cash_register_settlements WHERE id = ? AND shopid = ?",
       [scope.settlementId, scope.shopId]);
@@ -105,7 +117,7 @@ const buildReceiptSms = ({
       [id, scope.shopId, scope.requestId]))[0];
   };
 
-  const queue = ({ archiveId, settlementId, shopId, phone, requestId }) => {
+  const queue = ({ archiveId, settlementId, terminalPaymentId, shopId, phone, requestId }) => {
     const cfg = config();
     if (typeof requestId !== "string" || !uuid.test(requestId)) {
       throw new DomainError(422, "RECEIPT_SMS_INVALID", "Cette demande d’envoi est invalide.");
@@ -113,7 +125,7 @@ const buildReceiptSms = ({
     let destination;
     try { destination = normalizeCustomerDestination({ channel: "sms", value: phone, countryCode: "FR" }); }
     catch (_) { throw new DomainError(422, "RECEIPT_SMS_PHONE", "Vérifiez le numéro de téléphone."); }
-    const scope = { archiveId, settlementId, shopId, requestId };
+    const scope = { archiveId, settlementId, terminalPaymentId, shopId, requestId };
     const { field, id } = target(scope);
     return transaction(async db => {
       await query(db, "SELECT id FROM shop WHERE id = ? FOR UPDATE", [shopId]);
@@ -133,9 +145,9 @@ const buildReceiptSms = ({
         ORDER BY created_at DESC LIMIT 1`, [id, shopId, destination]);
       if (recent) return dto(recent);
       await query(db, `INSERT INTO receipt_sms
-        (id,shop_id,archive_id,settlement_id,request_id,destination,created_at,next_check_at,expires_at)
-        VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP() + INTERVAL 30 DAY)`,
-      [randomUUID(), shopId, archiveId ?? null, settlementId ?? null, requestId, destination]);
+        (id,shop_id,archive_id,settlement_id,terminal_payment_id,request_id,destination,created_at,next_check_at,expires_at)
+        VALUES (?,?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP() + INTERVAL 30 DAY)`,
+      [randomUUID(), shopId, archiveId ?? null, settlementId ?? null, terminalPaymentId ?? null, requestId, destination]);
       return { requestId, provider: "textbee", status: "queued" };
     });
   };
@@ -150,12 +162,27 @@ const buildReceiptSms = ({
     const { secret } = config();
     if (!uuid.test(id || "") || !/^[a-zA-Z0-9_-]{43}$/.test(proof || "") || extra !== undefined ||
         !(secret?.length >= 32) || !timingSafeEqual(Buffer.from(proof), Buffer.from(makeProof(id, secret)))) throw missing();
-    const [share] = await query(connection, `SELECT archive_id, settlement_id, shop_id FROM receipt_sms WHERE id = ?
+    const [share] = await query(connection, `SELECT archive_id, settlement_id, terminal_payment_id, shop_id FROM receipt_sms WHERE id = ?
       AND expires_at > UTC_TIMESTAMP() AND state IN ('sending','pending','sent','delivered','uncertain')`, [id]);
     if (!share) throw missing();
     const [shop] = await query(connection, `SELECT shop_name,shop_phone,shop_adress,shop_siret,shop_naf,
       shop_vat_number,activate_tva,cash_register_number,receipt_review_qr_url,receipt_review_qr_label
       FROM shop WHERE id = ?`, [share.shop_id]);
+    if (share.terminal_payment_id != null) {
+      if (!shop) throw missing();
+      const payment = await loadTerminalPayment(connection, { terminalPaymentId: share.terminal_payment_id, shopId: share.shop_id });
+      return {
+        terminalPayment: {
+          id: Number(payment.id),
+          readerLabel: payment.reader_label,
+          amountCents: Number(payment.amount_cents),
+          createdAt: payment.created_at,
+          confirmedAt: payment.confirmed_at,
+          cardTicket: pick(parseTerminalCardReceiptDetails(payment.card_receipt_details), ["brand", "last4", "funding"]),
+        },
+        shopInfo: pick(shop, ["shop_name"]),
+      };
+    }
     if (share.settlement_id != null) {
       const receipt = await readSettlement({ settlementId: Number(share.settlement_id), shopId: share.shop_id });
       return publicSettlement(receipt, shop);

@@ -28,6 +28,7 @@ router.post("/receipt-sms/open", route(req => service.open(req.body?.token)));
 for (const [path, field, authorize] of [
   ["/receipts/:id/sms", "archiveId", authorizeHistory],
   ["/cash-register/settlements/:id/sms", "settlementId", authorizeCashRegister],
+  ["/terminal-payments/:id/sms", "terminalPaymentId", authorizeHistory],
 ]) {
   router.post(path, authentication, authorize,
     route(req => service.queue({ ...scope(req, field), phone: req.body?.phone, requestId: req.body?.requestId }), 202));
