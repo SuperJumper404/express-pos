@@ -1,8 +1,7 @@
 const multer = require('multer');
 const { staffScope } = require('./c_loyalty');
 const { custom, failed } = require('../helpers/response');
-const { buildLoyaltyWalletAssets } = require('../services/loyaltyWalletAssets');
-const fields = ['icon', 'icon2x', 'icon3x', 'logo', 'logo2x', 'logo3x', 'strip', 'strip2x', 'strip3x'];
+const { buildLoyaltyWalletAssets, walletAssetFields: fields } = require('../services/loyaltyWalletAssets');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: fields.length, fields: 0 } }).fields(fields.map(name => ({ name, maxCount: 1 })));
 const buildLoyaltyAssetsController = ({ assets = buildLoyaltyWalletAssets() } = {}) => ({
   publish(req, res) {
@@ -25,6 +24,15 @@ const buildLoyaltyAssetsController = ({ assets = buildLoyaltyWalletAssets() } = 
       if (!files[req.params.name]) return res.sendStatus(404);
       return res.type('image/png').send(files[req.params.name]);
     } catch (failure) { return failed(res, 'Unable to read Wallet artwork', failure.code || 'LOYALTY_UNAVAILABLE', failure.status || 503); }
+  },
+  async googleLogo(req, res) {
+    try {
+      const shopId = /^[1-9]\d*$/.test(req.params.shopId) ? Number(req.params.shopId) : null;
+      const bytes = await assets.readGoogleLogo({ shopId, assetVersion: req.params.version });
+      return res.set('Cache-Control', 'public, max-age=31536000, immutable').type('image/png').send(bytes);
+    } catch (failure) {
+      return res.set('Cache-Control', 'no-store').sendStatus(failure.status === 404 ? 404 : 503);
+    }
   },
 });
 module.exports = { buildLoyaltyAssetsController };

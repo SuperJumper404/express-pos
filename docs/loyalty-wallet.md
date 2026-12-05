@@ -11,6 +11,8 @@ La base SmartEat reste la source de vérité. Apple et Google affichent la même
 
 Le mode `development` produit de vraies cartes signées avec la mention TEST si les accès sont fournis ; Google impose également ses restrictions Demo Mode. Sans accès, aucun lien Google ni pass Apple factice n'est fourni. Ne fournir des accès de production qu'après validation explicite.
 
+L’import du logo Google Wallet utilise l’origine HTTPS de `APPLE_WALLET_WEB_SERVICE_URL` pour héberger le PNG. Les installations Google Wallet seules peuvent renseigner `GOOGLE_WALLET_PUBLIC_API_URL` avec l’URL publique HTTPS de leur API.
+
 ## Apple
 
 Fournir Pass Type ID, Team ID, certificat PEM associé au Pass Type ID, clé privée PEM (passphrase possible), certificat intermédiaire WWDR PEM actuel, et un répertoire d'images PNG contenant `icon.png` et `icon@2x.png`. `icon@3x.png` et les logos sont facultatifs. OpenSSL doit être installé sur le serveur et accessible via `LOYALTY_OPENSSL_PATH` ; aucune dépendance npm supplémentaire n'est ajoutée.
