@@ -1,6 +1,8 @@
 const DomainError = require('../helpers/domainError');
 const { isIP } = require('node:net');
 
+const minimumQrAmountCents = method => method === 'bancontact' ? 2 : method === 'paybybank' ? 1 : 50;
+
 function trustedUrl(value) {
   try {
     const url = new URL(value);
@@ -59,4 +61,4 @@ function transitionForSession(status, paymentStatus) {
   return 'awaiting_payment';
 }
 
-module.exports = { sessionBody, trustedUrl, verifyResource, transitionForSession, bankPaymentBody, bankCheckoutUrl };
+module.exports = { sessionBody, trustedUrl, verifyResource, transitionForSession, bankPaymentBody, bankCheckoutUrl, minimumQrAmountCents };

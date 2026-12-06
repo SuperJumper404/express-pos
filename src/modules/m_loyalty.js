@@ -358,14 +358,16 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       if (!await repository.sourceOrder({ shopId, orderId: orderValid(orderId), connection })) throw missing();
       return attachTo({ shopId, orderId, member: await memberFor({ shopId, memberId, connection }), connection });
     },
-    async previewReward({ connection, shopId, memberId, rewardId, subtotalCents, lines }) {
-      const member = await memberFor({ shopId, memberId, connection });
+    async previewReward({ connection, shopId, memberId, customerId, expectedMemberId, rewardId, subtotalCents, otherDiscountCents, lines }) {
+      if (!!memberId === !!customerId) throw invalid();
+      const member = await memberFor({ shopId, memberId, customerId, connection });
+      if (expectedMemberId && member.id !== expectedMemberId) throw missing();
       const program = await programFor({ shopId, connection });
       if (!program.enabled) throw conflict('LOYALTY_DISABLED', 'Loyalty disabled');
-      return { ...(rewardId ? evaluateLoyaltyReward({ program, member, rewardId, subtotalCents, lines, now: clock().getTime() })
+      return { ...(rewardId ? evaluateLoyaltyReward({ program, member, rewardId, subtotalCents, otherDiscountCents, lines, now: clock().getTime() })
         : { reward: null, pointsCost: 0, discountCents: 0 }), programVersion: Number(program.version) };
     },
-    reserve: ({ shopId, orderId, rewardId, confirmed, expectedPointsCost, expectedProgramVersion, connection: existingConnection }) => {
+    reserve: ({ shopId, orderId, rewardId, confirmed, expectedPointsCost, expectedProgramVersion, expectedDiscountCents, connection: existingConnection }) => {
       const reserveIn = async connection => {
       if (confirmed !== true) throw new DomainError(422, 'LOYALTY_CONFIRMATION_REQUIRED', 'Explicit confirmation required');
       const source = await repository.sourceOrder({ shopId, orderId: orderValid(orderId), connection }); if (!source) throw missing();
@@ -383,7 +385,10 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       const lines = await repository.lines({ shopId, orderId, connection });
       const { reward, discountCents } = evaluateLoyaltyReward({ program, member, rewardId, subtotalCents, lines,
         otherDiscountCents: Math.round(Number(source.discount_amount || 0) * 100), now: clock().getTime() });
-      if (expectedPointsCost !== undefined && reward.points !== expectedPointsCost) throw conflict('LOYALTY_REQUOTE_REQUIRED', 'Confirm updated loyalty reward');
+      if ((expectedPointsCost !== undefined && reward.points !== expectedPointsCost)
+        || (expectedDiscountCents !== undefined && discountCents !== expectedDiscountCents)) {
+        throw conflict('LOYALTY_REQUOTE_REQUIRED', 'Confirm updated loyalty reward');
+      }
       const expiresAt = new Date(clock().getTime() + 15 * 60000).toISOString();
       Object.assign(order, { status: 'reserved', rule_snapshot: { ...program, lines }, reward_snapshot: reward, points_cost: reward.points,
         discount_cents: discountCents, reservation_expires_at: expiresAt });
@@ -394,14 +399,16 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       };
       return existingConnection ? reserveIn(existingConnection) : transaction({ shopId }, reserveIn);
     },
-    async applyCheckoutReward({ connection, shopId, orderId, customerId, memberId, rewardId, confirmed, expectedPointsCost, expectedProgramVersion }) {
+    async applyCheckoutReward({ connection, shopId, orderId, customerId, memberId, expectedMemberId, rewardId,
+      confirmed, expectedPointsCost, expectedProgramVersion, expectedDiscountCents }) {
       if (!connection) throw invalid(); scopeValid({ shopId }); orderId = orderValid(orderId);
       if (!!customerId === !!memberId) throw invalid();
-      if (memberId) await service.attachIdentifiedOrder({ connection, shopId, orderId, memberId });
-      else await service.attachCustomerOrder({ connection, shopId, orderId, customerId });
+      const attached = memberId ? await service.attachIdentifiedOrder({ connection, shopId, orderId, memberId })
+        : await service.attachCustomerOrder({ connection, shopId, orderId, customerId });
+      if (!attached || (expectedMemberId && attached.memberId !== expectedMemberId)) throw missing();
       const source = await repository.sourceOrder({ shopId, orderId, connection });
       const lines = await repository.checkoutLines({ shopId, orderId, connection });
-      const result = await service.reserve({ connection, shopId, orderId, rewardId, confirmed, expectedPointsCost, expectedProgramVersion });
+      const result = await service.reserve({ connection, shopId, orderId, rewardId, confirmed, expectedPointsCost, expectedProgramVersion, expectedDiscountCents });
       const subtotalCents = integer(Math.round(Number(source.subtotal) * 100));
       // Includes previous normal discounts but never delivery fees: delivery checkout must be rejected by its caller.
       const discountedLines = allocateDiscount(lines, result.discountCents);

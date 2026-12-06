@@ -215,9 +215,9 @@ const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepositor
       if (!validShop(shopId) || !validId(customerId)) return null;
       return summary(await repository.readSummary({ shopId, customerId, connection }));
     },
-    async findExisting({ shopId, phone } = {}) {
+    async findExisting({ shopId, phone, connection } = {}) {
       try {
-        const result = await service.resolve({ shopId, phone, readOnly: true });
+        const result = await service.resolve({ shopId, phone, readOnly: true, connection });
         return result?.customer ? result : null;
       } catch (error) {
         if (error instanceof DomainError && error.code === 'CUSTOMER_PHONE_INVALID') return null;

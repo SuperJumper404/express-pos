@@ -42,6 +42,7 @@ const {
 const {
   buildCheckoutController,
   createCheckout,
+  previewLoyaltyCheckout,
 } = require("../modules/m_checkout");
 const {
   transitionOrderStatus,
@@ -58,6 +59,7 @@ const { mGetShopInfo } = require("../modules/m_shop");
 exports.checkout = buildCheckoutController({
   checkout: { createCheckout },
 });
+exports.previewLoyaltyCheckout = buildCheckoutController({ checkout: { previewLoyaltyCheckout }, preview: true });
 
 const requireDeliveryStaff = (req, manualSettlement) => {
   const account = req.currentUser;

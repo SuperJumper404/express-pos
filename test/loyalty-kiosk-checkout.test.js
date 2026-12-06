@@ -5,7 +5,7 @@ const { buildLoyalty } = require('../src/modules/m_loyalty');
 const { normalizeProgram } = require('../src/helpers/loyalty');
 const memberId = '00000000-0000-4000-8000-000000000001';
 
-function fixture(value = 200, { phoneCustomer = false } = {}) {
+function fixture(value = 200, { phoneCustomer = false, customerPhone } = {}) {
   let state = { member: { id: memberId, shopid: 7, customer_id: '10', qr: 'a'.repeat(64), card_number: '0001234567890123', balance: 50, reserved: 0, revision: 1 }, orders: [], details: [], loyaltyOrders: [], ledger: [] };
   let tail = Promise.resolve();
   const connection = { query: async sql => [phoneCustomer && /SELECT CAST\(id AS CHAR\).*FROM customers/.test(sql) ? [{ id: '10' }] : []] };
@@ -17,7 +17,7 @@ function fixture(value = 200, { phoneCustomer = false } = {}) {
   let version = 1;
   const loyaltyRepository = {
     lockShop: async () => {}, program: async () => ({ config: program, version }),
-    member: async ({ shopId, memberId: id }) => shopId === 7 && (!id || id === memberId) ? state.member : null,
+    member: async ({ shopId, memberId: id, customerId }) => shopId === 7 && ((id && id === memberId) || customerId === state.member.customer_id) ? state.member : null,
     saveMember: async ({ connection, ...member }) => Object.assign(state.member, member), history: async () => state.ledger,
     sourceOrder: async ({ shopId, orderId }) => state.orders.find(o => o.shopid === shopId && o.id === Number(orderId)),
     order: async ({ shopId, orderId }) => state.loyaltyOrders.find(o => o.shopid === shopId && o.order_id === Number(orderId)),
@@ -41,7 +41,7 @@ function fixture(value = 200, { phoneCustomer = false } = {}) {
     insertOrderDetail: async ({ detail }) => { const id = state.details.length + 1; state.details.push({ id, ...detail }); return { insertId: id }; },
     lockExpiredReservations: async () => [],
   };
-  const checkout = buildCheckoutModule({ repository, withTransaction: transact, loyalty, getResolvedProductConfigurations: async () => new Map() });
+  const checkout = buildCheckoutModule({ repository, withTransaction: transact, loyalty, customerPhone, getResolvedProductConfigurations: async () => new Map() });
   const input = { shopId: 7, sessionSubject: 'service_point', servicePointId: 5, orderSource: 'borne', customer: { name: 'Client', phone: '0612345678' }, items: [{ productId: 21, quantity: 1, selectedChoiceIds: [] }], expectedTotal: 10, paymentMode: 'stripe_terminal_kiosk', clientOrderToken: 'attempt-1', loyaltyMemberId: memberId, loyaltyRewardId: 'coffee', loyaltyConfirmed: true, loyaltyExpectedDiscountCents: value, loyaltyExpectedPointsCost: 30, loyaltyProgramVersion: 1 };
   return { checkout, loyalty, input, state: () => state, program, repository, transact, setVersion: value => { version = value; } };
 }

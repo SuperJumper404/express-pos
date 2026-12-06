@@ -6,6 +6,7 @@ const CANONICAL_PAYMENT_METHODS = Object.freeze([
   "Chèque",
   "Ticket restaurant",
 ]);
+const LOYALTY_PAYMENT_METHOD = "Récompense fidélité";
 
 const foldPaymentText = (value) => String(value || "")
   .trim()
@@ -17,6 +18,7 @@ const foldPaymentText = (value) => String(value || "")
 const normalizePaymentMethod = (payment, provider) => {
   const paymentKey = foldPaymentText(payment);
   const providerKey = foldPaymentText(provider);
+  if (providerKey === "loyalty") return LOYALTY_PAYMENT_METHOD;
 
   if (providerKey === "mollie_terminal" || paymentKey.includes("tpe mollie")) return "TPE Mollie";
   if (
@@ -73,6 +75,7 @@ const orderPaymentEntries = (order = {}) => {
 
 module.exports = {
   CANONICAL_PAYMENT_METHODS,
+  LOYALTY_PAYMENT_METHOD,
   normalizePaymentMethod,
   normalizePaymentMethods,
   orderPaymentEntries,

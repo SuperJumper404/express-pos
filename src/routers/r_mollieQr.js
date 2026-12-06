@@ -10,6 +10,7 @@ const { mGetShopInfo } = require('../modules/m_shop');
 const { getMollieBankMethods } = require('../modules/m_paymentProvider');
 const { getMollieConnection, requestMollie } = require('../services/mollieApi');
 const qr = require('../services/mollieQr');
+const { minimumQrAmountCents } = require('../services/mollieQrDomain');
 
 const router = express.Router();
 const path = '/mollie/payments/qr-table';
@@ -88,6 +89,7 @@ router.post(path, authentication, requireTable, attachCustomer, requireCustomerC
   const checkout = await createCheckout({
     ...input, shopId: req.shopid, actorId: req.id, sessionSubject: req.sessionSubject,
     servicePointId: req.servicePointId, orderSource: req.orderSource, ...(customer && { verifiedCustomer: customer }),
+    minimumMollieAmountCents: minimumQrAmountCents(bankMethod),
     async reserveMollieAttempt(context) {
       const [[shop]] = await context.connection.query('SELECT kitchen_closed FROM shop WHERE id=?', [req.shopid]);
       if (!shop || [1, true, '1', 'true'].includes(shop.kitchen_closed)) throw new DomainError(422, 'KITCHEN_CLOSED', 'La cuisine est fermée.');
