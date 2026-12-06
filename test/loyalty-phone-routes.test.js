@@ -54,6 +54,40 @@ test('table phone routes open a card without customer login, protect Wallet and 
   assert.equal(calls.filter(c => c[0] === 'enroll').length, 1);
 });
 
+test('checkout card restoration binds the shop cookie and leaves unenrolled customers without a session', async () => {
+  const session = sessions();
+  const issued = session.create({ shopId: 7, customerId: '10', memberId });
+  const program = { enabled: true };
+  const calls = [];
+  const controller = controllers.buildLoyaltyPhoneController({ sessions: session, allowedOrigins: [origin],
+    tableContext: { read: async () => ({ servicePointId: 3 }) }, access: { lookupQuota: async () => {} },
+    loyalty: {
+      getProgram: async () => program,
+      enrollPhone: async input => {
+        calls.push(input);
+        return input.phone === '0612345678' ? { member: { id: memberId, program }, customerId: '10' } : { member: null };
+      },
+    },
+  });
+  const headers = { origin, 'x-table-session': 'table-7', cookie: `__Host-smarteat_loyalty_7=${issued.rawToken}` };
+  let res = response();
+  await controller.enroll(req({ headers, body: { phone: '0612345678', restoreOnly: true } }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls[0].loyaltySession.memberId, memberId);
+  assert.equal(res.body.data.session.csrfToken, issued.session.csrfToken);
+  assert.equal(res.headers['Set-Cookie'], undefined);
+  res = response();
+  await controller.enroll(req({ headers, body: { phone: '0699999999', restoreOnly: true } }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.member, null);
+  assert.equal(res.body.data.session, null);
+  assert.equal(res.headers['Set-Cookie'], undefined);
+  res = response();
+  await controller.enroll(req({ headers, body: { phone: '0612345678', restoreOnly: true, loyaltySession: { memberId } } }), res);
+  assert.equal(res.statusCode, 422);
+  assert.equal(calls.length, 2);
+});
+
 test('phone checkout authority is server-bound to table scope and CSRF, never to posted customer ids', async () => {
   assert.equal(typeof checkoutMiddleware.buildLoyaltyPhoneCheckout, 'function');
   const session = sessions(), issued = session.create({ shopId: 7, customerId: '10', memberId });

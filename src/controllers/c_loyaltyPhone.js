@@ -48,7 +48,8 @@ const buildLoyaltyPhoneController = ({ loyalty = require('../modules/m_loyalty')
     }),
     enroll: endpoint(async (req, res, shopId) => {
       if (!originAllowed(req)) throw denied('LOYALTY_FORBIDDEN');
-      const body = fields(req, ['phone', 'countryCode', 'marketingConsent']);
+      const body = fields(req, ['phone', 'countryCode', 'marketingConsent', 'restoreOnly']);
+      if (body.restoreOnly !== undefined && typeof body.restoreOnly !== 'boolean') throw invalid();
       const table = await tableContext.read({ shopId, token: req.headers['x-table-session'] });
       if (!table) throw denied('LOYALTY_TABLE_REQUIRED');
       await access.lookupQuota({ shopId, actorKey: `phone-ip:${req.ip}`, audience: 'kiosk' });
@@ -58,7 +59,13 @@ const buildLoyaltyPhoneController = ({ loyalty = require('../modules/m_loyalty')
       const verifiedSessionId = customer && customerSessions.verifyCsrf({
         session: customer, token: req.headers['x-csrf-token'], origin: req.headers.origin,
       }) ? customer.id : null;
-      const { member, customerId } = await loyalty.enrollPhone({ shopId, ...body, ...(verifiedSessionId && { verifiedSessionId }) });
+      const loyaltySession = body.restoreOnly ? sessionFor(req, shopId) : null;
+      const { member, customerId } = await loyalty.enrollPhone({ shopId, ...body,
+        ...(verifiedSessionId && { verifiedSessionId }), ...(loyaltySession && { loyaltySession }) });
+      if (!member) return { member: null, program: await loyalty.getProgram({ shopId }), session: null, canEnroll: true };
+      if (loyaltySession && loyaltySession.memberId === member.id && String(loyaltySession.customerId) === String(customerId)) {
+        return { member, program: member.program, session: sessions.describe(loyaltySession), canEnroll: true };
+      }
       const issued = sessions.create({ shopId, customerId, memberId: member.id });
       setLoyaltyPhoneCookie(req, res, issued);
       return { member, program: member.program, session: issued.session, canEnroll: true };
