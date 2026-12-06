@@ -19,6 +19,7 @@ routers
     next();
   }, authentication, recoverQrCheckout)
   .post("/orders/checkout", authentication, attachCheckoutCustomerSession, requireCustomerCsrfIfPresent, orders.checkout)
+  .post("/orders/checkout/loyalty-preview", authentication, attachCheckoutCustomerSession, requireCustomerCsrfIfPresent, orders.previewLoyaltyCheckout)
   // Legacy split-write endpoints. New checkout clients must use /orders/checkout.
   .post("/orders", authentication, orders.addOrder)
   .post("/detailorder", authentication, orders.addDetailOrder)

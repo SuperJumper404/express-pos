@@ -135,4 +135,18 @@ assert.throws(
   /Moyen de paiement requis/,
 );
 
+assert.deepStrictEqual(
+  buildCashRegisterArchiveFields({
+    order: { payment_status: "paid", payment: "Récompense fidélité", payment_provider: "loyalty" },
+    paymentMethod: "Carte bancaire",
+  }),
+  {
+    payment: "Récompense fidélité",
+    payment_status: "paid",
+    payment_provider: "loyalty",
+    stripe_payment_intent_id: null,
+    used_payment_method: "Récompense fidélité",
+  },
+);
+
 console.log("cashRegisterPayment tests passed");
