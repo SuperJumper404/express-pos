@@ -1482,8 +1482,9 @@ const legacyAllArchivedOrdersWithDetails = module.exports.mAllArchivedOrdersWith
 const legacyAllArchivedOrders = module.exports.mAllArchivedOrders;
 const legacyAllOrders = module.exports.mAllOrder;
 // Preflight reads contain no address/details and never use a caller-less shop fallback.
-module.exports.findLegacyReadIdentity = async ({ id, shopId, archived = false }) => {
+module.exports.findLegacyReadIdentity = async ({ id, shopId, archived = false, includeLoyaltyGift = false }) => {
   const rows = await queryResult(null, `SELECT shopid, service_point_id, order_source, CAST(delivery_id AS CHAR) delivery_id,fulfillment_type
+    ${!archived && includeLoyaltyGift ? ",EXISTS (SELECT 1 FROM loyalty_gift_requests g WHERE g.shopid=orders.shopid AND g.order_id=orders.id) AS has_loyalty_gift" : ""}
     FROM ${archived ? "archives" : "orders"} WHERE id=?${archived ? "" : " AND shopid=?"} LIMIT 1`, archived ? [id] : [id, shopId]);
   return rows[0] || null;
 };

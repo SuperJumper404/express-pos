@@ -1,7 +1,8 @@
 const crypto = require('crypto');
 const { normalizeLoyaltyLookup, generateCardNumber } = require('../helpers/loyaltyIdentity');
 const DomainError = require('../helpers/domainError');
-const { normalizeProgram, earnedPoints, rewardDiscount, evaluateLoyaltyReward, refundRestitution, allocateDiscount, integer, invalid } = require('../helpers/loyalty');
+const { normalizeProgram, earnedPoints, rewardDiscount, evaluateLoyaltyReward, refundRestitution, allocateDiscount, integer, invalid, giftProgramView } = require('../helpers/loyalty');
+const { ORDER_STATUSES } = require('../helpers/orderStatus');
 const parse = value => typeof value === 'string' ? JSON.parse(value) : value;
 const sqlTime = date => new Date(date).toISOString().slice(0, 19).replace('T', ' ');
 const missing = () => new DomainError(404, 'LOYALTY_NOT_FOUND', 'Loyalty membership not found');
@@ -15,6 +16,13 @@ const eventValid = value => {
 const pendingCard = member => member?.card_state === 'pending';
 const protectedCard = member => pendingCard(member) || member?.card_state === 'verified';
 const phoneVerificationRequired = () => new DomainError(403, 'LOYALTY_PHONE_VERIFICATION_REQUIRED', 'Vérifiez votre numéro pour accéder à vos points.');
+const giftUnavailable = () => conflict('LOYALTY_GIFT_UNAVAILABLE', 'Ce cadeau fidélité n’est plus disponible pour cette commande.');
+const giftCustomerRequired = () => conflict('LOYALTY_GIFT_CUSTOMER_REQUIRED', 'Cette commande n’est pas associée à un client avec des points fidélité.');
+const giftView = ({ id, name, points, productId, conditions }) => ({ id, name, points, productId, conditions });
+const giftRequestView = (request, canAccept = false) => {
+  const { id: rewardId, ...offer } = giftView(parse(request.reward_snapshot));
+  return { rewardId, ...offer, status: request.status, canAccept };
+};
 
 const buildSqlLoyaltyRepository = ({ pool = require('../config/dbPool') } = {}) => ({
   resolvePhoneProfile: scope => {
@@ -28,6 +36,21 @@ const buildSqlLoyaltyRepository = ({ pool = require('../config/dbPool') } = {}) 
   async program({ shopId, connection }) {
     const [[row]] = await connection.query('SELECT config,version,wallet_asset_version FROM loyalty_programs WHERE shopid=?', [shopId]); return row;
   },
+  async activeGiftProducts({ shopId, productIds, connection, lock = false }) {
+    const [rows] = await connection.query(`SELECT id FROM products
+      WHERE shopid=? AND id IN (?) AND archived=0 AND is_hidden=0 ORDER BY id${lock ? ' FOR SHARE' : ''}`, [shopId, productIds]);
+    return rows.map(({ id }) => Number(id));
+  },
+  async giftRequest({ shopId, orderId, connection, lock = false }) {
+    const [[row]] = await connection.query(`SELECT status,reward_snapshot,CAST(customer_id AS CHAR) AS customer_id
+      FROM loyalty_gift_requests WHERE shopid=? AND order_id=?${lock ? ' FOR UPDATE' : ''}`, [shopId, orderId]);
+    return row;
+  },
+  insertGiftRequest: ({ shopId, orderId, customerId, reward, connection }) => connection.query(`INSERT INTO loyalty_gift_requests
+    (shopid,order_id,customer_id,reward_snapshot) VALUES (?,?,?,?)`, [shopId, orderId, customerId, JSON.stringify(reward)]),
+  acceptGiftRequest: ({ shopId, orderId, memberId, actorId, connection }) => connection.query(`UPDATE loyalty_gift_requests
+    SET status='accepted',member_id=?,accepted_by=?,accepted_at=UTC_TIMESTAMP() WHERE shopid=? AND order_id=?`,
+  [memberId, actorId, shopId, orderId]),
   async saveProgram({ shopId, program, connection }) {
     await connection.query(`INSERT INTO loyalty_programs (shopid,config) VALUES (?,?) ON DUPLICATE KEY UPDATE
       config=VALUES(config),version=version+1,updated_at=UTC_TIMESTAMP()`, [shopId, JSON.stringify(program)]);
@@ -40,9 +63,9 @@ const buildSqlLoyaltyRepository = ({ pool = require('../config/dbPool') } = {}) 
   async customer({ shopId, customerId, connection }) {
     const [[row]] = await connection.query('SELECT CAST(id AS CHAR) AS id,contact_phone FROM customers WHERE shopid=? AND id=? FOR UPDATE', [shopId, customerId]); return row;
   },
-  async member({ shopId, memberId, customerId, qr, connection }) {
+  async member({ shopId, memberId, customerId, qr, connection, lock = true }) {
     const column = memberId ? 'id' : customerId ? 'customer_id' : 'qr';
-    const [[row]] = await connection.query(`SELECT *, CAST(customer_id AS CHAR) AS customer_id FROM loyalty_members WHERE shopid=? AND ${column}=? FOR UPDATE`, [shopId, memberId || customerId || qr]);
+    const [[row]] = await connection.query(`SELECT *, CAST(customer_id AS CHAR) AS customer_id FROM loyalty_members WHERE shopid=? AND ${column}=?${lock ? ' FOR UPDATE' : ''}`, [shopId, memberId || customerId || qr]);
     return row && { ...row, balance: Number(row.balance), reserved: Number(row.reserved), revision: Number(row.revision) };
   },
   insertMember: ({ id, shopid, customer_id, qr, phone_e164 = null, card_state = 'legacy', connection }) => connection.query(
@@ -105,8 +128,8 @@ const buildSqlLoyaltyRepository = ({ pool = require('../config/dbPool') } = {}) 
     `UPDATE loyalty_orders SET rule_snapshot=?,reward_snapshot=?,points_cost=?,discount_cents=?,paid_cents=?,refunded_cents=?,restored_points=?,status=?,reservation_expires_at=? WHERE shopid=? AND order_id=?`,
     [JSON.stringify(rule_snapshot), reward_snapshot ? JSON.stringify(reward_snapshot) : null, points_cost, discount_cents, paid_cents, refunded_cents, restored_points, status,
       reservation_expires_at ? sqlTime(reservation_expires_at) : null, shopid, order_id]),
-  async sourceOrder({ shopId, orderId, connection }) {
-    const [[row]] = await connection.query('SELECT *,CAST(customer_account_id AS CHAR) AS customer_account_id,CAST(customer_profile_id AS CHAR) AS customer_profile_id FROM orders WHERE shopid=? AND id=? FOR UPDATE', [shopId, orderId]); return row;
+  async sourceOrder({ shopId, orderId, connection, lock = true }) {
+    const [[row]] = await connection.query(`SELECT *,CAST(customer_account_id AS CHAR) AS customer_account_id,CAST(customer_profile_id AS CHAR) AS customer_profile_id FROM orders WHERE shopid=? AND id=?${lock ? ' FOR UPDATE' : ''}`, [shopId, orderId]); return row;
   },
   async lines({ shopId, orderId, connection }) {
     const [rows] = await connection.query(`SELECT d.productid AS productId,d.qty AS quantity,d.price,d.total FROM orderdetail d
@@ -161,6 +184,30 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
     const appleWalletAvailable = ['development', 'production'].includes(wallet.mode) && ['applePassTypeId', 'appleTeamId', 'appleCertificatePath', 'appleKeyPath', 'appleWwdrPath', 'appleAssetsPath', 'appleWebServiceUrl', 'offersBaseUrl'].every(key => !!wallet[key]);
     return { ...normalizeProgram(row ? parse(row.config) : {}), version: row ? row.version : 0, walletAssetVersion: row && row.wallet_asset_version || null, appleWalletAvailable };
   };
+  const activeGifts = async (scope, rewardId) => {
+    const row = await repository.program(scope);
+    const program = normalizeProgram(row ? parse(row.config) : {});
+    if (!program.enabled) return [];
+    const now = clock().getTime();
+    const offers = program.rewards.filter(reward => reward.type === 'product' && (!rewardId || reward.id === rewardId)
+      && (!reward.expiresAt || Date.parse(reward.expiresAt) > now));
+    if (!offers.length) return [];
+    const productIds = [...new Set(offers.map(reward => reward.productId))];
+    const activeIds = new Set(await repository.activeGiftProducts({ ...scope, productIds }));
+    return offers.filter(reward => activeIds.has(reward.productId));
+  };
+  const giftMember = async (scope, request) => {
+    const snapshot = parse(request.reward_snapshot);
+    const source = await repository.sourceOrder(scope);
+    const [current] = await activeGifts(scope, snapshot.id);
+    const sameTerms = current && ['name', 'points', 'productId', 'conditions', 'minPaidCents'].every(key => current[key] === snapshot[key]);
+    if (!source || Number(source.status) === ORDER_STATUSES.CANCELED || !sameTerms
+      || Math.round(Number(source.subtotal) * 100) < current.minPaidCents) throw giftUnavailable();
+    const member = request.customer_id && await repository.member({ ...scope, customerId: request.customer_id });
+    if (!member) throw giftCustomerRequired();
+    if (member.balance - member.reserved < snapshot.points) throw conflict('LOYALTY_INSUFFICIENT_POINTS', 'Ce client n’a pas assez de points disponibles.');
+    return { member, snapshot };
+  };
   const memberFor = async (scope, allowPending = false) => {
     const row = await repository.member(scope); if (!row || (pendingCard(row) && !allowPending)) throw missing(); return row;
   };
@@ -176,7 +223,7 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
     if (!pendingCard(member)) await repository.enqueue({ shopId: member.shopid, memberId: member.id, revision: member.revision, connection });
   };
   const view = async (member, connection, audience) => {
-    const program = await programFor({ shopId: member.shopid, connection });
+    const program = giftProgramView(await programFor({ shopId: member.shopid, connection }));
     const cardNumber = await service.ensureCardNumber({ connection, shopId: member.shopid, memberId: member.id });
     return { id: member.id, cardNumber, ...(audience !== 'kiosk' && { qr: member.qr, marketingConsent: !!Number(member.marketing_consent) }), balance: member.balance, reserved: member.reserved, available: member.balance - member.reserved,
       program, rewards: program.rewards.map(reward => ({ ...reward, available: program.enabled && reward.points <= member.balance - member.reserved
@@ -218,6 +265,62 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
     return { released: true };
   };
   const service = {
+    listGiftOffers: ({ shopId }) => {
+      scopeValid({ shopId });
+      return runInTransaction(async connection => (await activeGifts({ shopId, connection })).map(giftView));
+    },
+    async requestGift({ connection, shopId, orderId, rewardId }) {
+      scopeValid({ shopId }); orderId = orderValid(orderId);
+      if (!connection || typeof rewardId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(rewardId)) throw invalid();
+      const scope = { shopId, orderId, connection, lock: true };
+      const [reward] = await activeGifts(scope, rewardId);
+      if (!reward) throw giftUnavailable();
+      const source = await repository.sourceOrder(scope);
+      if (!source) throw giftUnavailable();
+      let customerId = source.customer_account_id || source.customer_profile_id || null;
+      if (!customerId && source.phone && customerPhone) {
+        try {
+          const profile = await customerPhone.resolve({ shopId, phone: source.phone, readOnly: true, connection });
+          customerId = profile?.customer?.id || null;
+        } catch (error) {
+          if (!(error instanceof DomainError) || error.code !== 'CUSTOMER_PHONE_INVALID') throw error;
+        }
+      }
+      await repository.insertGiftRequest({ ...scope, customerId, reward: { ...giftView(reward), minPaidCents: reward.minPaidCents } });
+    },
+    readGiftRequest({ shopId, orderId }) {
+      scopeValid({ shopId }); orderId = orderValid(orderId);
+      return runInTransaction(async connection => {
+        const scope = { shopId, orderId, connection, lock: false };
+        const request = await repository.giftRequest(scope);
+        if (!request) return null;
+        if (request.status === 'accepted') return giftRequestView(request);
+        try {
+          await giftMember(scope, request);
+          return giftRequestView(request, true);
+        } catch (error) {
+          if (error instanceof DomainError && ['LOYALTY_GIFT_UNAVAILABLE', 'LOYALTY_GIFT_CUSTOMER_REQUIRED', 'LOYALTY_INSUFFICIENT_POINTS'].includes(error.code)) {
+            return giftRequestView(request);
+          }
+          throw error;
+        }
+      });
+    },
+    acceptGift: ({ shopId, orderId, actorId }) => transaction({ shopId }, async connection => {
+      orderId = orderValid(orderId);
+      integer(actorId, 1, 2147483647);
+      const scope = { shopId, orderId, connection, lock: true };
+      const request = await repository.giftRequest(scope);
+      if (!request) throw new DomainError(404, 'LOYALTY_GIFT_NOT_FOUND', 'Aucun cadeau fidélité n’a été demandé.');
+      if (request.status === 'accepted') return giftRequestView(request);
+      const { member, snapshot } = await giftMember(scope, request);
+      member.balance -= snapshot.points;
+      await change(member, connection);
+      await repository.ledger({ ...scope, memberId: member.id, eventKey: `gift:${orderId}`, kind: 'spend',
+        points: -snapshot.points, reason: snapshot.name, actorId });
+      await repository.acceptGiftRequest({ ...scope, memberId: member.id, actorId });
+      return giftRequestView({ ...request, status: 'accepted' });
+    }),
     async ensureCardNumber({ connection, shopId, memberId }) {
       const member = await memberFor({ connection, shopId, memberId });
       if (typeof member.card_number === 'string' && /^\d{16}$/.test(member.card_number)) return member.card_number;
@@ -231,6 +334,7 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
     getProgram: scope => transaction(scope, connection => programFor({ ...scope, connection })),
     saveProgram: ({ shopId, program }) => transaction({ shopId }, async connection => {
       const normalized = normalizeProgram(program);
+      if (normalized.rewards.some(reward => reward.type !== 'product')) throw invalid();
       await repository.saveProgram({ shopId, program: normalized, connection }); return programFor({ shopId, connection });
     }),
     enrollPhone: ({ shopId, phone, countryCode = 'FR', marketingConsent = false, verifiedSessionId = null,
@@ -304,7 +408,7 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
     getMember: scope => transaction(scope, async connection => {
       const member = await repository.member({ ...scope, connection });
       if (member && !pendingCard(member)) return view(member, connection);
-      if (scope.customerId) return { member: null, program: await programFor({ ...scope, connection }) };
+      if (scope.customerId) return { member: null, program: giftProgramView(await programFor({ ...scope, connection })) };
       throw missing();
     }),
     listMembers: ({ shopId, page = 1, pageSize = 25, search = '' }) => transaction({ shopId }, async connection => {

@@ -112,4 +112,6 @@ const evaluateLoyaltyReward = ({ program, member, rewardId, subtotalCents, lines
   if (!discountCents) fail('LOYALTY_REWARD_CONDITIONS', 'Reward does not apply to this basket');
   return { reward, pointsCost: reward.points, discountCents };
 };
-module.exports = { normalizeProgram, earnedPoints, rewardDiscount, evaluateLoyaltyReward, refundRestitution, allocateDiscount, integer, invalid };
+const giftProgramView = program => Array.isArray(program?.rewards)
+  ? { ...program, rewards: program.rewards.filter(reward => reward.type === 'product') } : program;
+module.exports = { normalizeProgram, earnedPoints, rewardDiscount, evaluateLoyaltyReward, refundRestitution, allocateDiscount, integer, invalid, giftProgramView };

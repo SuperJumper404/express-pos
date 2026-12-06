@@ -79,6 +79,7 @@ const canonicalPayload = (input) => {
       ? input.paymentMode.trim().toLowerCase()
       : input.paymentMode,
     ...(input.verifiedCustomer && { customer_account_id: input.verifiedCustomer.customerId }),
+    ...(input.loyaltyGiftRewardId && { loyalty_gift_reward_id: input.loyaltyGiftRewardId }),
     ...(input.loyaltyRewardId && { loyalty_reward_id: input.loyaltyRewardId, loyalty_confirmed: input.loyaltyConfirmed }),
     ...(input.loyaltyMemberId && { loyalty_member_id: input.loyaltyMemberId }),
     ...((input.loyaltyRewardId || input.loyaltyMemberId) && {
@@ -157,6 +158,7 @@ const invalidRequest = (field) => new DomainError(
 const loyaltyForbidden = () => new DomainError(403, 'LOYALTY_FORBIDDEN', 'Loyalty checkout access denied');
 const loyaltyRequote = () => new DomainError(409, 'LOYALTY_REQUOTE_REQUIRED', 'Confirm updated loyalty reward');
 const loyaltyUnavailable = () => new DomainError(503, 'LOYALTY_UNAVAILABLE', 'Loyalty unavailable');
+const giftRequestRequired = () => new DomainError(409, 'LOYALTY_GIFT_REQUEST_REQUIRED', 'Choisissez un cadeau fidélité distinct de la commande.');
 
 const checkoutCustomerContext = req => {
   const phone = req.loyaltyCustomerContext;
@@ -236,6 +238,7 @@ const normalizeCheckoutRequestBody = (body = {}, { paymentModeOverride } = {}) =
       : { servicePointId: body.service_point_id }),
     items,
     expectedTotal: body.expected_total,
+    ...(body.loyalty_gift_reward_id !== undefined && { loyaltyGiftRewardId: body.loyalty_gift_reward_id }),
     ...(body.loyalty_reward_id !== undefined && { loyaltyRewardId: body.loyalty_reward_id, loyaltyConfirmed: body.loyalty_confirmed }),
     ...(body.loyalty_member_id !== undefined && { loyaltyMemberId: body.loyalty_member_id }),
     ...(body.loyalty_expected_discount_cents !== undefined && { loyaltyExpectedDiscountCents: body.loyalty_expected_discount_cents }),
@@ -337,6 +340,10 @@ const validateCheckoutInput = (input = {}, { preview = false } = {}) => {
   const verifiedCustomer = input.verifiedCustomer;
   const paymentMode = input.paymentMode.trim().toLowerCase();
   const zeroTotal = paymentMode === 'loyalty_zero_total';
+  if (input.loyaltyGiftRewardId !== undefined && (delivery || zeroTotal || input.loyaltyRewardId !== undefined
+    || typeof input.loyaltyGiftRewardId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(input.loyaltyGiftRewardId))) {
+    throw invalidRequest('loyalty_gift_reward_id');
+  }
   if (input.loyaltyMemberId !== undefined && (verifiedCustomer || delivery || typeof input.loyaltyMemberId !== 'string'
     || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input.loyaltyMemberId)
     || (publicServicePointSession && input.orderSource !== 'borne'))) throw invalidRequest('loyalty_member');
@@ -392,6 +399,7 @@ const validateCheckoutInput = (input = {}, { preview = false } = {}) => {
     }),
     clientOrderToken: input.clientOrderToken.trim(),
     paymentMode,
+    ...(input.loyaltyGiftRewardId && { loyaltyGiftRewardId: input.loyaltyGiftRewardId }),
     ...(verifiedCustomer && { verifiedCustomer: { shopId: verifiedCustomer.shopId, customerId: verifiedCustomer.customerId,
       ...(verifiedCustomer.loyaltyPhone && { loyaltyPhone: true, loyaltyPhoneMemberId: verifiedCustomer.loyaltyPhoneMemberId }) } }),
     ...(input.loyaltyRewardId && { loyaltyRewardId: input.loyaltyRewardId, loyaltyConfirmed: true }),
@@ -750,6 +758,7 @@ const buildCheckoutModule = ({
   deliveryQuotes = buildDeliveryQuotes(),
   deliveryOrders = buildDeliveryOrders({ clock: now }),
   loyalty = repository === sqlRepository ? require('./m_loyalty').buildLoyalty() : null,
+  allowLegacyRewardCheckout = false,
   customerPhone = repository === sqlRepository ? require('./m_customerPhone').buildCustomerPhoneService() : null,
   customers = repository === sqlRepository ? require('./m_customers').buildCustomers({ clock: now }) : null,
 } = {}) => {
@@ -1014,7 +1023,7 @@ const buildCheckoutModule = ({
       const qrOnline = !isDelivery && checkout.sessionSubject === 'service_point' && checkout.orderSource === 'table_qr'
         && ['stripe', 'mollie'].includes(checkout.paymentMode.toLowerCase()) && repository === sqlRepository;
       const guestPickup = customerPhone && publicWeb && !isDelivery && !checkout.verifiedCustomer;
-      if (qrOnline || checkout.loyaltyRewardId || checkout.loyaltyMemberId || guestPickup) await queryResult(connection, 'SELECT id FROM shop WHERE id=? FOR UPDATE', [checkout.shopId]);
+      if (qrOnline || checkout.loyaltyGiftRewardId || checkout.loyaltyRewardId || checkout.loyaltyMemberId || guestPickup) await queryResult(connection, 'SELECT id FROM shop WHERE id=? FOR UPDATE', [checkout.shopId]);
       if (isDelivery) {
         await queryResult(connection, "SELECT id FROM shop WHERE id=? FOR UPDATE", [checkout.shopId]);
         if (checkout.paymentMode.toLowerCase().startsWith(COUNTER_PAY_BEFORE_PREFIX)) {
@@ -1038,6 +1047,8 @@ const buildCheckoutModule = ({
         if (isDelivery) throw new DomainError(409, "DELIVERY_IDEMPOTENCY_CONFLICT", "Checkout token is already used");
         return checkoutReplay(existing, checkout, payloadHash);
       }
+
+      if (checkout.loyaltyRewardId && !allowLegacyRewardCheckout) throw giftRequestRequired();
 
       if (qrOnline) {
         await require('./m_paymentProvider').ensureQrPaymentProvider(checkout.shopId, checkout.paymentMode.toLowerCase(), connection);
@@ -1090,6 +1101,10 @@ const buildCheckoutModule = ({
         ? { id: Number(actor.id), name: actor.username }
         : { id: null, name: null };
       const servicePoint = await findCheckoutPoint(checkout, connection);
+      if (checkout.loyaltyGiftRewardId && checkout.sessionSubject === 'service_point'
+        && !(checkout.orderSource === 'table_qr' || checkout.orderSource === 'web' || (checkout.orderSource === 'borne' && servicePoint.type === 'kiosk'))) {
+        throw loyaltyForbidden();
+      }
       const loyaltyChannel = (checkout.loyaltyMemberId || checkout.loyaltyRewardId)
         ? loyaltyCheckoutChannel({ checkout, actor, servicePoint }) : null;
       const staffPermissions = actor && parseModulePermissions(actor.module_permissions, actor.access);
@@ -1152,6 +1167,10 @@ const buildCheckoutModule = ({
         connection,
       });
       const orderId = orderResult.insertId;
+      if (checkout.loyaltyGiftRewardId) {
+        if (!loyalty) throw loyaltyUnavailable();
+        await loyalty.requestGift({ connection, shopId: checkout.shopId, orderId, rewardId: checkout.loyaltyGiftRewardId });
+      }
       if (tableQr && repository === sqlRepository) {
         await recordQrCheckout({ connection, checkout, orderId, orderNumber,
           provider: paymentState.payment_provider, stripeConfig: input.qrStripeConfig });
@@ -1359,6 +1378,7 @@ const buildCheckoutModule = ({
         loyaltyRewardId: input.loyaltyRewardId === undefined ? input.rewardId : input.loyaltyRewardId,
       }, { preview: true });
       if (checkout.fulfillmentType === 'delivery') throw invalidRequest('fulfillment_type');
+      if (checkout.loyaltyRewardId && !allowLegacyRewardCheckout) throw giftRequestRequired();
       return runInTransaction(async connection => {
         await queryResult(connection, 'SELECT id FROM shop WHERE id=? FOR SHARE', [checkout.shopId]);
         const actor = await findCheckoutActor(checkout, connection);

@@ -7,6 +7,7 @@ const http2 = require("http2");
 const { execFile } = require("child_process");
 const { promisify } = require("util");
 const DomainError = require("../helpers/domainError");
+const { giftProgramView } = require("../helpers/loyalty");
 
 const unavailable = (code = "WALLET_UNAVAILABLE") => new DomainError(503, code, "Wallet indisponible. Vérifiez la configuration du service.");
 const invalidPushToken = (status, reason) => (status === 410 && reason === "Unregistered") ||
@@ -137,7 +138,9 @@ const buildSqlWalletRepository = ({ pool = require("../config/dbPool") } = {}) =
   async readMember({ shopid, member_id }) {
     const [[row]] = await pool.query(`SELECT m.*,p.config,p.wallet_asset_version,s.shop_name FROM loyalty_members m
       JOIN loyalty_programs p ON p.shopid=m.shopid JOIN shop s ON s.id=m.shopid WHERE m.shopid=? AND m.id=? AND m.card_state<>'pending'`, [shopid, member_id]);
-    if (!row) throw unavailable(); return { shopId: row.shopid, shopName: row.shop_name, member: row, program: { ...(typeof row.config === "string" ? JSON.parse(row.config) : row.config), walletAssetVersion: row.wallet_asset_version } };
+    if (!row) throw unavailable();
+    const program = giftProgramView({ ...(typeof row.config === "string" ? JSON.parse(row.config) : row.config), walletAssetVersion: row.wallet_asset_version });
+    return { shopId: row.shopid, shopName: row.shop_name, member: row, program };
   },
   async register({ serial, deviceId, pushToken }) {
     const [[existing]] = await pool.query("SELECT serial FROM loyalty_wallet_registrations WHERE serial=? AND device_id=?", [serial, deviceId]);

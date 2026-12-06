@@ -19,7 +19,8 @@ async function run() {
       finally { connection.release(); }
     };
     let now = new Date('2026-10-24T12:00:00Z');
-    const loyalty = buildLoyalty({ repository: buildSqlLoyaltyRepository({ pool }), runInTransaction, clock: () => now });
+    const loyaltyRepository = buildSqlLoyaltyRepository({ pool });
+    const loyalty = buildLoyalty({ repository: loyaltyRepository, runInTransaction, clock: () => now });
     const paidTransaction = work => runInTransaction(async connection => {
       await connection.query('SELECT id FROM shop WHERE id=7 FOR UPDATE');
       return work(connection);
@@ -29,8 +30,9 @@ async function run() {
     await pool.query('INSERT INTO customer_accounts (id) VALUES (?)', [globalId]);
     await pool.query('UPDATE customers SET global_customer_id=? WHERE (shopid=7 AND id=51) OR (shopid=8 AND id=52)', [globalId]);
     const rewards = [{ id: 'coffee', name: 'Fixture reward', type: 'fixed', points: 30, value: 200 }];
-    await loyalty.saveProgram({ shopId: 7, program: { enabled: true, name: 'Fixture 7', pointsPerEuro: 1, rewards } });
-    await loyalty.saveProgram({ shopId: 8, program: { enabled: true, name: 'Fixture 8', pointsPerEuro: 10, rewards } });
+    // Load stored monetary rules as historical data. New admin saves accept only product gifts.
+    await runInTransaction(connection => loyaltyRepository.saveProgram({ shopId: 7, connection, program: { enabled: true, name: 'Fixture 7', pointsPerEuro: 1, rewards } }));
+    await runInTransaction(connection => loyaltyRepository.saveProgram({ shopId: 8, connection, program: { enabled: true, name: 'Fixture 8', pointsPerEuro: 10, rewards } }));
     const alice = await loyalty.enroll({ shopId: 7, customerId: '51' });
     const elsewhere = await loyalty.enroll({ shopId: 8, customerId: '52' });
     const walletRepository = require('../src/services/loyaltyWallet').buildSqlWalletRepository({ pool });
@@ -157,7 +159,7 @@ async function run() {
     now = new Date('2026-11-01T12:00:00Z');
     const [kiosk] = await pool.query("INSERT INTO service_points (shopid,name,type,is_active,created) VALUES (7,'Fixture kiosk','kiosk',1,UTC_TIMESTAMP())");
     const { buildCheckoutModule } = require('../src/modules/m_checkout');
-    const checkout = buildCheckoutModule({ withTransaction: runInTransaction, loyalty, now: () => now });
+    const checkout = buildCheckoutModule({ withTransaction: runInTransaction, loyalty, now: () => now, allowLegacyRewardCheckout: true });
     const input = { shopId: 7, sessionSubject: 'service_point', servicePointId: kiosk.insertId, orderSource: 'borne',
       customer: { name: 'Fixture', phone: '0612345678' }, items: [{ productId: 21, quantity: 1, selectedChoiceIds: [] }],
       expectedTotal: 12.5, paymentMode: 'stripe_terminal_kiosk', clientOrderToken: 'loyalty-sql-kiosk',
@@ -171,6 +173,29 @@ async function run() {
     await paidTransaction(connection => loyalty.settlePaidOrder({ connection, shopId: 7, orderId: created.orderId, paymentKey: 'kiosk-fixture', paidCents: 1050 }));
     await paidTransaction(connection => loyalty.settlePaidOrder({ connection, shopId: 7, orderId: created.orderId, paymentKey: 'kiosk-fixture', paidCents: 1050 }));
     assert.equal((await loyalty.getMember({ shopId: 7, customerId: '51' })).balance, 38);
+    const gift = { id: 'pastry', name: 'Fixture gift', type: 'product', points: 5, productId: 21 };
+    await loyalty.saveProgram({ shopId: 7, program: { enabled: true, rewards: [gift] } });
+    const giftCheckout = buildCheckoutModule({ withTransaction: runInTransaction, loyalty, now: () => now });
+    assert.equal((await giftCheckout.createCheckout(input)).idempotent_replay, true);
+    const giftOrder = await giftCheckout.createCheckout({
+      shopId: 7, sessionSubject: 'service_point', servicePointId: kiosk.insertId, orderSource: 'borne', customer: input.customer,
+      items: input.items, expectedTotal: 12.5, paymentMode: 'paiement au comptoir', clientOrderToken: 'loyalty-sql-gift',
+      loyaltyGiftRewardId: 'pastry',
+    });
+    assert.equal(giftOrder.total, 12.5);
+    assert.equal(giftOrder.payment_status, 'unpaid');
+    const giftScope = { shopId: 7, orderId: giftOrder.orderId, actorId: 10 };
+    const readGiftOrderSnapshot = () => Promise.all([
+      readRows('SELECT * FROM orders WHERE id=?', [giftOrder.orderId]),
+      readRows('SELECT * FROM orderdetail WHERE orderid=? ORDER BY id', [giftOrder.orderId]),
+    ]);
+    const beforeGiftAcceptance = await readGiftOrderSnapshot();
+    assert.equal((await loyalty.readGiftRequest(giftScope)).canAccept, true);
+    const acceptedGifts = await Promise.all([loyalty.acceptGift(giftScope), loyalty.acceptGift(giftScope)]);
+    assert(acceptedGifts.every(accepted => accepted.status === 'accepted'));
+    assert.equal((await loyalty.getMember({ shopId: 7, customerId: '51' })).balance, 33);
+    assert.equal((await readRows("SELECT id FROM loyalty_ledger WHERE shopid=7 AND event_key=?", [`gift:${giftOrder.orderId}`])).length, 1);
+    assert.deepEqual(await readGiftOrderSnapshot(), beforeGiftAcceptance);
     // Freeze a registered Apple audience, then withdraw consent before worker processing.
     await loyalty.setMarketingConsent({ shopId: 7, customerId: '51', marketingConsent: true });
     const serial = '00000000-0000-4000-8000-000000000099';
@@ -189,7 +214,7 @@ async function run() {
     await jobs.complete(job, 'skipped');
     assert.equal((await readRows('SELECT status FROM loyalty_wallet_campaign_recipients WHERE campaign_id=?', [draft.id]))[0].status, 'skipped');
     assert.equal((await readRows('SELECT wallet_message FROM loyalty_members WHERE id=?', [alice.id]))[0].wallet_message, '');
-    console.log('PASS loyalty MySQL migrations, lookup/backfill, isolation, concurrent reservations, payment/refund/rollback, kiosk discount/replay and frozen campaign consent');
+    console.log('PASS loyalty MySQL migrations, concurrent gift acceptance with unchanged order and payment, historic settlements and frozen campaign consent');
   });
 }
 

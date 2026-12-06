@@ -1,5 +1,5 @@
 const DomainError = require('../helpers/domainError');
-const { invalid } = require('../helpers/loyalty');
+const { invalid, giftProgramView } = require('../helpers/loyalty');
 const { custom, failed } = require('../helpers/response');
 const { buildLoyaltyPhoneSession, rawLoyaltyPhoneToken, setLoyaltyPhoneCookie, cookiePolicy } = require('../helpers/loyaltyPhoneSession');
 const { rawCustomerToken } = require('../helpers/middleware/customerAuth');
@@ -44,7 +44,7 @@ const buildLoyaltyPhoneController = ({ loyalty = require('../modules/m_loyalty')
     read: endpoint(async (req, res, shopId) => {
       const session = sessionFor(req, shopId);
       const member = await memberFor(shopId, session, { required: false });
-      return { member, program: member ? member.program : await loyalty.getProgram({ shopId }), session: member ? sessions.describe(session) : null,
+      return { member, program: member ? member.program : giftProgramView(await loyalty.getProgram({ shopId })), session: member ? sessions.describe(session) : null,
         canEnroll: !!await tableContext.read({ shopId, token: req.headers['x-table-session'] }) };
     }),
     enroll: endpoint(async (req, res, shopId) => {
@@ -63,7 +63,7 @@ const buildLoyaltyPhoneController = ({ loyalty = require('../modules/m_loyalty')
       const loyaltySession = body.restoreOnly ? sessionFor(req, shopId) : null;
       const { member, customerId } = await loyalty.enrollPhone({ shopId, ...body,
         ...(verifiedSessionId && { verifiedSessionId }), ...(loyaltySession && { loyaltySession }) });
-      if (!member) return { member: null, program: await loyalty.getProgram({ shopId }), session: null, canEnroll: true };
+      if (!member) return { member: null, program: giftProgramView(await loyalty.getProgram({ shopId })), session: null, canEnroll: true };
       if (loyaltySession && loyaltySession.memberId === member.id && String(loyaltySession.customerId) === String(customerId)) {
         return { member, program: member.program, session: sessions.describe(loyaltySession), canEnroll: true };
       }

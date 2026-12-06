@@ -22,6 +22,7 @@ const buildLoyaltyRouter = ({ controller = require('../controllers/c_loyalty').b
   router.patch('/customer/loyalty/preferences', requireCustomerSession, requireCustomerCsrf, controller.setPreferences);
   router.post('/customer/loyalty/wallet/:provider', requireCustomerSession, requireCustomerCsrf, controller.wallet);
   router.get('/loyalty/program', authentication, controller.getProgram);
+  router.get('/loyalty/gift-offers', authentication, controller.giftOffers);
   router.put('/loyalty/program', authentication, controller.saveProgram);
   router.get('/loyalty/members', authentication, controller.listMembers);
   router.get('/loyalty/members/:memberId', authentication, controller.getStaffMember);
