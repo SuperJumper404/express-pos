@@ -2,6 +2,8 @@ const DomainError = require('../helpers/domainError');
 const { invalid } = require('../helpers/loyalty');
 const { custom, failed } = require('../helpers/response');
 const { parseModulePermissions } = require('../helpers/staffPermissions');
+const { canManageOrderGift } = require('../helpers/middleware/loyaltyAccess');
+const giftPointTypes = new Map([['table_qr', 'table'], ['web', 'click_collect'], ['borne', 'kiosk']]);
 
 const fields = (req, allowed) => {
   const body = req.body || {};
@@ -24,6 +26,7 @@ const personalScope = req => {
 };
 const buildLoyaltyController = ({ loyalty = require('../modules/m_loyalty').buildLoyalty(), wallet,
   access = require('../helpers/middleware/loyaltyAccess').buildLoyaltyAccess(),
+  findServicePoint = scope => require('../modules/m_servicePoints').findServicePoint(scope),
   tableContext = require('../helpers/middleware/loyaltyTableContext').buildLoyaltyTableContext(),
   checkout = require('../modules/m_checkout') } = {}) => {
   const endpoint = (work, personal = false, allowedQueries = []) => async (req, res) => {
@@ -38,6 +41,19 @@ const buildLoyaltyController = ({ loyalty = require('../modules/m_loyalty').buil
     }
   };
   return {
+    giftOffers: endpoint(async req => {
+      const shopId = Number(req.shopid);
+      if (!canManageOrderGift(req)) {
+        const type = giftPointTypes.get(req.orderSource);
+        const servicePointId = Number(req.servicePointId);
+        const point = req.sessionSubject === 'service_point' && type && servicePointId > 0
+          ? await findServicePoint({ shopId, servicePointId }) : null;
+        if (!point || Number(point.shopid) !== shopId || point.type !== type || Number(point.is_active) !== 1) {
+          throw new DomainError(403, 'LOYALTY_FORBIDDEN', 'Loyalty access denied');
+        }
+      }
+      return { offers: await loyalty.listGiftOffers({ shopId }) };
+    }),
     getProgram: endpoint(req => loyalty.getProgram(staffScope(req, true))),
     saveProgram: endpoint(req => {
       const scope = staffScope(req, true);
@@ -70,7 +86,11 @@ const buildLoyaltyController = ({ loyalty = require('../modules/m_loyalty').buil
     adjust: endpoint(req => loyalty.adjust({ ...staffScope(req, true), memberId: req.params.memberId,
       ...fields(req, ['points', 'reason']), actorId: req.id })),
     attach: endpoint(req => loyalty.attach({ ...staffScope(req, false), orderId: req.params.orderId, ...fields(req, ['qr']) })),
-    reserve: endpoint(req => loyalty.reserve({ ...staffScope(req, false), orderId: req.params.orderId, ...fields(req, ['rewardId', 'confirmed']) })),
+    reserve: endpoint(req => {
+      staffScope(req, false);
+      fields(req, ['rewardId', 'confirmed']);
+      throw new DomainError(409, 'LOYALTY_GIFT_REQUEST_REQUIRED', 'Choisissez un cadeau fidélité distinct de la commande.');
+    }),
     release: endpoint(req => { const scope = staffScope(req, false); fields(req, []); return loyalty.release({ ...scope, orderId: req.params.orderId }); }),
     getPersonal: endpoint(async req => {
       const scope = personalScope(req);

@@ -2,6 +2,14 @@ const { createHash } = require('crypto');
 const DomainError = require('../domainError');
 const { parseModulePermissions } = require('../staffPermissions');
 const forbidden = () => new DomainError(403, 'LOYALTY_FORBIDDEN', 'Loyalty access denied');
+const canManageOrderGift = req => {
+  const user = req.currentUser;
+  if (req.sessionSubject !== 'staff' || !user || user.access == null || Number(user.status) !== 1
+    || String(user.id) !== String(req.id) || String(user.shopid) !== String(req.shopid)) return false;
+  const role = Number(user.access);
+  return role === 0 || ([1, 4, 5].includes(role)
+    && (parseModulePermissions(user.module_permissions, role) || []).some(key => key === 'orders' || key === 'cashregister'));
+};
 const consumeSqlQuota = async ({ shopId, actorKey }) => {
   const pool = require('../../config/dbPool');
   const key = createHash('sha256').update(actorKey).digest('hex');
@@ -29,4 +37,4 @@ const buildLoyaltyAccess = ({ findServicePoint = input => require('../../modules
     if (count > (audience === 'kiosk' ? 30 : 60)) throw new DomainError(429, 'LOYALTY_RATE_LIMITED', 'Too many loyalty searches. Try again shortly.');
   },
 });
-module.exports = { buildLoyaltyAccess };
+module.exports = { buildLoyaltyAccess, canManageOrderGift };

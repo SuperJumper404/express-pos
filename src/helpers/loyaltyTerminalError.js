@@ -5,6 +5,7 @@ const codes = new Set([
   'LOYALTY_UNAVAILABLE', 'LOYALTY_COUNTER_PAYMENT_REQUIRED', 'LOYALTY_FORBIDDEN',
   'LOYALTY_PAYMENT_ACTIVE', 'LOYALTY_ALREADY_RESERVED', 'LOYALTY_ORDER_ASSIGNED',
   'LOYALTY_INVALID', 'LOYALTY_CONFIRMATION_REQUIRED',
+  'LOYALTY_GIFT_UNAVAILABLE', 'LOYALTY_GIFT_REQUEST_REQUIRED',
 ]);
 module.exports = error => error instanceof DomainError && codes.has(error.code)
   && ((error.status >= 400 && error.status < 500) || error.status === 503);

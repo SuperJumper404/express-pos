@@ -14,6 +14,7 @@ routers
   .get("/orders/:id/edit", authentication, orderEditing.getEditableOrder)
   .patch("/orders/:id/items", authentication, orderEditing.amendOrder)
   .get("/detailorder/:id", authentication, orders.detailOrder)
+  .post("/orders/:id/loyalty-gift/accept", authentication, orders.acceptLoyaltyGift)
   .get("/orders/checkout/qr-table", (_req, res, next) => {
     res.set("Cache-Control", "no-store");
     next();

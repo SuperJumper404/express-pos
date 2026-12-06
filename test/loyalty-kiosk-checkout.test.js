@@ -5,8 +5,8 @@ const { buildLoyalty } = require('../src/modules/m_loyalty');
 const { normalizeProgram } = require('../src/helpers/loyalty');
 const memberId = '00000000-0000-4000-8000-000000000001';
 
-function fixture(value = 200, { phoneCustomer = false, customerPhone } = {}) {
-  let state = { member: { id: memberId, shopid: 7, customer_id: '10', qr: 'a'.repeat(64), card_number: '0001234567890123', balance: 50, reserved: 0, revision: 1 }, orders: [], details: [], loyaltyOrders: [], ledger: [] };
+function fixture(value = 200, { phoneCustomer = false, customerPhone, allowLegacyRewardCheckout = true } = {}) {
+  let state = { member: { id: memberId, shopid: 7, customer_id: '10', qr: 'a'.repeat(64), card_number: '0001234567890123', balance: 50, reserved: 0, revision: 1 }, orders: [], details: [], loyaltyOrders: [], ledger: [], gifts: [], giftProducts: [21, 22] };
   let tail = Promise.resolve();
   const connection = { query: async sql => [phoneCustomer && /SELECT CAST\(id AS CHAR\).*FROM customers/.test(sql) ? [{ id: '10' }] : []] };
   const transact = work => {
@@ -17,6 +17,16 @@ function fixture(value = 200, { phoneCustomer = false, customerPhone } = {}) {
   let version = 1;
   const loyaltyRepository = {
     lockShop: async () => {}, program: async () => ({ config: program, version }),
+    saveProgram: async ({ program: updated }) => { Object.assign(program, updated); version++; },
+    activeGiftProducts: async ({ shopId, productIds }) => shopId === 7 ? state.giftProducts.filter(id => productIds.includes(id)) : [],
+    giftRequest: async ({ shopId, orderId }) => state.gifts.find(gift => gift.shopid === shopId && gift.order_id === orderId),
+    insertGiftRequest: async ({ shopId, orderId, customerId, reward }) => state.gifts.push({
+      shopid: shopId, order_id: orderId, customer_id: customerId, reward_snapshot: reward, status: 'requested',
+    }),
+    acceptGiftRequest: async ({ shopId, orderId, memberId, actorId }) => Object.assign(
+      state.gifts.find(gift => gift.shopid === shopId && gift.order_id === orderId),
+      { status: 'accepted', member_id: memberId, accepted_by: actorId },
+    ),
     member: async ({ shopId, memberId: id, customerId }) => shopId === 7 && ((id && id === memberId) || customerId === state.member.customer_id) ? state.member : null,
     saveMember: async ({ connection, ...member }) => Object.assign(state.member, member), history: async () => state.ledger,
     sourceOrder: async ({ shopId, orderId }) => state.orders.find(o => o.shopid === shopId && o.id === Number(orderId)),
@@ -32,7 +42,8 @@ function fixture(value = 200, { phoneCustomer = false, customerPhone } = {}) {
     event: async ({ eventKey }) => state.ledger.find(l => l.eventKey === eventKey), ledger: async ({ connection, ...entry }) => state.ledger.push(entry), enqueue: async () => {},
     paymentBusy: async () => false,
   };
-  const loyalty = buildLoyalty({ repository: loyaltyRepository, runInTransaction: transact });
+  const loyalty = buildLoyalty({ repository: loyaltyRepository, runInTransaction: transact,
+    ...(typeof customerPhone?.resolve === 'function' && { customerPhone }) });
   const repository = {
     getProducts: async () => [{ id: 21, shopid: 7, name: 'Plat', price: 10, vat_rate: 10, track_stock: 0, archived: 0, is_hidden: 0 }],
     findOrderByToken: async ({ token }) => state.orders.find(o => o.client_order_token === token),
@@ -41,7 +52,8 @@ function fixture(value = 200, { phoneCustomer = false, customerPhone } = {}) {
     insertOrderDetail: async ({ detail }) => { const id = state.details.length + 1; state.details.push({ id, ...detail }); return { insertId: id }; },
     lockExpiredReservations: async () => [],
   };
-  const checkout = buildCheckoutModule({ repository, withTransaction: transact, loyalty, customerPhone, getResolvedProductConfigurations: async () => new Map() });
+  const checkout = buildCheckoutModule({ repository, withTransaction: transact, loyalty, customerPhone, allowLegacyRewardCheckout,
+    getResolvedProductConfigurations: async () => new Map() });
   const input = { shopId: 7, sessionSubject: 'service_point', servicePointId: 5, orderSource: 'borne', customer: { name: 'Client', phone: '0612345678' }, items: [{ productId: 21, quantity: 1, selectedChoiceIds: [] }], expectedTotal: 10, paymentMode: 'stripe_terminal_kiosk', clientOrderToken: 'attempt-1', loyaltyMemberId: memberId, loyaltyRewardId: 'coffee', loyaltyConfirmed: true, loyaltyExpectedDiscountCents: value, loyaltyExpectedPointsCost: 30, loyaltyProgramVersion: 1 };
   return { checkout, loyalty, input, state: () => state, program, repository, transact, setVersion: value => { version = value; } };
 }

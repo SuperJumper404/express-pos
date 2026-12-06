@@ -25,6 +25,8 @@ const { envJWTKEY } = require("../helpers/env");
 const { isMissing, parseMoney } = require("../helpers/money");
 const { calculateDiscount } = require("../helpers/discount");
 const { ORDER_STATUSES } = require("../helpers/orderStatus");
+const { canManageOrderGift } = require("../helpers/middleware/loyaltyAccess");
+const orderLoyalty = require("../modules/m_loyalty").buildLoyalty();
 const { normalizePaymentMethod } = require("../helpers/paymentMethod");
 const { buildOrderDetailStockEntry } = require("../helpers/orderDetailStock");
 const {
@@ -60,6 +62,24 @@ exports.checkout = buildCheckoutController({
   checkout: { createCheckout },
 });
 exports.previewLoyaltyCheckout = buildCheckoutController({ checkout: { previewLoyaltyCheckout }, preview: true });
+
+const buildAcceptLoyaltyGiftController = ({ loyalty = orderLoyalty } = {}) => async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!canManageOrderGift(req)) return custom(res, 403, 'Accès refusé.', null, { code: 'LOYALTY_FORBIDDEN' });
+  try {
+    const body = req.body ?? {};
+    if (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+      throw new DomainError(422, 'LOYALTY_INVALID', 'Demande de cadeau fidélité invalide.');
+    }
+    const gift = await loyalty.acceptGift({ shopId: Number(req.shopid), orderId: req.params.id, actorId: Number(req.id) });
+    return success(res, 'Cadeau fidélité accepté.', null, gift);
+  } catch (error) {
+    if (error instanceof DomainError) return custom(res, error.status, error.message, null, { code: error.code });
+    return custom(res, 503, 'Le service fidélité est indisponible.', null, { code: 'LOYALTY_UNAVAILABLE' });
+  }
+};
+exports.buildAcceptLoyaltyGiftController = buildAcceptLoyaltyGiftController;
+exports.acceptLoyaltyGift = buildAcceptLoyaltyGiftController();
 
 const requireDeliveryStaff = (req, manualSettlement) => {
   const account = req.currentUser;
@@ -262,11 +282,14 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
   readDetails = archived ? mDetailArchivedOrder : mDetailOrder,
   syncPendingStripeOrder = buildPendingStripeOrderSync(),
   customerPhone = require('../modules/m_customerPhone').buildCustomerPhoneService(),
+  loyalty = orderLoyalty,
   readDelivery = require('../modules/m_deliveryOrders').resolveDeliveryOrder,
   addressViews = require('../services/deliveryAddressViews').buildDeliveryAddressViews() } = {}) => async (req, res) => {
   const id = req.params.id;
   try {
-    const identity = await findIdentity({ id, shopId: req.shopid, ...(archived && { archived: true }) });
+    const managesGift = canManageOrderGift(req);
+    const identity = await findIdentity({ id, shopId: req.shopid, ...(archived && { archived: true }),
+      ...(!archived && managesGift && { includeLoyaltyGift: true }) });
     if (!identity) return custom(res, 404, "Commande introuvable.", null, null);
     const tableQr = isQrTableRead(req);
     if (tableQr && (!req.servicePointId || String(identity.shopid) !== String(req.shopid) ||
@@ -281,15 +304,9 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
     if (!archived && await syncPendingStripeOrder(rows[0])) {
       rows = await readDetails(id, req.shopid);
     }
-    const account = req.currentUser;
     const shopId = Number(req.shopid);
     const sameShop = String(identity.shopid) === String(req.shopid) && rows.every(row => String(row.shopid) === String(req.shopid));
-    const permissions = account && require('../helpers/staffPermissions').parseModulePermissions(account.module_permissions, account.access);
-    const profileAllowed = req.sessionSubject === 'staff' && account && Number(account.status) === 1
-      && String(account.id) === String(req.id) && String(account.shopid) === String(req.shopid)
-      && [0, 1, 4, 5].includes(Number(account.access))
-      && (Number(account.access) === 0 || (permissions || []).some(key => ['orders', 'cashregister'].includes(key)))
-      && sameShop;
+    const profileAllowed = sameShop && managesGift;
     const first = rows[0];
     const readDestination = async () => {
       if (!sameShop || !trustedDeliveryStaff(req) || first.delivery_id == null) return null;
@@ -316,10 +333,13 @@ const buildDetailOrderController = ({ archived = false, findIdentity = findLegac
       const number = phone || (await destinationRead)?.phone;
       return number ? customerPhone.findExisting({ shopId, phone: number }) : null;
     };
-    const [clientProfile, destination] = await Promise.all([profileRead(), destinationRead]);
+    const giftRead = !archived && profileAllowed && Number(identity.has_loyalty_gift) === 1
+      ? loyalty.readGiftRequest({ shopId, orderId: id }) : null;
+    const [clientProfile, destination, loyaltyGiftRequest] = await Promise.all([profileRead(), destinationRead, giftRead]);
     const response = rows.map((row, index) => {
       const result = req.sessionSubject === "service_point" ? serializePublicOrder(row) : withoutInternalCustomerProfile(row);
       if (clientProfile) result.clientProfile = clientProfile;
+      if (index === 0 && loyaltyGiftRequest) result.loyaltyGiftRequest = loyaltyGiftRequest;
       if (index === 0 && destination?.address) result.deliveryAddress = destination.address;
       if (index === 0 && !phone && destination?.phone) result.phone = destination.phone;
       return result;
