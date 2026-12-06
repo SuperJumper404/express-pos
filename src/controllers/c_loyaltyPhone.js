@@ -19,10 +19,11 @@ const buildLoyaltyPhoneController = ({ loyalty = require('../modules/m_loyalty')
   access = require('../helpers/middleware/loyaltyAccess').buildLoyaltyAccess(), wallet, allowedOrigins } = {}) => {
   const originAllowed = req => (allowedOrigins === undefined ? require('../helpers/env').getCustomerSessionConfig().allowedOrigins : allowedOrigins).includes(req.headers.origin);
   const sessionFor = (req, shopId) => sessions.read({ rawToken: rawLoyaltyPhoneToken(req, shopId), shopId });
-  const memberFor = async (shopId, session) => {
-    if (!session) throw denied('LOYALTY_SESSION_INVALID');
-    const member = await loyalty.getMember({ shopId, customerId: session.customerId });
-    if (member.id !== session.memberId) throw denied('LOYALTY_SESSION_INVALID'); return member;
+  const memberFor = async (shopId, session, { required = true } = {}) => {
+    const member = session && await loyalty.getMember({ shopId, customerId: session.customerId });
+    if (member && member.id === session.memberId) return member;
+    if (required) throw denied('LOYALTY_SESSION_INVALID');
+    return null;
   };
   const mutateSession = (req, shopId) => {
     const session = sessionFor(req, shopId);
@@ -42,8 +43,8 @@ const buildLoyaltyPhoneController = ({ loyalty = require('../modules/m_loyalty')
   return {
     read: endpoint(async (req, res, shopId) => {
       const session = sessionFor(req, shopId);
-      const member = session ? await memberFor(shopId, session) : null;
-      return { member, program: member ? member.program : await loyalty.getProgram({ shopId }), session: session ? sessions.describe(session) : null,
+      const member = await memberFor(shopId, session, { required: false });
+      return { member, program: member ? member.program : await loyalty.getProgram({ shopId }), session: member ? sessions.describe(session) : null,
         canEnroll: !!await tableContext.read({ shopId, token: req.headers['x-table-session'] }) };
     }),
     enroll: endpoint(async (req, res, shopId) => {

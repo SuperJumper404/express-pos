@@ -54,6 +54,29 @@ test('table phone routes open a card without customer login, protect Wallet and 
   assert.equal(calls.filter(c => c[0] === 'enroll').length, 1);
 });
 
+test('a stale card cookie cannot hide loyalty enrollment in the QR checkout', async () => {
+  const session = sessions();
+  const issued = session.create({ shopId: 7, customerId: '10', memberId });
+  const program = { enabled: true };
+  const controller = controllers.buildLoyaltyPhoneController({ sessions: session, allowedOrigins: [origin],
+    tableContext: { read: async ({ token }) => token === 'table-7' ? { servicePointId: 3 } : null },
+    loyalty: {
+      getProgram: async () => program,
+      getMember: async () => ({ member: null, program }),
+    },
+  });
+  const headers = { origin, 'x-table-session': 'table-7', 'x-csrf-token': issued.session.csrfToken,
+    cookie: `__Host-smarteat_loyalty_7=${issued.rawToken}` };
+  const metadata = response();
+  await controller.read(req({ headers }), metadata);
+  assert.equal(metadata.statusCode, 200);
+  assert.deepEqual(metadata.body.data, { member: null, session: null, program, canEnroll: true });
+
+  const wallet = response();
+  await controller.wallet(req({ headers, params: { provider: 'apple' } }), wallet);
+  assert.equal(wallet.statusCode, 401);
+});
+
 test('checkout card restoration binds the shop cookie and leaves unenrolled customers without a session', async () => {
   const session = sessions();
   const issued = session.create({ shopId: 7, customerId: '10', memberId });
