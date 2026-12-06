@@ -77,13 +77,19 @@ module.exports = {
     whatsappTemplateLanguage: process.env.CUSTOMER_WHATSAPP_TEMPLATE_LANGUAGE,
     whatsappGraphVersion: process.env.CUSTOMER_WHATSAPP_GRAPH_VERSION,
   }),
-  getCustomerSmsConfig: () => ({
-    mode: process.env.CUSTOMER_SMS_MODE || 'disabled',
-    nodeEnv: process.env.NODE_ENV || 'local',
-    accountSid: process.env.CUSTOMER_SMS_TWILIO_ACCOUNT_SID,
-    authToken: process.env.CUSTOMER_SMS_TWILIO_AUTH_TOKEN,
-    from: process.env.CUSTOMER_SMS_FROM,
-  }),
+  getCustomerSmsConfig: () => {
+    const mode = process.env.CUSTOMER_SMS_MODE || 'disabled';
+    const useGateway = mode === 'gateway';
+    return {
+      mode,
+      nodeEnv: process.env.NODE_ENV || 'local',
+      apiKey: process.env.TEXTBEE_API_KEY,
+      textBeeBaseUrl: process.env.TEXTBEE_BASE_URL,
+      accountSid: process.env.CUSTOMER_SMS_TWILIO_ACCOUNT_SID || (useGateway ? process.env.RECEIPT_SMS_TWILIO_ACCOUNT_SID : undefined),
+      authToken: process.env.CUSTOMER_SMS_TWILIO_AUTH_TOKEN || (useGateway ? process.env.RECEIPT_SMS_TWILIO_AUTH_TOKEN : undefined),
+      from: process.env.CUSTOMER_SMS_FROM || (useGateway ? process.env.RECEIPT_SMS_TWILIO_FROM : undefined),
+    };
+  },
   getCustomerSessionConfig: () => ({
     allowedOrigins: (process.env.CUSTOMER_ALLOWED_ORIGINS || "").split(",").map(value => value.trim()).filter(value => {
       try {
