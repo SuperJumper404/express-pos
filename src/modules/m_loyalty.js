@@ -233,23 +233,32 @@ const buildLoyalty = ({ repository = buildSqlLoyaltyRepository(), runInTransacti
       const normalized = normalizeProgram(program);
       await repository.saveProgram({ shopId, program: normalized, connection }); return programFor({ shopId, connection });
     }),
-    enrollPhone: ({ shopId, phone, countryCode = 'FR', marketingConsent = false, verifiedSessionId = null }) => transaction({ shopId }, async connection => {
+    enrollPhone: ({ shopId, phone, countryCode = 'FR', marketingConsent = false, verifiedSessionId = null,
+      restoreOnly = false, loyaltySession = null }) => transaction({ shopId }, async connection => {
       if (typeof marketingConsent !== 'boolean') throw invalid();
       const { value } = normalizeLoyaltyLookup({ kind: 'phone', value: phone, countryCode });
       if (!customerPhone) throw new DomainError(503, 'LOYALTY_UNAVAILABLE', 'Phone profile resolver unavailable');
-      const profile = await customerPhone.resolve({ shopId, phone: value, countryCode, connection });
+      const profile = await customerPhone.resolve({ shopId, phone: value, countryCode, connection, ...(restoreOnly && { readOnly: true }) });
+      if (restoreOnly && !profile) return { member: null };
       if (profile.status !== 'resolved' || !profile.customer) throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Multiple profiles match this contact');
       const matches = await repository.lookupMembers({ shopId, kind: 'phone', value, connection });
       if (matches.length > 1) throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Multiple memberships match this contact');
       let member = matches.length ? await memberFor({ shopId, memberId: matches[0].id, connection }, true) : null;
       if (member && String(member.customer_id) !== String(profile.customer.id)) throw conflict('LOYALTY_LOOKUP_AMBIGUOUS', 'Membership does not match the contact profile');
       if (!member) member = await repository.member({ shopId, customerId: profile.customer.id, connection });
+      if (restoreOnly && (!member || pendingCard(member))) return { member: null };
       if (profile.staffEditedPhone && !matches.length && member && !protectedCard(member)) {
         throw conflict('LOYALTY_CONTACT_PHONE_UNVERIFIED', 'Utilisez le numéro associé à votre carte de fidélité.');
       }
-      if (protectedCard(member) && (!verifiedSessionId || !await repository.hasVerifiedPhoneSession({
-        shopId, customerId: profile.customer.id, sessionId: verifiedSessionId, phone: member.phone_e164, connection,
-      }) || member.phone_e164 !== value)) throw phoneVerificationRequired();
+      const restoringSameCard = restoreOnly && loyaltySession && member &&
+        loyaltySession.memberId === member.id && String(loyaltySession.customerId) === String(profile.customer.id);
+      if (protectedCard(member)) {
+        if (member.phone_e164 !== value) throw phoneVerificationRequired();
+        const verified = restoringSameCard || (verifiedSessionId && await repository.hasVerifiedPhoneSession({
+          shopId, customerId: profile.customer.id, sessionId: verifiedSessionId, phone: value, connection,
+        }));
+        if (!verified) throw phoneVerificationRequired();
+      }
       if (!member || pendingCard(member)) {
         if (!(await programFor({ shopId, connection })).enabled) throw conflict('LOYALTY_DISABLED', 'Loyalty program disabled');
         if (member) {

@@ -21,9 +21,10 @@ function fixture() {
   };
   const runInTransaction = work => { const pending = queue.then(() => work({})); queue = pending.catch(() => {}); return pending; };
   const resolutions = [];
-  const customerPhone = { resolve: async ({ shopId, phone, connection }) => {
+  const customerPhone = { resolve: async ({ shopId, phone, connection, readOnly }) => {
     resolutions.push({ shopId, phone, connection });
     let customer = customers.find(row => row.shopId === shopId && row.phone === phone);
+    if (!customer && readOnly) return null;
     if (!customer) { customer = { id: String(customers.length + 1), shopId, phone }; customers.push(customer); }
     return { status: 'resolved', customer, phone };
   } };
@@ -50,6 +51,27 @@ test('reopening an existing phone preserves points and a refused marketing conse
   assert.equal(reopened.member.marketingConsent, false); assert.equal(f.customers.length, 1);
   f.repository.lookupMembers = async () => [{ id: 'one' }, { id: 'two' }];
   await assert.rejects(f.service.enrollPhone({ shopId: 7, phone: '0612345678' }), { code: 'LOYALTY_LOOKUP_AMBIGUOUS' });
+});
+
+test('checkout lookup restores an existing card and does not create or activate a membership', async () => {
+  const f = fixture();
+  const existing = await f.service.enrollPhone({ shopId: 7, phone: '0612345678' });
+  f.members[0].balance = 45;
+  f.members[0].card_state = 'verified';
+  const phone = { shopId: 7, phone: '0612345678', restoreOnly: true };
+  await assert.rejects(f.service.enrollPhone(phone), { code: 'LOYALTY_PHONE_VERIFICATION_REQUIRED' });
+  const loyaltySession = { customerId: existing.customerId, memberId: existing.member.id };
+  await assert.rejects(f.service.enrollPhone({ ...phone, loyaltySession: { ...loyaltySession, customerId: 'other' } }),
+    { code: 'LOYALTY_PHONE_VERIFICATION_REQUIRED' });
+  const found = await f.service.enrollPhone({ ...phone, loyaltySession });
+  assert.equal(found.member.available, 45);
+  assert.equal((await f.service.enrollPhone({ ...phone, phone: '0623456789', loyaltySession })).member, null);
+  f.members[0].card_state = 'pending';
+  assert.equal((await f.service.enrollPhone({ ...phone, loyaltySession })).member, null);
+  assert.equal(f.members[0].card_state, 'pending');
+  assert.equal(f.members.length, 1);
+  assert.equal(f.customers.length, 1);
+  assert.equal(f.jobs.length, 1);
 });
 
 test('loyalty session is scoped, expires, rejects forgery and cannot authenticate a general customer account', async () => {

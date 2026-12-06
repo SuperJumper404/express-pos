@@ -168,7 +168,6 @@ const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepositor
         for (const m of sources.members) if (candidatePhone(m.phone_e164) === normalized) add(m.customer_id);
         if (candidates.size > 1) return ambiguous();
         let customerId = [...candidates][0], created = false, knownFromHistory = false;
-        if (readOnly) return customerId ? service.getSummary({ shopId, customerId, connection }) : null;
         let staffEditedPhone = false, restrictLegacyCard = false;
         if (customerId) {
           const profile = profiles.get(customerId);
@@ -182,6 +181,12 @@ const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepositor
             const outdatedPhone = staffEditedPhone && candidatePhone(profile.contact_phone) !== normalized && !memberPhoneMatches;
             if (!ownsPhone && (outdatedPhone || (verifiedPhoneLogin && (profile.global_customer_id || verified.length || restrictLegacyCard)))) return ambiguous();
           }
+        }
+        if (readOnly) {
+          if (!customerId) return null;
+          const result = await service.getSummary({ shopId, customerId, connection });
+          if (!result) return null;
+          return { ...result, status: 'resolved', staffEditedPhone };
         }
         if (!customerId) {
           const previousName = !name.trim() && repository.findPreviousName
@@ -218,7 +223,7 @@ const buildCustomerPhoneService = ({ repository = buildSqlCustomerPhoneRepositor
     async findExisting({ shopId, phone, connection } = {}) {
       try {
         const result = await service.resolve({ shopId, phone, readOnly: true, connection });
-        return result?.customer ? result : null;
+        return result?.customer ? { customer: result.customer, loyalty: result.loyalty } : null;
       } catch (error) {
         if (error instanceof DomainError && error.code === 'CUSTOMER_PHONE_INVALID') return null;
         throw error;
