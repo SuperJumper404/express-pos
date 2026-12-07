@@ -27,3 +27,25 @@ test('Twilio requires complete credentials and validates provider acceptance', a
   const failing = buildSmsTransport({ getConfig: () => config, request: async () => ({ statusCode: 400, body: { message: 'sensitive' } }) });
   await assert.rejects(failing.send({ destination: '+33612345678', code: '123456' }), error => error.code === 'CUSTOMER_CODE_UNAVAILABLE' && !error.message.includes('sensitive'));
 });
+
+test('verification codes use the configured gateway with fallback only after a definite rejection', async () => {
+  const calls = [];
+  let state = 'pending';
+  const gateway = {
+    available: () => true,
+    textbee: { async send(destination, message) { calls.push(['textbee', destination, message]); return { state, id: 'batch' }; } },
+    twilio: { async send(destination, message) { calls.push(['twilio', destination, message]); return { state: 'pending', id: 'fallback' }; } },
+  };
+  const sms = buildSmsTransport({ getConfig: () => ({ mode: 'gateway' }), gateway });
+  const request = { destination: '+33612345678', code: '123456' };
+  assert.equal(sms.available(), true);
+  assert.deepEqual(await sms.send(request), { accepted: true, providerMessageId: 'batch' });
+  assert.deepEqual(calls.map(call => call[0]), ['textbee']);
+  assert.match(calls[0][2], /123456/);
+  state = 'rejected';
+  assert.equal((await sms.send(request)).providerMessageId, 'fallback');
+  assert.deepEqual(calls.slice(1).map(call => call[0]), ['textbee', 'twilio']);
+  state = 'uncertain';
+  await assert.rejects(sms.send(request), { code: 'CUSTOMER_CODE_TIMEOUT' });
+  assert.deepEqual(calls.slice(3).map(call => call[0]), ['textbee']);
+});

@@ -16,6 +16,7 @@ const buildLoyaltyRouter = ({ controller = require('../controllers/c_loyalty').b
   router.post('/loyalty/campaigns/:id/send', authentication, campaigns.send);
   router.post('/loyalty/wallet/assets', authentication, assets.publish);
   router.get('/loyalty/wallet/assets/:version/:name', authentication, assets.preview);
+  router.get('/loyalty/wallet/google-logo/:shopId/:version.png', assets.googleLogo);
   router.get('/customer/loyalty', requireCustomerSession, controller.getPersonal);
   router.post('/customer/loyalty', requireCustomerSession, requireCustomerCsrf, controller.enroll);
   router.patch('/customer/loyalty/preferences', requireCustomerSession, requireCustomerCsrf, controller.setPreferences);
