@@ -59,6 +59,7 @@ const normalizeAmendBody = (body) => {
     "product_id",
     "quantity",
     "selected_product_step_choice_ids",
+    "linked_choice_configurations",
   ]);
   const items = body.items.map((item, index) => {
     if (!allowedKeys(item, itemKeys)) throw invalidRequest(`items.${index}`);
@@ -72,6 +73,7 @@ const normalizeAmendBody = (body) => {
       selectedChoiceIds: selectedChoiceIds == null
         ? []
         : selectedChoiceIds.map(Number),
+      ...(item.linked_choice_configurations !== undefined && { linkedChoiceConfigurations: item.linked_choice_configurations }),
     };
   });
   const isTakeaway = body.is_takeaway;

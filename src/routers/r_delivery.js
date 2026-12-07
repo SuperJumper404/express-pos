@@ -44,6 +44,7 @@ const buildDeliveryRouter = ({
   router.get("/deliveries", authentication, restaurant, controller.list);
   router.get("/delivery/active-count", authentication, restaurant, controller.activeCount);
   router.get("/deliveries/:id", authentication, restaurant, controller.detail);
+  router.post("/deliveries/:id/address-quote", authentication, restaurant, controller.createAddressQuote);
   router.post("/deliveries/:id/refund", authentication, restaurant, controller.refund);
   router.get("/deliveries/:id/refund-eligibility", authentication, restaurant, controller.refundEligibility);
   router.post("/deliveries/:id/correct-terminal", authentication, restaurant, controller.correctTerminal);

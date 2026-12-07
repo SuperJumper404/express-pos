@@ -1,5 +1,6 @@
 const express = require("express");
 const {
+  applyDefaultCustomizationOrder,
   attachCustomizationStepToProducts,
   createCustomizationChoice,
   createCustomizationStep,
@@ -12,6 +13,7 @@ const {
   removeCustomizationStepFromProducts,
   updateCustomizationChoice,
   updateCustomizationStep,
+  updateDefaultCustomizationOrder,
 } = require("../controllers/c_customizations");
 const { authentication, authAdmin } = require("../helpers/middleware/auth");
 const uploadChoiceImage = require("../helpers/middleware/customizationChoiceImages");
@@ -21,6 +23,8 @@ const routers = express.Router();
 routers
   .get("/customization-steps", authentication, listCustomizationSteps)
   .post("/customization-steps", authentication, authAdmin, createCustomizationStep)
+  .patch("/customization-steps/default-order", authentication, authAdmin, updateDefaultCustomizationOrder)
+  .post("/customization-steps/apply-default-order", authentication, authAdmin, applyDefaultCustomizationOrder)
   .post("/customization-steps/:id/duplicate", authentication, authAdmin, duplicateCustomizationStep)
   .post("/customization-steps/:id/products", authentication, authAdmin, attachCustomizationStepToProducts)
   .delete("/customization-steps/:id/products", authentication, authAdmin, removeCustomizationStepFromProducts)

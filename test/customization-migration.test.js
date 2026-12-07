@@ -28,6 +28,13 @@ for (const token of [
 
 console.log("customization migration contract passed");
 
+const repeatedChoiceSql = fs.readFileSync(
+  path.join(__dirname, "../db/migrations/20261207120000_customization_step_repeated_choices.sql"),
+  "utf8",
+);
+assert.match(repeatedChoiceSql, /-- migrate:up\s+ALTER TABLE customization_steps\s+ADD COLUMN allow_repeated_choices BOOLEAN NOT NULL DEFAULT FALSE;/i);
+assert.match(repeatedChoiceSql, /-- migrate:down\s+ALTER TABLE customization_steps\s+DROP COLUMN allow_repeated_choices;/i);
+
 const verifier = fs.readFileSync(
   path.join(__dirname, "../scripts/verify-customization-v2.js"),
   "utf8",

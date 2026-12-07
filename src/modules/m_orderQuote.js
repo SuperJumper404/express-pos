@@ -3,6 +3,7 @@ const DomainError = require("../helpers/domainError");
 const { parseMoney } = require("../helpers/money");
 const { buildVatSnapshot, resolveProductVatRate } = require("../helpers/vat");
 const { validateConfiguredItem } = require("../helpers/customizationRules");
+const { deliveryQuoteItemsHash } = require("../helpers/deliveryQuoteItems");
 const { buildStockRequirements } = require("../helpers/stockRequirements");
 const { toCents, fromCents, calculateDeliveryDiscount } = require("../helpers/deliveryMoney");
 const {
@@ -44,6 +45,8 @@ const buildOrderQuoteModule = ({
     items,
     isTakeaway = false,
     connection,
+    stockCredit,
+    storedFlatLinkedLines,
   }) => {
     const parentProductIds = [...new Set(items.map((item) => Number(item.productId)))]
       .sort((left, right) => left - right);
@@ -70,8 +73,10 @@ const buildOrderQuoteModule = ({
       shopId,
       productIds: parentProductIds,
       connection,
+      ...(stockCredit && { stockCredit }),
     });
-    const resolvedItems = items.map((item) => {
+    const resolvedItems = items.map((item, index) => {
+      const { linkedChoiceConfigurations, ...line } = item;
       const product = findById(products, item.productId);
       const steps = findConfiguration(configurations, item.productId);
       let validated;
@@ -80,6 +85,8 @@ const buildOrderQuoteModule = ({
           product,
           steps,
           selectedChoiceIds: item.selectedChoiceIds,
+          ...(linkedChoiceConfigurations && { linkedChoiceConfigurations }),
+          ...(storedFlatLinkedLines?.has(index) && { useStoredFlatConfiguration: true }),
         });
       } catch (error) {
         if (error instanceof DomainError) error.product_id = item.productId;
@@ -93,13 +100,14 @@ const buildOrderQuoteModule = ({
         vatRate: resolveProductVatRate(product, isTakeaway),
       });
       return {
-        ...item,
+        ...line,
         product,
         steps,
         unitPrice,
         lineTotal,
         ...vatSnapshot,
         selectedChoices: validated.selectedChoices,
+        ...(validated.linkedChoiceConfigurations && { linkedChoiceConfigurations: validated.linkedChoiceConfigurations }),
       };
     });
     const total = parseMoney(
@@ -111,6 +119,10 @@ const buildOrderQuoteModule = ({
         product_id: item.productId,
         quantity: item.quantity,
         selected_choice_ids: [...item.selectedChoiceIds].sort((a, b) => a - b),
+        ...(item.linkedChoiceConfigurations && {
+          linked_choice_configurations: item.linkedChoiceConfigurations,
+          base_price: parseMoney(item.product.price),
+        }),
         unit_price: item.unitPrice,
         total: item.lineTotal,
         vat_rate: item.vatRate,
@@ -147,11 +159,6 @@ const quoteIntent = quote => stable({
   deliveryFeeCents: quote.deliveryFeeCents, grandTotalCents: quote.grandTotalCents,
   chargeSnapshot: quote.chargeSnapshot,
 });
-const canonicalItems = items => items.map(item => ({
-  productId: Number(item.productId), quantity: Number(item.quantity),
-  selectedChoiceIds: [...item.selectedChoiceIds].map(Number).sort((a, b) => a - b),
-})).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-
 const applyDeliveryDiscountToItems = (items, discountCents) => {
   const gross = items.reduce((sum, item) => sum + BigInt(toCents(item.lineTotal)), 0n);
   let cumulative = 0n;
@@ -175,8 +182,9 @@ const applyDeliveryDiscountToItems = (items, discountCents) => {
 };
 
 // Content edits keep the accepted delivery charge and only reprice the products.
-const quoteDeliveryItems = async ({ checkout, feeCents, connection, quoteItems }) => {
-  const itemQuote = await quoteItems({ shopId: checkout.shopId, items: checkout.items, isTakeaway: true, connection });
+const quoteDeliveryItems = async ({ checkout, feeCents, connection, quoteItems, stockCredit }) => {
+  const itemQuote = await quoteItems({ shopId: checkout.shopId, items: checkout.items, isTakeaway: true, connection,
+    ...(stockCredit && { stockCredit }) });
   const discount = { type: checkout.discountType, value: checkout.discountValue };
   const itemsTotalCents = toCents(itemQuote.total);
   const { itemsDiscountCents } = calculateDeliveryDiscount({ itemsTotalCents, ...discount });
@@ -190,7 +198,7 @@ const quoteDeliveryItems = async ({ checkout, feeCents, connection, quoteItems }
 };
 
 // Both checkout and explicit amendments compare signed intent with current server pricing.
-const quoteDeliveryOrder = async ({ checkout, connection, deliveryQuotes, allowFeeOverride = false, quoteItems = orderQuoteModule.quoteOrderItems }) => {
+const quoteDeliveryOrder = async ({ checkout, connection, deliveryQuotes, allowFeeOverride = false, quoteItems = orderQuoteModule.quoteOrderItems, stockCredit, storedFlatLinkedLines }) => {
   const signed = deliveryQuotes.validateQuoteToken(checkout.deliveryQuoteToken, { shopId: checkout.shopId, connection });
   if (signed.deliveryFeeOverrideCents !== undefined && !allowFeeOverride) {
     throw new DomainError(403, "DELIVERY_FORBIDDEN", "Delivery fee override requires a staff checkout");
@@ -200,14 +208,18 @@ const quoteDeliveryOrder = async ({ checkout, connection, deliveryQuotes, allowF
     shopId: checkout.shopId, items: checkout.items, discount,
     addressResolutionToken: checkout.addressResolutionToken, connection,
     ...(signed.deliveryFeeOverrideCents !== undefined && { deliveryFeeOverrideCents: signed.deliveryFeeOverrideCents }),
+    ...(stockCredit && { stockCredit }),
+    ...(storedFlatLinkedLines && { storedFlatLinkedLines }),
   });
+  const signedItemsHash = signed.itemsHash ?? deliveryQuoteItemsHash(signed.items);
   if (JSON.stringify(quoteIntent(signed)) !== JSON.stringify(quoteIntent(current))
-    || JSON.stringify(canonicalItems(signed.items)) !== JSON.stringify(canonicalItems(checkout.items))
+    || signedItemsHash !== deliveryQuoteItemsHash(checkout.items)
     || JSON.stringify(stable(signed.discount)) !== JSON.stringify(stable(discount))
     || toCents(checkout.expectedTotal) !== current.grandTotalCents) {
     throw new DomainError(409, "DELIVERY_QUOTE_CHANGED", "Delivery quote must be reconfirmed", { server_quote: current });
   }
-  const itemQuote = await quoteItems({ shopId: checkout.shopId, items: checkout.items, isTakeaway: true, connection });
+  const itemQuote = await quoteItems({ shopId: checkout.shopId, items: checkout.items, isTakeaway: true, connection,
+    ...(stockCredit && { stockCredit }), ...(storedFlatLinkedLines && { storedFlatLinkedLines }) });
   const integerDiscount = calculateDeliveryDiscount({ itemsTotalCents: toCents(itemQuote.total), ...discount });
   if (toCents(itemQuote.total) !== current.itemsTotalCents || integerDiscount.itemsDiscountCents !== current.itemsDiscountCents) {
     throw new DomainError(409, "DELIVERY_QUOTE_CHANGED", "Delivery quote must be reconfirmed");

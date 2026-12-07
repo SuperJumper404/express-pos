@@ -2,6 +2,7 @@ const assert = require("assert");
 const http = require("http");
 const { buildDeliveryQuotes } = require("../src/modules/m_deliveryQuotes");
 const { buildOrderQuoteModule } = require("../src/modules/m_orderQuote");
+const { quoteDeliveryOrder } = require("../src/modules/m_orderQuote");
 const { buildDeliveryTokenCodec } = require("../src/helpers/deliveryAddress");
 const { buildDeliveryGeocoding, buildSqlGeocodingQuota, requestJson } = require("../src/services/deliveryGeocoding");
 const { buildDeliverySettings, buildSqlDeliverySettingsRepository, defaultSettings } = require("../src/modules/m_deliverySettings");
@@ -38,6 +39,88 @@ async function reviewDiscountRegression() {
   assert.deepEqual([quote.itemsDiscountCents, quote.itemsNetCents, quote.deliveryFeeCents, quote.grandTotalCents], [11, 94, 200, 294], "105c at 10% must round half up before the free threshold");
   const minimum = await reviewQuoteFixture({ minimumItemsCents: 95 });
   await assert.rejects(minimum.quotes.createQuote(minimum.input), { code: "DELIVERY_MINIMUM_NOT_MET" });
+}
+
+async function repeatedChoicesRemainInSignedQuote() {
+  const engine = buildOrderQuoteModule({
+    repository: { getProducts: async () => [{ id: 21, price: 18, vat_rate: 10 }] },
+    getResolvedProductConfigurations: async () => new Map([[21, [{
+      product_step_id: 20, minimum_choices: 3, maximum_choices: 3, allow_repeated_choices: true,
+      choices: [
+        { product_step_choice_id: 101, choice_type: "simple", extra_price: 1.5 },
+        { product_step_choice_id: 102, choice_type: "simple", extra_price: 3 },
+      ],
+    }]]]),
+  });
+  const quotes = buildDeliveryQuotes({
+    repository: { getSettings: async () => settings },
+    quoteOrderItems: engine.quoteOrderItems,
+    tokenCodec: buildDeliveryTokenCodec({ secret: "test-only-delivery-token-secret-32-bytes" }),
+    geocoder: { resolve: async () => ({ ...address, ...settings.origin, providerId: "repeat-choice-fixture" }) },
+  });
+  const proof = await quotes.resolveAddress({ shopId: 7, address });
+  const input = {
+    shopId: 7, items: [{ productId: 21, quantity: 1, selectedChoiceIds: [101, 102, 101] }],
+    addressResolutionToken: proof.addressResolutionToken,
+  };
+  const quote = await quotes.createQuote(input);
+  assert.equal(quote.itemsTotalCents, 2400);
+  const signed = quotes.validateQuoteToken(quote.quoteToken);
+  assert.match(signed.itemsHash, /^[a-f0-9]{64}$/);
+  assert.equal(signed.items, undefined);
+  const checkout = { ...input, items: [{ ...input.items[0], selectedChoiceIds: [102, 101, 101] }],
+    deliveryQuoteToken: quote.quoteToken, expectedTotal: quote.grandTotalCents / 100, discountType: "none", discountValue: 0 };
+  assert.equal((await quoteDeliveryOrder({ checkout, deliveryQuotes: quotes, quoteItems: engine.quoteOrderItems })).total, checkout.expectedTotal);
+}
+
+async function nestedChoicesRemainInSignedQuote() {
+  const engine = buildOrderQuoteModule({
+    repository: { getProducts: async () => [{ id: 21, price: 18, vat_rate: 10 }] },
+    getResolvedProductConfigurations: async () => new Map([[21, [{
+      product_step_id: 20, minimum_choices: 1, maximum_choices: 1,
+      choices: [{ product_step_choice_id: 101, choice_type: "linked_product", extra_price: 1,
+        linked_product_customization_steps: [{
+          product_step_id: 40, minimum_choices: 1, maximum_choices: 1,
+          choices: [
+            { product_step_choice_id: 102, choice_type: "simple", extra_price: 2 },
+            { product_step_choice_id: 103, choice_type: "simple", extra_price: 2 },
+          ],
+        }],
+      }],
+    }]]]),
+  });
+  const codec = buildDeliveryTokenCodec({ secret: "test-only-delivery-token-secret-32-bytes" });
+  const quotes = buildDeliveryQuotes({
+    repository: { getSettings: async () => settings }, quoteOrderItems: engine.quoteOrderItems,
+    tokenCodec: codec,
+    geocoder: { resolve: async () => ({ ...address, ...settings.origin, providerId: "nested-choice-fixture" }) },
+  });
+  const proof = await quotes.resolveAddress({ shopId: 7, address });
+  const parent = { productId: 21, quantity: 1, selectedChoiceIds: [101] };
+  const configured = childId => [{ ...parent,
+    linkedChoiceConfigurations: [{ choice_id: 101, selected_product_step_choice_ids: [childId] }],
+  }];
+  const input = { shopId: 7, items: configured(102), addressResolutionToken: proof.addressResolutionToken };
+  const quote = await quotes.createQuote(input);
+  assert.equal(quote.itemsTotalCents, 2100);
+  const largeItems = Array.from({ length: 100 }, (_, index) => ({ ...configured(102)[0], quantity: index + 1 }));
+  const largeQuote = await quotes.createQuote({ ...input, items: largeItems });
+  assert.equal(largeQuote.itemsTotalCents, 10605000);
+  assert.ok(largeQuote.quoteToken.length < 2000, "A large valid nested cart keeps a small token");
+  const checkout = { ...input, deliveryQuoteToken: quote.quoteToken, expectedTotal: quote.grandTotalCents / 100,
+    discountType: "none", discountValue: 0 };
+  const result = await quoteDeliveryOrder({ checkout, deliveryQuotes: quotes, quoteItems: engine.quoteOrderItems });
+  assert.equal(result.serverQuote.items[0].base_price, 18);
+  assert.deepEqual(result.serverQuote.items[0].linked_choice_configurations, input.items[0].linkedChoiceConfigurations);
+  await assert.rejects(quoteDeliveryOrder({
+    checkout: { ...checkout, items: configured(103) }, deliveryQuotes: quotes, quoteItems: engine.quoteOrderItems,
+  }), { code: "DELIVERY_QUOTE_CHANGED" });
+  const { itemsHash, ...legacyClaims } = quotes.validateQuoteToken(quote.quoteToken);
+  const legacyToken = codec.sign({ ...legacyClaims, items: configured(102) });
+  const legacyResult = await quoteDeliveryOrder({
+    checkout: { ...checkout, deliveryQuoteToken: legacyToken }, deliveryQuotes: quotes, quoteItems: engine.quoteOrderItems,
+  });
+  assert.equal(legacyResult.total, result.total);
 }
 
 async function reviewSettingsRegression() {
@@ -164,6 +247,8 @@ async function unitTests() {
     assert.equal(geocoderCalls, 0, "missing signing configuration must refuse before any geocoder request");
   }
   await reviewRegressions();
+  await nestedChoicesRemainInSignedQuote();
+  await repeatedChoicesRemainInSignedQuote();
   for (const failure of ["release-null", "release-throw", "rollback-throw"]) {
     let destroyed = false;
     let released = false;
@@ -266,7 +351,15 @@ async function unitTests() {
   assert.equal(malformedCalls, 2);
   await assert.rejects(geocoder.resolve({ shopId: 7, address: { ...address, country: "DE" } }), { code: "DELIVERY_ADDRESS_INVALID" });
 
-  const controller = buildDeliveryController({ quotes, settings: { getSettings: async ({ shopId }) => ({ ...settings, shopId }), updateSettings: async () => settings } });
+  let addressQuoteInput;
+  const controller = buildDeliveryController({
+    quotes,
+    quoteDeliveryAddress: async (input) => {
+      addressQuoteInput = input;
+      return { quoteToken: "address-quote" };
+    },
+    settings: { getSettings: async ({ shopId }) => ({ ...settings, shopId }), updateSettings: async () => settings },
+  });
   now = new Date("2026-10-17T12:00:00Z");
   const staff = { shopid: 7, id: 10, access: 1, sessionSubject: "staff" };
   const publicPoint = { shopid: 7, id: null, access: 0, servicePointId: 3, sessionSubject: "service_point" };
@@ -306,6 +399,10 @@ async function unitTests() {
   const app = express();
   app.use(express.json());
   app.use("/protected", buildDeliveryRouter({ controller }));
+  app.use("/staff", buildDeliveryRouter({ controller, authentication: (req, res, next) => {
+    Object.assign(req, staff, { access: 0 });
+    next();
+  } }));
   app.use(buildDeliveryRouter({ controller, authentication: (req, res, next) => { Object.assign(req, publicPoint); next(); } }));
   const server = app.listen(0, "127.0.0.1");
   await new Promise(resolve => server.once("listening", resolve));
@@ -316,6 +413,18 @@ async function unitTests() {
     assert.equal(result.status, 200);
     assert.equal((await result.json()).data.shopId, 7);
     assert.equal((await fetch(`${url}/delivery/settings`)).status, 403);
+    const addressQuoteBody = { address_resolution_token: resolution.addressResolutionToken };
+    const postAddressQuote = (prefix, payload) => fetch(`${url}${prefix}/deliveries/18/address-quote`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    assert.equal((await postAddressQuote("", addressQuoteBody)).status, 403);
+    assert.equal((await postAddressQuote("/staff", { ...addressQuoteBody, stockCredit: { 21: 100 } })).status, 400);
+    const addressQuote = await postAddressQuote("/staff", addressQuoteBody);
+    assert.equal(addressQuote.status, 200);
+    assert.equal((await addressQuote.json()).data.quoteToken, "address-quote");
+    assert.deepEqual(addressQuoteInput, {
+      shopId: 7, deliveryId: "18", operatorId: 10, addressResolutionToken: resolution.addressResolutionToken,
+    });
   } finally { await new Promise(resolve => server.close(resolve)); }
 
   const slow = http.createServer(() => {});

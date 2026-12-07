@@ -2,6 +2,8 @@ const assert = require("assert");
 const fs = require("fs");
 const DomainError = require("../src/helpers/domainError");
 const { ORDER_STATUSES } = require("../src/helpers/orderStatus");
+const { buildOrderQuoteModule } = require("../src/modules/m_orderQuote");
+const { groupResolvedConfigurationRows } = require("../src/modules/m_customizations");
 const {
   buildOrderEditingModule,
   buildContentRevision,
@@ -34,7 +36,7 @@ const makeResponse = () => {
   return response;
 };
 
-const buildHarness = () => {
+const buildHarness = ({ nested = false } = {}) => {
   const orders = [{
     id: 42,
     shopid: 7,
@@ -103,6 +105,12 @@ const buildHarness = () => {
     name: "Ancien choix",
     price: "1.25",
   }];
+  if (nested) {
+    snapshots[0].selection_path = "[0]";
+    snapshots.unshift({ ...snapshots[0], id: 2, product_customization_step_id: 55,
+      product_customization_step_choice_id: 18, choice_type: "simple", choice_name: "Glace",
+      linked_product_id: null, selection_path: [0, 0] });
+  }
   const calls = [];
   const editing = buildOrderEditingModule({
     repository: {
@@ -159,6 +167,11 @@ const runRevisionContracts = () => {
     ordered[0],
   ];
   assert.strictEqual(buildContentRevision(order, ordered), buildContentRevision(order, reordered));
+  const withRepeatedChoice = [ordered[0], {
+    ...ordered[1],
+    selections: [...ordered[1].selections, { product_customization_step_choice_id: 8 }],
+  }];
+  assert.notStrictEqual(buildContentRevision(order, ordered), buildContentRevision(order, withRepeatedChoice));
   assert.notStrictEqual(
     buildContentRevision({ id: 42, is_takeaway: 0 }, ordered),
     buildContentRevision({ id: 42, is_takeaway: 1 }, ordered),
@@ -216,6 +229,19 @@ const runControllerContracts = async () => {
   assert.deepStrictEqual(response.payload.data, { code: "ORDER_NOT_EDITABLE" });
 };
 
+const runNestedEditableReadContract = async () => {
+  const { editing } = buildHarness({ nested: true });
+  const read = await editing.getEditableOrder({ orderId: 42, shopId: 7 });
+  const [line] = read.items;
+  assert.deepStrictEqual(line.selections, [{ product_customization_step_choice_id: 8 }]);
+  assert.deepStrictEqual(line.linked_choice_configurations, [
+    { choice_id: 8, selected_product_step_choice_ids: [18] },
+  ]);
+  assert.deepStrictEqual(line.historical_customizations.map((snapshot) => snapshot.selection_path), [[0], [0, 0]]);
+  const modified = { ...line, linked_choice_configurations: [{ choice_id: 8, selected_product_step_choice_ids: [19] }] };
+  assert.notStrictEqual(read.content_revision, buildContentRevision(read.order, [modified, read.items[1]]));
+};
+
 const runRouterContract = () => {
   const routerSource = fs.readFileSync(require.resolve("../src/routers/r_orders"), "utf8");
   assert.match(
@@ -248,6 +274,9 @@ const makeAmendHarness = ({
   legacy = false,
   reservationsReleased = false,
   delivery = false,
+  repeatableChoices = false,
+  nestedChoices = false,
+  deliveryEditor = { id: 9, access: 0 },
 } = {}) => {
   let state = {
     order: {
@@ -312,7 +341,7 @@ const makeAmendHarness = ({
     }
   };
   const repository = {
-    findDeliveryEditor: async () => ({ id: 9, access: 0 }),
+    findDeliveryEditor: async ({ shopId }) => Number(shopId) === 7 ? deliveryEditor : null,
     findOrder: async ({ orderId, shopId }) => (
       state.order.id === Number(orderId) && state.order.shopid === Number(shopId)
         ? { ...state.order }
@@ -327,6 +356,7 @@ const makeAmendHarness = ({
     findLegacyCustomizations: async ({ detailIds }) => state.legacyCustomizations
       .filter((row) => detailIds.includes(row.order_details_id))
       .map((row) => ({ ...row })),
+    findReservations: async ({ orderId }) => state.reservations.filter((row) => row.order_id === Number(orderId)),
     lockOrder: async ({ orderId, shopId }) => {
       events.push("lock-order");
       return state.order.id === Number(orderId) && state.order.shopid === Number(shopId)
@@ -487,14 +517,42 @@ const makeAmendHarness = ({
       },
     };
   };
+  const loadConfigurations = async ({ stockCredit }) => {
+    if (!repeatableChoices && !nestedChoices) return new Map();
+    const min = repeatableChoices ? 2 : 1;
+    const configurations = groupResolvedConfigurationRows([{
+        product_id: 10, product_step_id: 5, step_id: 30, step_name: "Boisson",
+        step_position: 1, minimum_choices: min, maximum_choices: min, allow_repeated_choices: repeatableChoices,
+        product_step_choice_id: 101, choice_type: "linked_product", linked_product_id: 11,
+        linked_name: "Cola", linked_product_track_stock: 1, linked_stock: state.products.get(11),
+        extra_price: 1, choice_position: 1,
+      }], { stockCredit });
+    if (nestedChoices) configurations.get(10)[0].choices[0].linked_product_customization_steps = [{
+      product_step_id: 6, position: 2, name: "Accompagnement", minimum_choices: 1, maximum_choices: 1,
+      choices: [
+        { product_step_choice_id: 111, choice_type: "linked_product", choice_name: "Fruits", extra_price: 2,
+          linked_product_id: 12, linked_product_track_stock: 1, position: 1 },
+        { product_step_choice_id: 112, choice_type: "simple", choice_name: "Sans supplément", extra_price: 0, position: 2 },
+      ],
+    }];
+    return configurations;
+  };
+  const quoteItemPrices = repeatableChoices || nestedChoices ? buildOrderQuoteModule({
+    repository: {
+      getProducts: async ({ productIds }) => productIds.map((id) => ({ id, price: id === 10 ? 10 : 5, vat_rate: 10, track_stock: 1 })),
+    },
+    getResolvedProductConfigurations: loadConfigurations,
+  }).quoteOrderItems : quoteOrderItems;
   const editing = buildOrderEditingModule({
     repository,
     withTransaction,
-    quoteOrderItems,
+    getResolvedProductConfigurations: loadConfigurations,
+    quoteOrderItems: quoteItemPrices,
     now: () => new Date("2026-07-25T10:00:00.000Z"),
     ...(delivery && {
       deliveryOrders: {
-        resolveDeliveryOrder: async () => ({ delivery: { version: 2, charge: { feeCents: 400 } } }),
+        resolveDeliveryOrder: async ({ shopId, deliveryId }) => Number(shopId) === 7 && String(deliveryId) === "18"
+          ? { order: { ...state.order }, delivery: { version: 2, charge: { feeCents: 400 } } } : null,
         assertEditable() {},
         findEditReplay: async () => null,
         reviseDeliveryForOrder: async ({ checkout, quote, result }) => {
@@ -508,7 +566,11 @@ const makeAmendHarness = ({
           { productId: 20, quantity: 1, selectedChoiceIds: [] },
         ], discount: { type: "none", value: 0 }, itemsTotalCents: 2700, itemsDiscountCents: 0, grandTotalCents: 3200,
         addressSnapshot: { street: "1 rue de Test" } };
-        return { validateQuoteToken: () => quote, createQuote: async () => quote };
+        return { validateQuoteToken: () => quote, createQuote: async (input) => {
+          events.push(["delivery-quote", input]);
+          if (nestedChoices) await quoteItemPrices(input);
+          return quote;
+        } };
       })(),
     }),
   });
@@ -540,6 +602,38 @@ const makeAmendHarness = ({
     getState: () => state,
     revision,
   };
+};
+
+const runRepeatedChoiceAmendmentContract = async () => {
+  const harness = makeAmendHarness({ repeatableChoices: true, product11Stock: 0 });
+  const read = await harness.editing.getEditableOrder({ orderId: 42, shopId: 7 });
+  assert.strictEqual(read.items[0].customization_steps[0].choices[0].available, true);
+  assert.strictEqual(read.items[0].customization_steps[0].available, true);
+  const result = await harness.amend({
+    expectedTotal: 12,
+    items: [{ productId: 10, quantity: 1, selectedChoiceIds: [101, 101] }],
+  });
+  assert.strictEqual(result.total, 12);
+  assert.deepStrictEqual(harness.getState().snapshots.map((row) => row.product_customization_step_choice_id), [101, 101]);
+  assert.strictEqual(harness.getState().products.get(11), 0);
+};
+
+const runNestedChoiceAmendmentContract = async () => {
+  const harness = makeAmendHarness({ nestedChoices: true, product11Stock: 0, product12Stock: 2 });
+  const linked = (choiceId) => [{ choice_id: 101, selected_product_step_choice_ids: [choiceId] }];
+  const items = (choiceId) => [{ productId: 10, quantity: 2, selectedChoiceIds: [101], linkedChoiceConfigurations: linked(choiceId) }];
+  const added = await harness.amend({ expectedTotal: 26, items: items(111) });
+  assert.strictEqual(harness.getState().products.get(11), 0);
+  assert.strictEqual(harness.getState().products.get(12), 0);
+  assert.deepStrictEqual(harness.getState().snapshots.map((row) => [row.product_customization_step_choice_id, JSON.parse(row.selection_path)]), [
+    [101, [0]], [111, [0, 0]],
+  ]);
+  const read = await harness.editing.getEditableOrder({ orderId: 42, shopId: 7 });
+  assert.strictEqual(read.content_revision, added.content_revision);
+  assert.deepStrictEqual(read.items[0].linked_choice_configurations, linked(111));
+  await harness.amend({ contentRevision: read.content_revision, expectedTotal: 22, items: items(112) });
+  assert.strictEqual(harness.getState().products.get(12), 2);
+  assert.strictEqual(harness.getState().reservations.find((row) => row.product_id === 12).quantity, 0);
 };
 
 const runAmendOrderContracts = async () => {
@@ -1345,12 +1439,64 @@ const runDeliveryEditScopeContracts = async () => {
   assert.deepStrictEqual(address.events.find(event => event[0] === "reviseDelivery"), ["reviseDelivery", "address", { street: "1 rue de Test" }]);
 };
 
+const runDeliveryAddressQuoteContract = async () => {
+  const request = { shopId: 7, deliveryId: "18", operatorId: 9, addressResolutionToken: "verified" };
+  const address = makeAmendHarness({ delivery: true, product11Stock: 0 });
+  const snapshot = address.getState().snapshots[0];
+  address.getState().snapshots.push({ ...snapshot, id: 2 });
+  address.getState().order.discount_type = "amount";
+  address.getState().order.discount_value = "1.25";
+  await address.editing.quoteDeliveryAddress(request);
+  const [, quoteInput] = address.events.find((event) => event[0] === "delivery-quote");
+  assert.deepStrictEqual(quoteInput.items, [
+    { productId: 10, quantity: 2, selectedChoiceIds: [101, 101] },
+    { productId: 20, quantity: 1, selectedChoiceIds: [] },
+  ]);
+  assert.deepStrictEqual(quoteInput.discount, { type: "amount", value: 1.25 });
+  assert.deepStrictEqual([...quoteInput.stockCredit], [[10, 2], [11, 2], [20, 1]]);
+  await assert.rejects(address.editing.quoteDeliveryAddress({ ...request, deliveryId: "99" }), {
+    code: "DELIVERY_NOT_FOUND",
+  });
+  await assert.rejects(address.editing.quoteDeliveryAddress({ ...request, shopId: 8 }), {
+    code: "DELIVERY_FORBIDDEN",
+  });
+  const courier = makeAmendHarness({ delivery: true, deliveryEditor: { id: 9, access: 6 } });
+  await assert.rejects(courier.editing.quoteDeliveryAddress(request), { code: "DELIVERY_FORBIDDEN" });
+};
+
+const runLegacyLinkedAddressAmendmentContract = async () => {
+  const address = makeAmendHarness({ delivery: true, nestedChoices: true, product11Stock: 0 });
+  const items = [
+    { productId: 10, quantity: 2, selectedChoiceIds: [101] },
+    { productId: 20, quantity: 1, selectedChoiceIds: [] },
+  ];
+  const draft = { deliveryExpectedVersion: 2, deliveryIdempotencyKey: "legacy-flat-link",
+    deliveryQuoteToken: "quote", addressResolutionToken: "verified", expectedTotal: 32, items };
+  await assert.rejects(address.amend({ ...draft, deliveryEditScope: "items" }), {
+    code: "ORDER_RECONFIGURATION_REQUIRED", product_step_id: 6,
+  });
+  const snapshots = address.getState().snapshots.map((row) => ({ ...row }));
+  const quote = await address.editing.quoteDeliveryAddress({ shopId: 7, deliveryId: "18", operatorId: 9, addressResolutionToken: "verified" });
+  assert.strictEqual(quote.grandTotalCents, 3200);
+  await assert.rejects(address.amend({ ...draft, deliveryEditScope: "address", items: [{ ...items[0],
+    linkedChoiceConfigurations: [{ choice_id: 101, selected_product_step_choice_ids: [112] }],
+  }, items[1]] }), { code: "DELIVERY_EDIT_CONTENT_CHANGED" });
+  const result = await address.amend({ ...draft, deliveryEditScope: "address" });
+  assert.strictEqual(result.total, 32);
+  assert.deepStrictEqual(address.getState().snapshots, snapshots);
+};
+
 runEligibilityContracts();
 runRevisionContracts();
 runEditableReadContracts()
+  .then(runNestedEditableReadContract)
   .then(runControllerContracts)
   .then(runAmendOrderContracts)
+  .then(runRepeatedChoiceAmendmentContract)
+  .then(runNestedChoiceAmendmentContract)
   .then(runDeliveryEditScopeContracts)
+  .then(runDeliveryAddressQuoteContract)
+  .then(runLegacyLinkedAddressAmendmentContract)
   .then(runStripeAmendControllerContracts)
   .then(runEmptyCartCancellationContract)
   .then(runLegacyRevisionSymmetryContract)

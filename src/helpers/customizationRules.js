@@ -1,7 +1,45 @@
 const DomainError = require("./domainError");
 const { parseMoney } = require("./money");
+const { compareConfigurations, normalizeLinkedChoiceConfigurations } = require("./linkedChoiceConfigurations");
 
 const isDisabled = (value) => value === false || value === 0;
+const MAX_DELIVERY_CHOICE_IDS = 100;
+const repeatableStockLimit = Symbol("repeatableStockLimit");
+const minimumLinkedExtra = Symbol("minimumLinkedExtra");
+const flatCustomizationSteps = Symbol("flatCustomizationSteps");
+const choiceMinimumPrice = (choice) => (Number(choice.extra_price) || 0) + (choice[minimumLinkedExtra] || 0);
+
+const minimumRepeatableExtraPrice = (choices, minimum) => {
+  if (minimum === 0) return 0;
+  const pricedChoices = choices
+    .map((choice) => ({ choice, price: choiceMinimumPrice(choice) }))
+    .sort((left, right) => left.price - right.price);
+  const usedLinkedProducts = new Set();
+  let remaining = minimum;
+  let total = 0;
+  for (const { choice, price } of pricedChoices) {
+    if (remaining === 0) break;
+    const stockLimit = choice[repeatableStockLimit];
+    if (stockLimit !== undefined) {
+      // Choices linked to the same product draw from the same inventory.
+      const productId = String(choice.linked_product_id);
+      if (usedLinkedProducts.has(productId)) continue;
+      usedLinkedProducts.add(productId);
+    }
+    const count = Math.min(remaining, stockLimit ?? remaining);
+    total += count * price;
+    remaining -= count;
+  }
+  return remaining === 0 ? total : null;
+};
+
+const minimumConfigurationExtras = (steps) => steps.reduce((total, step) => {
+  if (step.active === false || step.minimum_choices <= 0) return total;
+  const availableChoices = (step.choices || []).filter((choice) => choice.active !== false && choice.available !== false);
+  if (step.allow_repeated_choices) return total + minimumRepeatableExtraPrice(availableChoices, step.minimum_choices);
+  return total + availableChoices.map(choiceMinimumPrice).sort((left, right) => left - right)
+    .slice(0, step.minimum_choices).reduce((stepTotal, price) => stepTotal + price, 0);
+}, 0);
 
 const unavailableStepError = (step, choice) => new DomainError(
   422,
@@ -13,7 +51,14 @@ const unavailableStepError = (step, choice) => new DomainError(
   },
 );
 
-const validateConfiguredItem = ({ product, steps, selectedChoiceIds }) => {
+const choiceNotAllowed = (choiceId) => new DomainError(
+  422,
+  "CUSTOMIZATION_CHOICE_NOT_ALLOWED",
+  "Customization choice is not allowed",
+  { product_step_choice_id: choiceId },
+);
+
+const validateLevel = (steps, selectedChoiceIds, linkedConfigurations, parentPath = [], skipLinked = false) => {
   const selectedIds = selectedChoiceIds || [];
   const choicesById = new Map();
 
@@ -25,16 +70,12 @@ const validateConfiguredItem = ({ product, steps, selectedChoiceIds }) => {
 
   const seenChoiceIds = new Set();
   const selected = selectedIds.map((choiceId) => {
-    if (seenChoiceIds.has(choiceId) || !choicesById.has(choiceId)) {
-      throw new DomainError(
-        422,
-        "CUSTOMIZATION_CHOICE_NOT_ALLOWED",
-        "Customization choice is not allowed",
-        { product_step_choice_id: choiceId },
-      );
+    const selection = choicesById.get(choiceId);
+    if (!selection || (seenChoiceIds.has(choiceId) && selection.step.allow_repeated_choices !== true)) {
+      throw choiceNotAllowed(choiceId);
     }
     seenChoiceIds.add(choiceId);
-    return choicesById.get(choiceId);
+    return selection;
   });
 
   for (const step of steps) {
@@ -75,10 +116,63 @@ const validateConfiguredItem = ({ product, steps, selectedChoiceIds }) => {
     }
   }
 
+  const configurationsByChoice = new Map();
+  for (const configuration of linkedConfigurations) {
+    const choiceId = configuration.choice_id;
+    if (!seenChoiceIds.has(choiceId) || choicesById.get(choiceId).choice.choice_type !== "linked_product") {
+      throw choiceNotAllowed(choiceId);
+    }
+    const occurrences = configurationsByChoice.get(choiceId) || [];
+    occurrences.push(configuration);
+    configurationsByChoice.set(choiceId, occurrences);
+  }
+
+  const selectedChoices = [];
+  const normalizedConfigurations = [];
+  selected.forEach(({ step, choice }, index) => {
+    const choiceId = choice.product_step_choice_id;
+    const configuration = configurationsByChoice.get(choiceId)?.shift();
+    const path = [...parentPath, index];
+    selectedChoices.push({ step, choice, path });
+    if (skipLinked) return;
+    const linkedSteps = choice.linked_product_customization_steps;
+    if (!linkedSteps?.length && !configuration) return;
+    const childIds = configuration?.selected_product_step_choice_ids || [];
+    let child;
+    try {
+      child = validateLevel(linkedSteps || [], childIds, configuration?.linked_choice_configurations || [], path);
+    } catch (error) {
+      if (!parentPath.length && error instanceof DomainError) {
+        error.root_product_step_id = step.product_step_id;
+        error.root_product_step_choice_id = choiceId;
+      }
+      throw error;
+    }
+    selectedChoices.push(...child.selectedChoices);
+    if (childIds.length) {
+      normalizedConfigurations.push({
+        choice_id: choiceId,
+        selected_product_step_choice_ids: childIds,
+        ...(child.linkedConfigurations.length && { linked_choice_configurations: child.linkedConfigurations }),
+      });
+    }
+  });
+  for (const [choiceId, occurrences] of configurationsByChoice) {
+    if (occurrences.length) throw choiceNotAllowed(choiceId);
+  }
+  return { selectedChoices, linkedConfigurations: normalizedConfigurations.sort(compareConfigurations) };
+};
+
+const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoiceConfigurations, useStoredFlatConfiguration }) => {
+  const linked = normalizeLinkedChoiceConfigurations(linkedChoiceConfigurations);
+  const storedFlat = useStoredFlatConfiguration && !linked.length;
+  const validationSteps = storedFlat ? steps[flatCustomizationSteps] || steps : steps;
+  const configured = validateLevel(validationSteps, selectedChoiceIds, linked, [], storedFlat);
   const basePrice = parseMoney(product.price);
-  const extraPrice = selected.reduce((total, { choice }) => total + parseMoney(choice.extra_price), 0);
+  const extraPrice = configured.selectedChoices.reduce((total, { choice }) => total + parseMoney(choice.extra_price), 0);
   const unitPrice = parseMoney(basePrice + extraPrice);
-  const selectedChoices = selected.map(({ step, choice }) => ({
+  const nested = configured.linkedConfigurations.length > 0;
+  const selectedChoices = configured.selectedChoices.map(({ step, choice, path }) => ({
     product_step_choice_id: choice.product_step_choice_id,
     step_id: step.product_step_id,
     step_name: step.name,
@@ -92,11 +186,18 @@ const validateConfiguredItem = ({ product, steps, selectedChoiceIds }) => {
     ...(choice.linked_product_stock_zero_behavior !== undefined && {
       linked_product_stock_zero_behavior: choice.linked_product_stock_zero_behavior,
     }),
+    ...(nested && { selection_path: path, step_position: step.position, choice_position: choice.position }),
   }));
 
-  return { selectedChoices, unitPrice };
+  return { selectedChoices, unitPrice, ...(nested && { linkedChoiceConfigurations: configured.linkedConfigurations }) };
 };
 
 module.exports = {
+  MAX_DELIVERY_CHOICE_IDS,
+  flatCustomizationSteps,
+  minimumConfigurationExtras,
+  minimumLinkedExtra,
+  minimumRepeatableExtraPrice,
+  repeatableStockLimit,
   validateConfiguredItem,
 };

@@ -1,5 +1,6 @@
 const pool = require("../config/dbPool");
 const { createTransactionRunner } = require("../helpers/withTransaction");
+const { orderedCustomizationSnapshots, selectionLineageFields } = require("../helpers/customizationSnapshots");
 const {
   CASH_REGISTER_DUE_AND_ARCHIVABLE_SQL,
   isCashRegisterOrderDueAndArchivable,
@@ -84,12 +85,12 @@ const buildCashRegisterSettlementModule = ({ connection = pool } = {}) => {
       [detailIds],
     ) : [];
     const snapshotsByDetail = new Map();
-    const orderedSnapshots = [...snapshots].sort((left, right) => (
+    const orderedSnapshots = orderedCustomizationSnapshots([...snapshots].sort((left, right) => (
       Number(left.archivesdetail_id) - Number(right.archivesdetail_id)
       || Number(left.step_position) - Number(right.step_position)
       || Number(left.choice_position) - Number(right.choice_position)
       || Number(left.id) - Number(right.id)
-    ));
+    )));
     for (const snapshot of orderedSnapshots) {
       const customizations = snapshotsByDetail.get(snapshot.archivesdetail_id) || [];
       customizations.push({
@@ -99,6 +100,7 @@ const buildCashRegisterSettlementModule = ({ connection = pool } = {}) => {
         name: snapshot.choice_name,
         choice_position: snapshot.choice_position,
         price: Number(snapshot.unit_extra_price),
+        ...selectionLineageFields(snapshot),
       });
       snapshotsByDetail.set(snapshot.archivesdetail_id, customizations);
     }
