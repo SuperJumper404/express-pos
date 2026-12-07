@@ -61,6 +61,24 @@ const parseStoredJson = (value, fallback) => {
   }
 };
 
+const isLocalPrinterIp = (ip) => isIPv4(ip) && /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);
+const printerDestinationFields = ["cash_printer_destinations", "kitchen_printer_destinations"];
+
+function normalizePrinterDestinations(value, allowLoopback) {
+  if (!Array.isArray(value)) return null;
+  const destinations = [];
+  const addresses = new Set();
+  for (const agent of value) {
+    const ip = typeof agent?.ip === "string" ? agent.ip.trim() : "";
+    const name = typeof agent?.name === "string" ? agent.name.trim() : "";
+    if (!name || name.length > 80 || addresses.has(ip) ||
+        (!isLocalPrinterIp(ip) && !(allowLoopback && ip === "127.0.0.1"))) return null;
+    destinations.push({ name, ip });
+    addresses.add(ip);
+  }
+  return destinations;
+}
+
 exports.getCreateShopBackoffice = (req, res) => {
   res.sendFile(path.join(__dirname, "../../public/backoffice/shop-init.html"));
 };
@@ -197,6 +215,8 @@ exports.getShopInfoClickAndCollect = async (req, res) => {
         ? {
           kitchen_printer_mode: response?.[0]?.kitchen_printer_mode,
           kitchen_printer_ip: response?.[0]?.kitchen_printer_ip,
+          cash_printer_destinations: parseStoredJson(response?.[0]?.cash_printer_destinations, []),
+          kitchen_printer_destinations: parseStoredJson(response?.[0]?.kitchen_printer_destinations, []),
         }
         : {}),
       auto_print_order_tickets: response?.[0]?.auto_print_order_tickets,
@@ -246,7 +266,15 @@ exports.updateShopInfo = async (req, res) => {
       kitchen_printer_mode: requestedMode,
       kitchen_printer_ip: requestedIp,
     } = req.body;
-    const kitchenPrinterSettings = {};
+    const printerSettings = {};
+    for (const field of printerDestinationFields) {
+      if (req.body[field] === undefined) continue;
+      const destinations = normalizePrinterDestinations(req.body[field], field === "cash_printer_destinations");
+      if (!destinations) {
+        return custom(res, 400, "Renseignez un nom et une adresse IPv4 locale différente pour chaque agent SmartEat Print.");
+      }
+      printerSettings[field] = destinations;
+    }
     if (requestedMode !== undefined || requestedIp !== undefined) {
       const mode = requestedMode === undefined
         ? shopInfo.kitchen_printer_mode || "default"
@@ -256,12 +284,11 @@ exports.updateShopInfo = async (req, res) => {
       }
       const address = requestedIp === undefined ? shopInfo.kitchen_printer_ip : requestedIp;
       const ip = typeof address === "string" ? address.trim() : "";
-      const isLocalIp = isIPv4(ip) && /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);
-      if (mode === "smartprint" && !isLocalIp) {
+      if (mode === "smartprint" && !isLocalPrinterIp(ip)) {
         return custom(res, 400, "Renseignez l’adresse IP locale du PC qui héberge SmartPrint.");
       }
-      kitchenPrinterSettings.kitchen_printer_mode = mode;
-      kitchenPrinterSettings.kitchen_printer_ip = mode === "smartprint" ? ip : null;
+      printerSettings.kitchen_printer_mode = mode;
+      printerSettings.kitchen_printer_ip = mode === "smartprint" ? ip : null;
     }
     console.log("shopInof", shopInfo);
     console.log("Filename", req.file);
@@ -341,7 +368,7 @@ exports.updateShopInfo = async (req, res) => {
       kitchen_closed: prefer(req.body.kitchen_closed, shopInfo.kitchen_closed || 0),
       shop_printer_ip: prefer(req.body.shop_printer_ip, shopInfo.shop_printer_ip),
       smart_print_app: prefer(req.body.smart_print_app, shopInfo.smart_print_app),
-      ...kitchenPrinterSettings,
+      ...printerSettings,
       auto_print_order_tickets: prefer(
         req.body.auto_print_order_tickets,
         shopInfo.auto_print_order_tickets || 0,
