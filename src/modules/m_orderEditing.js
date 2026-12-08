@@ -2,9 +2,14 @@ const crypto = require("crypto");
 const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
 const { parseMoney } = require("../helpers/money");
+const { canonicalLinkedChoiceConfigurations, normalizeLinkedChoiceConfigurations } = require("../helpers/linkedChoiceConfigurations");
+const {
+  buildCustomizationSnapshot, orderedCustomizationSnapshots, selectionLineageFields, snapshotConfiguration,
+} = require("../helpers/customizationSnapshots");
 const { withTransaction } = require("../helpers/withTransaction");
 const { envSTRIPESTOCKRESERVATIONMINUTES } = require("../helpers/env");
 const { quoteOrderItems, quoteDeliveryOrder, quoteDeliveryItems } = require("./m_orderQuote");
+const { getResolvedProductConfigurations } = require("./m_customizations");
 const { buildDeliveryQuotes } = require("./m_deliveryQuotes");
 const { buildDeliveryOrders } = require("./m_deliveryOrders");
 const { isOrderTakerAccess } = require("../helpers/staffAccess");
@@ -21,6 +26,16 @@ const queryResult = async (connection, sql, params = []) => {
   const [result] = await (connection || pool).query(sql, params);
   return result;
 };
+
+const readReservations = ({ orderId, shopId, connection }, forUpdate = false) => queryResult(
+  connection,
+  `SELECT reservations.*
+   FROM order_stock_reservations reservations
+   JOIN orders ON orders.id = reservations.order_id
+   WHERE reservations.order_id = ? AND orders.shopid = ?
+   ORDER BY reservations.product_id, reservations.id${forUpdate ? " FOR UPDATE" : ""}`,
+  [orderId, shopId],
+);
 
 const sqlRepository = {
   assertNoActiveTerminalPayment,
@@ -129,16 +144,8 @@ const sqlRepository = {
     )
   ),
 
-  lockReservations: ({ orderId, shopId, connection }) => queryResult(
-    connection,
-    `SELECT reservations.*
-     FROM order_stock_reservations reservations
-     JOIN orders ON orders.id = reservations.order_id
-     WHERE reservations.order_id = ? AND orders.shopid = ?
-     ORDER BY reservations.product_id, reservations.id
-     FOR UPDATE`,
-    [orderId, shopId],
-  ),
+  findReservations: readReservations,
+  lockReservations: (options) => readReservations(options, true),
 
   lockProducts: ({ shopId, productIds, connection }) => (
     productIds.length === 0 ? Promise.resolve([]) : queryResult(
@@ -250,6 +257,9 @@ const buildContentRevision = (order = {}, items = []) => {
         product_id: valueForRevision(item.product_id || item.productid),
         quantity: valueForRevision(item.quantity == null ? item.qty : item.quantity),
         product_customization_step_choice_ids: sortedChoiceIds(item),
+        ...(item.linked_choice_configurations?.length && {
+          linked_choice_configurations: canonicalLinkedChoiceConfigurations(item.linked_choice_configurations),
+        }),
       })),
   };
   return crypto.createHash("sha256")
@@ -267,6 +277,7 @@ const snapshotSelection = (snapshot) => ({
   choice_position: snapshot.choice_position,
   unit_extra_price: parseMoney(snapshot.unit_extra_price),
   linked_product_id: snapshot.linked_product_id,
+  ...selectionLineageFields(snapshot),
 });
 
 const legacySelection = (selection) => ({
@@ -311,14 +322,13 @@ const normalizeEditItems = (items) => {
       || choiceIds.some((choiceId) => !isPositiveId(choiceId))) {
       throw invalidEditRequest(`items.${index}.selected_product_step_choice_ids`);
     }
-    const normalizedChoiceIds = choiceIds.map(Number);
-    if (new Set(normalizedChoiceIds).size !== normalizedChoiceIds.length) {
-      throw invalidEditRequest(`items.${index}.selected_product_step_choice_ids`);
-    }
+    const linked = normalizeLinkedChoiceConfigurations(item.linkedChoiceConfigurations,
+      () => invalidEditRequest(`items.${index}.linked_choice_configurations`));
     return {
       productId: Number(item.productId),
       quantity: Number(item.quantity),
-      selectedChoiceIds: normalizedChoiceIds,
+      selectedChoiceIds: choiceIds.map(Number),
+      ...(linked.length && { linkedChoiceConfigurations: linked }),
     };
   });
 };
@@ -389,22 +399,41 @@ const requirementDeltas = (before, after) => new Map(
 );
 
 const revisionItems = (details, snapshots, legacyCustomizations = []) => {
-  const snapshotDetailIds = new Set(
-    snapshots.map((snapshot) => Number(snapshot.orderdetail_id)),
-  );
-  return details.map((detail) => ({
-    ...detail,
-    selections: snapshotDetailIds.has(Number(detail.id))
-      ? snapshots
-        .filter((snapshot) => Number(snapshot.orderdetail_id) === Number(detail.id))
-        .map((snapshot) => ({
-          product_customization_step_choice_id:
-            snapshot.product_customization_step_choice_id,
-        }))
-      : legacyCustomizations
-        .filter((selection) => Number(selection.order_details_id) === Number(detail.id))
-        .map(() => ({ product_customization_step_choice_id: null })),
-  }));
+  return details.map((detail) => {
+    const stored = snapshots.filter((snapshot) => Number(snapshot.orderdetail_id) === Number(detail.id));
+    const configuration = snapshotConfiguration(stored);
+    const selections = stored.length ? configuration.selectedChoiceIds.map((id) => ({
+      product_customization_step_choice_id: id,
+    })) : legacyCustomizations
+      .filter((selection) => Number(selection.order_details_id) === Number(detail.id))
+      .map(() => ({ product_customization_step_choice_id: null }));
+    return {
+      ...detail,
+      selections,
+      ...(configuration.linkedChoiceConfigurations.length && {
+        linked_choice_configurations: configuration.linkedChoiceConfigurations,
+      }),
+    };
+  });
+};
+
+const storedAddressQuoteItems = (details, snapshots) => {
+  const snapshotsByDetail = groupBy(snapshots, "orderdetail_id");
+  const storedFlatLinkedLines = new Set();
+  const items = details.map((detail, index) => {
+    const stored = snapshotsByDetail.get(detail.id) || [];
+    const { selectedChoiceIds, linkedChoiceConfigurations } = snapshotConfiguration(stored);
+    // Address-only changes can retain linked choices bought before child configuration was required.
+    if (stored.some((snapshot) => snapshot.choice_type === "linked_product")
+      && stored.every((snapshot) => snapshot.selection_path == null)) storedFlatLinkedLines.add(index);
+    return {
+      productId: Number(detail.productid),
+      quantity: Number(detail.qty),
+      selectedChoiceIds,
+      ...(linkedChoiceConfigurations.length && { linkedChoiceConfigurations }),
+    };
+  });
+  return { items, ...(storedFlatLinkedLines.size && { storedFlatLinkedLines }) };
 };
 
 const RECONFIGURATION_ERROR_CODES = new Set([
@@ -428,11 +457,44 @@ const buildOrderEditingModule = ({
   repository = sqlRepository,
   withTransaction: runInTransaction = withTransaction,
   quoteOrderItems: quoteItems = quoteOrderItems,
+  getResolvedProductConfigurations: loadConfigurations = getResolvedProductConfigurations,
   now = () => new Date(),
   reservationTtlMinutes = envSTRIPESTOCKRESERVATIONMINUTES,
   deliveryQuotes = buildDeliveryQuotes(),
   deliveryOrders = buildDeliveryOrders({ clock: now }),
 } = {}) => {
+  const requireDeliveryEditor = async ({ shopId, operatorId, connection, addressOnly }) => {
+    const account = await repository.findDeliveryEditor({ userId: operatorId, shopId, connection });
+    const actor = account && { subject: "staff", shopId, ...account };
+    if (!actor || !isOrderTakerAccess(actor.access) || (addressOnly && !isDeliveryOperator(actor))) {
+      throw new DomainError(403, "DELIVERY_FORBIDDEN", "La modification de cette livraison n’est pas autorisée.");
+    }
+    return actor;
+  };
+
+  const quoteDeliveryAddress = ({ shopId, deliveryId, operatorId, addressResolutionToken }) => (
+    runInTransaction(async (connection) => {
+      await requireDeliveryEditor({ shopId, operatorId, connection, addressOnly: true });
+      const current = await deliveryOrders.resolveDeliveryOrder({ shopId, deliveryId, connection });
+      if (!current) throw new DomainError(404, "DELIVERY_NOT_FOUND", "Delivery not found");
+      deliveryOrders.assertEditable(current);
+      const { order } = current;
+      if (current.orderKind === "archive" || order.payment_status !== "unpaid" || order.payment_provider) {
+        throw new DomainError(409, "DELIVERY_EDIT_NOT_ALLOWED", "La livraison doit être à encaisser pour être modifiée.");
+      }
+      const orderId = order.id;
+      const details = await repository.findOrderDetails({ orderId, shopId, connection });
+      const detailIds = details.map((detail) => detail.id);
+      const snapshots = await repository.findSnapshots({ detailIds, shopId, connection });
+      const reservations = await repository.findReservations({ orderId, shopId, connection });
+      return deliveryQuotes.createQuote({
+        shopId, ...storedAddressQuoteItems(details, snapshots), addressResolutionToken, connection,
+        discount: { type: order.discount_type || "none", value: Number(order.discount_value || 0) },
+        stockCredit: activeReservationRequirements(reservations),
+      });
+    })
+  );
+
   const getEditableOrder = async ({ orderId, shopId, connection }) => {
     const order = await repository.findOrder({ orderId, shopId, connection });
     if (!order) return null;
@@ -460,21 +522,40 @@ const buildOrderEditingModule = ({
       connection,
     });
     const legacyByDetail = groupBy(legacyCustomizations, "order_details_id");
+    const linkedDetailIds = new Set(snapshots
+      .filter((snapshot) => snapshot.choice_type === "linked_product")
+      .map((snapshot) => snapshot.orderdetail_id));
+    const productIds = [...new Set(details.filter((detail) => linkedDetailIds.has(detail.id))
+      .map((detail) => detail.productid))];
+    let orderConfigurations = new Map();
+    if (productIds.length && repository.findReservations) {
+      const reservations = await repository.findReservations({ orderId, shopId, connection });
+      const stockCredit = activeReservationRequirements(reservations);
+      if (stockCredit.size) {
+        orderConfigurations = await loadConfigurations({ shopId, productIds, connection, stockCredit });
+      }
+    }
     const items = details.map((detail) => {
       const historicalCustomizations = snapshotsByDetail.has(detail.id)
-        ? snapshotsByDetail.get(detail.id).map(snapshotSelection)
+        ? orderedCustomizationSnapshots(snapshotsByDetail.get(detail.id)).map(snapshotSelection)
         : (legacyByDetail.get(detail.id) || []).map(legacySelection);
+      const configuration = snapshotConfiguration(historicalCustomizations);
+      const steps = orderConfigurations.get(detail.productid) || [];
       return {
         orderdetail_id: detail.id,
         product_id: detail.productid,
         quantity: Number(detail.qty),
         unit_price: parseMoney(detail.price),
         total: parseMoney(detail.total),
-        selections: historicalCustomizations.map((selection) => ({
-          product_customization_step_choice_id:
-            selection.product_customization_step_choice_id,
+        selections: configuration.selectedChoiceIds.map((id) => ({
+          product_customization_step_choice_id: id,
         })),
         historical_customizations: historicalCustomizations,
+        ...(configuration.linkedChoiceConfigurations.length && {
+          linked_choice_configurations: configuration.linkedChoiceConfigurations,
+        }),
+        ...(steps.some((step) => step.allow_repeated_choices
+          || step.choices?.some((choice) => choice.linked_product_customization_steps?.length)) && { customization_steps: steps }),
         requires_reconfiguration: historicalCustomizations.some(
           (selection) => selection.product_customization_step_choice_id == null,
         ),
@@ -506,17 +587,12 @@ const buildOrderEditingModule = ({
       });
       const itemsOnly = amendment.deliveryEditScope === "items";
       const addressOnly = amendment.deliveryEditScope === "address";
-      const requireDeliveryEditor = async () => {
-        const account = await repository.findDeliveryEditor({ userId: amendment.operatorId, shopId: amendment.shopId, connection });
-        const actor = account && { subject: "staff", shopId: amendment.shopId, ...account };
-        if (!actor || !isOrderTakerAccess(actor.access) || (addressOnly && !isDeliveryOperator(actor))) {
-          throw new DomainError(403, "DELIVERY_FORBIDDEN", "La modification de cette livraison n’est pas autorisée.");
-        }
-        return actor;
+      const deliveryEditorOptions = {
+        shopId: amendment.shopId, operatorId: amendment.operatorId, connection, addressOnly,
       };
       if (!order) {
         if (typeof amendment.deliveryIdempotencyKey === "string") {
-          await requireDeliveryEditor();
+          await requireDeliveryEditor(deliveryEditorOptions);
           const requestHash = crypto.createHash("sha256").update(JSON.stringify(amendment)).digest("hex");
           const replay = await deliveryOrders.findEditReplay({ shopId: amendment.shopId, idempotencyKey: amendment.deliveryIdempotencyKey, requestHash, connection });
           if (replay) return replay;
@@ -532,7 +608,7 @@ const buildOrderEditingModule = ({
       if (order.delivery_id) {
         deliveryContext = await deliveryOrders.resolveDeliveryOrder({ shopId: amendment.shopId, deliveryId: order.delivery_id, connection, forUpdate: true });
         order.delivery_version = deliveryContext.delivery.version;
-        const actor = await requireDeliveryEditor();
+        const actor = await requireDeliveryEditor(deliveryEditorOptions);
         const requestHash = crypto.createHash("sha256").update(JSON.stringify(amendment)).digest("hex");
         if (typeof amendment.deliveryIdempotencyKey === "string") {
           const replay = await deliveryOrders.findEditReplay({ shopId: amendment.shopId, idempotencyKey: amendment.deliveryIdempotencyKey, requestHash, connection });
@@ -604,15 +680,24 @@ const buildOrderEditingModule = ({
         );
       }
 
+      let storedFlatLinkedLines;
       if (addressOnly) {
         const canonical = items => JSON.stringify(items.map(item => JSON.stringify(item)).sort());
-        const stored = currentItems.map(item => [String(item.productid), String(item.qty), sortedChoiceIds(item)]);
-        const submitted = amendment.items.map(item => [String(item.productId), String(item.quantity), item.selectedChoiceIds.map(String).sort((a, b) => a.localeCompare(b))]);
+        const stored = currentItems.map(item => [String(item.productid), String(item.qty), sortedChoiceIds(item),
+          canonicalLinkedChoiceConfigurations(item.linked_choice_configurations)]);
+        const submitted = amendment.items.map(item => [String(item.productId), String(item.quantity),
+          item.selectedChoiceIds.map(String).sort((a, b) => a.localeCompare(b)),
+          canonicalLinkedChoiceConfigurations(item.linkedChoiceConfigurations)]);
         if (canonical(stored) !== canonical(submitted)) {
           throw new DomainError(409, "DELIVERY_EDIT_CONTENT_CHANGED", "Rechargez la livraison. Les articles se modifient dans Commandes.");
         }
+        const addressItems = storedAddressQuoteItems(details, snapshots);
+        deliveryCheckout.items = addressItems.items;
+        storedFlatLinkedLines = addressItems.storedFlatLinkedLines;
       }
 
+      const stockCredit = activeReservationRequirements(reservations);
+      const before = reservations.length ? stockCredit : storedRequirements(details, snapshots);
       let quote = {
         resolvedItems: [],
         total: 0,
@@ -624,13 +709,20 @@ const buildOrderEditingModule = ({
         : amendment.isTakeaway;
       if (amendment.items.length) {
         try {
-          quote = itemsOnly ? await quoteDeliveryItems({ checkout: deliveryCheckout, feeCents: deliveryContext.delivery.charge.feeCents, connection, quoteItems })
-            : deliveryContext ? await quoteDeliveryOrder({ checkout: deliveryCheckout, connection, deliveryQuotes, quoteItems }) : await quoteItems({
-            shopId: amendment.shopId,
-            items: amendment.items,
-            isTakeaway: nextIsTakeaway,
-            connection,
-          });
+          if (deliveryContext) {
+            const options = { checkout: deliveryCheckout, connection, quoteItems, stockCredit };
+            quote = itemsOnly
+              ? await quoteDeliveryItems({ ...options, feeCents: deliveryContext.delivery.charge.feeCents })
+              : await quoteDeliveryOrder({ ...options, deliveryQuotes, storedFlatLinkedLines });
+          } else {
+            quote = await quoteItems({
+              shopId: amendment.shopId,
+              items: amendment.items,
+              isTakeaway: nextIsTakeaway,
+              connection,
+              stockCredit,
+            });
+          }
         } catch (error) {
           if (error instanceof DomainError && RECONFIGURATION_ERROR_CODES.has(error.code)) {
             throw reconfigurationError(error);
@@ -661,9 +753,6 @@ const buildOrderEditingModule = ({
         });
       }
 
-      const before = reservations.length
-        ? activeReservationRequirements(reservations)
-        : storedRequirements(details, snapshots);
       const deltas = requirementDeltas(before, quote.requirements);
       const canceled = amendment.items.length === 0;
       const productIds = [...new Set([
@@ -754,26 +843,7 @@ const buildOrderEditingModule = ({
         const detailResult = await repository.insertDetail({ detail, connection });
         insertedDetails.push({ id: detailResult.insertId, ...detail });
         for (const selectedChoice of item.selectedChoices) {
-          const step = item.steps.find(
-            (candidate) => Number(candidate.product_step_id) === Number(selectedChoice.step_id),
-          );
-          const choice = step && (step.choices || []).find(
-            (candidate) => Number(candidate.product_step_choice_id)
-              === Number(selectedChoice.product_step_choice_id),
-          );
-          const snapshot = {
-            orderdetail_id: detailResult.insertId,
-            product_customization_step_id: selectedChoice.step_id,
-            product_customization_step_choice_id: selectedChoice.product_step_choice_id,
-            step_name: selectedChoice.step_name,
-            step_position: step ? step.position : 0,
-            choice_type: selectedChoice.choice_type,
-            choice_name: selectedChoice.choice_name,
-            choice_position: choice ? choice.position : 0,
-            unit_extra_price: selectedChoice.extra_price,
-            linked_product_id: selectedChoice.linked_product_id,
-            created: timestamp,
-          };
+          const snapshot = buildCustomizationSnapshot({ detailId: detailResult.insertId, item, selection: selectedChoice, timestamp });
           const snapshotResult = await repository.insertSnapshot({ snapshot, connection });
           insertedSnapshots.push({ id: snapshotResult.insertId, ...snapshot });
         }
@@ -851,7 +921,7 @@ const buildOrderEditingModule = ({
     });
   };
 
-  return { amendOrder, getEditableOrder };
+  return { amendOrder, getEditableOrder, quoteDeliveryAddress };
 };
 
 const orderEditingModule = buildOrderEditingModule();
@@ -861,6 +931,7 @@ module.exports = {
   buildOrderEditingModule,
   amendOrder: orderEditingModule.amendOrder,
   getEditableOrder: orderEditingModule.getEditableOrder,
+  quoteDeliveryAddress: orderEditingModule.quoteDeliveryAddress,
   isOrderEditable,
   activeReservationRequirements,
   normalizeEditItems,

@@ -2,11 +2,20 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 
 const shopId = 42;
-const shop = { kitchen_printer_mode: "smartprint", kitchen_printer_ip: "192.168.1.20" };
+const destinationsForStaff = [{ name: "Cuisine", ip: "192.168.1.20" }];
+const shop = {
+  kitchen_printer_mode: "smartprint",
+  kitchen_printer_ip: "192.168.1.20",
+  kitchen_printer_destinations: JSON.stringify(destinationsForStaff),
+};
 const writes = [];
 const mock = (path, exports) => { require.cache[require.resolve(path)] = { exports }; };
 mock("../src/config/db", {
   query(sql, values, callback) {
+    if (sql.startsWith("SELECT users.id")) return callback(null, [
+      { id: 11, access: 1, status: 1 },
+      { id: 12, access: 1, status: 1 },
+    ]);
     if (sql.startsWith("SELECT")) return callback(null, [shop]);
     assert.equal((sql.match(/\?/g) || []).length, values.length);
     writes.push({ sql, values });
@@ -48,6 +57,39 @@ test("saves the validated kitchen destination on the authenticated shop", async 
   assert.doesNotMatch(writes.at(-1).sql, /kitchen_printer_mode/);
 });
 
+test("saves separate named SmartPrint agents and rejects repeated addresses in one group", async () => {
+  const destinations = [{ name: "Comptoir", ip: "192.168.1.20" }, { name: "Arrière-caisse", ip: "192.168.1.21" }];
+  const saved = response();
+  await updateShopInfo({ shopid: shopId, body: { cash_printer_destinations: destinations } }, saved);
+  assert.equal(saved.statusCode, 200);
+  assert.match(writes.at(-1).sql, /cash_printer_destinations = \?/);
+  assert.deepEqual(writes.at(-1).values.slice(-2), [JSON.stringify(destinations), shopId]);
+
+  const duplicate = response();
+  const previous = writes.length;
+  await updateShopInfo({ shopid: shopId, body: { cash_printer_destinations: [destinations[0], destinations[0]] } }, duplicate);
+  assert.equal(duplicate.statusCode, 400);
+  assert.equal(writes.length, previous);
+});
+
+test("saves cash assignments and rejects assigning the same user to a second cash printer", async () => {
+  const destinations = [
+    { name: "Comptoir", ip: "192.168.1.20", userIds: [11] },
+    { name: "Arrière-caisse", ip: "192.168.1.21", userIds: [12] },
+  ];
+  const update = async (value) => {
+    const res = response();
+    await updateShopInfo({ shopid: shopId, body: { cash_printer_destinations: value } }, res);
+    return res.statusCode;
+  };
+  assert.equal(await update(destinations), 200);
+  assert.deepEqual(writes.at(-1).values.slice(-2), [JSON.stringify(destinations), shopId]);
+  const previous = writes.length;
+  assert.equal(await update([destinations[0], { ...destinations[1], userIds: [11] }]), 400);
+  assert.equal(await update([{ ...destinations[0], userIds: [99] }]), 400);
+  assert.equal(writes.length, previous);
+});
+
 test("rejects localhost, public or malformed IPs and unknown modes", async () => {
   const writeCount = writes.length;
   for (const ip of ["", "127.0.0.1", "8.8.8.8", "192.168.1.02", "192.168.1.5:8989", "10.0.0.256"]) {
@@ -75,6 +117,8 @@ test("only matching staff and service point sessions receive the shared IP", asy
     assert.equal(res.statusCode, 200);
     assert.equal(res.payload.data.kitchen_printer_ip,
       session.shopid === shopId ? shop.kitchen_printer_ip : undefined);
+    assert.deepEqual(res.payload.data.kitchen_printer_destinations,
+      session.shopid === shopId ? destinationsForStaff : undefined);
   }
 });
 

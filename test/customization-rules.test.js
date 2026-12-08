@@ -2,6 +2,51 @@ const assert = require("assert");
 const { validateConfiguredItem } = require("../src/helpers/customizationRules");
 
 const product = { id: 10, price: 8 };
+
+const linkedChoice = (id, price, productId, children) => ({
+  product_step_choice_id: id,
+  available: true,
+  extra_price: price,
+  choice_name: `Choice ${id}`,
+  choice_type: productId ? "linked_product" : "simple",
+  linked_product_id: productId,
+  ...(children && { linked_product_customization_steps: children }),
+});
+const nestedStep = (id, choices, repeat = false) => ({
+  product_step_id: id,
+  minimum_choices: repeat ? 2 : 1,
+  maximum_choices: repeat ? 2 : 1,
+  allow_repeated_choices: repeat,
+  available: true,
+  choices,
+});
+const nestedSteps = [nestedStep(201, [linkedChoice(301, 1, 11, [nestedStep(202, [
+  linkedChoice(302, 2, 12, [nestedStep(203, [linkedChoice(304, 3)])]),
+  linkedChoice(303, 4),
+])])], true)];
+const nestedConfiguration = [{
+  choice_id: 301,
+  selected_product_step_choice_ids: [303],
+}, {
+  choice_id: 301,
+  selected_product_step_choice_ids: [302],
+  linked_choice_configurations: [{ choice_id: 302, selected_product_step_choice_ids: [304] }],
+}];
+const nestedItem = validateConfiguredItem({
+  product, steps: nestedSteps, selectedChoiceIds: [301, 301], linkedChoiceConfigurations: nestedConfiguration,
+});
+assert.strictEqual(nestedItem.unitPrice, 19, "Each linked occurrence contributes its own supplements");
+assert.deepStrictEqual(nestedItem.selectedChoices.map((choice) => [choice.product_step_choice_id, choice.selection_path]), [
+  [301, [0]], [302, [0, 0]], [304, [0, 0, 0]], [301, [1]], [303, [1, 0]],
+]);
+assert.throws(
+  () => validateConfiguredItem({ product, steps: nestedSteps, selectedChoiceIds: [301, 301], linkedChoiceConfigurations: nestedConfiguration.slice(0, 1) }),
+  (error) => error.code === "CUSTOMIZATION_MIN_NOT_MET" && error.product_step_id === 202,
+);
+assert.throws(
+  () => validateConfiguredItem({ product, steps: nestedSteps, selectedChoiceIds: [301, 301], linkedChoiceConfigurations: [...nestedConfiguration, nestedConfiguration[0]] }),
+  (error) => error.code === "CUSTOMIZATION_CHOICE_NOT_ALLOWED" && error.product_step_choice_id === 301,
+);
 const steps = [{
   product_step_id: 20,
   name: "Boisson",
@@ -63,6 +108,26 @@ assert.throws(
 assert.throws(
   () => validateConfiguredItem({ product, steps, selectedChoiceIds: [30, 30] }),
   (error) => error.code === "CUSTOMIZATION_CHOICE_NOT_ALLOWED" && error.product_step_choice_id === 30,
+);
+const repeatableSteps = [{
+  ...steps[0],
+  minimum_choices: 3,
+  maximum_choices: 3,
+  allow_repeated_choices: true,
+  choices: [steps[0].choices[0], { ...steps[0].choices[1], available: true, extra_price: 1 }],
+}];
+const repeatedConfiguration = validateConfiguredItem({
+  product, steps: repeatableSteps, selectedChoiceIds: [30, 31, 30],
+});
+assert.strictEqual(repeatedConfiguration.unitPrice, 10);
+assert.deepStrictEqual(repeatedConfiguration.selectedChoices.map((choice) => choice.product_step_choice_id), [30, 31, 30]);
+assert.throws(
+  () => validateConfiguredItem({ product, steps: repeatableSteps, selectedChoiceIds: [30, 30] }),
+  (error) => error.code === "CUSTOMIZATION_MIN_NOT_MET" && error.selected_choices === 2,
+);
+assert.throws(
+  () => validateConfiguredItem({ product, steps: repeatableSteps, selectedChoiceIds: [30, 30, 30, 31] }),
+  (error) => error.code === "CUSTOMIZATION_MAX_EXCEEDED" && error.selected_choices === 4,
 );
 assert.throws(
   () => validateConfiguredItem({ product, steps, selectedChoiceIds: [99] }),

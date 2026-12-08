@@ -80,6 +80,13 @@ const buildCustomizationController = ({
       );
     }
     if (typeof data.name === "string") data.name = data.name.trim();
+    if (Object.prototype.hasOwnProperty.call(data, "allow_repeated_choices")
+      && typeof data.allow_repeated_choices !== "boolean") {
+      throw validationError(
+        "CUSTOMIZATION_STEP_REPEAT_SETTING_INVALID",
+        "L’autorisation de répéter un choix doit être un booléen.",
+      );
+    }
     return data;
   };
 
@@ -126,6 +133,30 @@ const buildCustomizationController = ({
     try {
       const steps = await catalog.listCustomizationSteps(req.shopid);
       return custom(res, 200, "Étapes de personnalisation récupérées.", null, steps);
+    } catch (error) {
+      return sendError(res, error);
+    }
+  };
+
+  const updateDefaultCustomizationOrder = async (req, res) => {
+    try {
+      const result = await catalog.updateDefaultCustomizationOrder({
+        shopId: req.shopid,
+        stepIds: req.body?.step_ids,
+      });
+      return custom(res, 200, "Ordre par défaut enregistré.", null, result);
+    } catch (error) {
+      return sendError(res, error);
+    }
+  };
+
+  const applyDefaultCustomizationOrder = async (req, res) => {
+    try {
+      const result = await catalog.applyDefaultCustomizationOrder({
+        shopId: req.shopid,
+        productIds: req.body?.product_ids,
+      });
+      return custom(res, 200, "Ordre par défaut appliqué.", null, result);
     } catch (error) {
       return sendError(res, error);
     }
@@ -317,6 +348,7 @@ const buildCustomizationController = ({
   };
 
   return {
+    applyDefaultCustomizationOrder,
     attachCustomizationStepToProducts,
     createCustomizationChoice,
     createCustomizationStep,
@@ -329,6 +361,7 @@ const buildCustomizationController = ({
     removeCustomizationStepFromProducts,
     updateCustomizationChoice,
     updateCustomizationStep,
+    updateDefaultCustomizationOrder,
   };
 };
 

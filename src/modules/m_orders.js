@@ -9,6 +9,7 @@ const {
 } = require("../helpers/cashRegisterPayment");
 const { calculateDiscount } = require("../helpers/discount");
 const { parseMoney } = require("../helpers/money");
+const { orderedCustomizationSnapshots, selectionLineageFields } = require("../helpers/customizationSnapshots");
 const { withTransaction } = require("../helpers/withTransaction");
 const { buildStripeTerminalModule } = require("./m_stripeTerminal");
 const DomainError = require("../helpers/domainError");
@@ -393,6 +394,7 @@ const mapSnapshotCustomization = (row) => ({
   choice_position: row.choice_position,
   price: parseMoney(row.unit_extra_price),
   product_choice_id: null,
+  ...selectionLineageFields(row),
 });
 
 const mapLegacyCustomization = (row) => ({
@@ -424,8 +426,7 @@ const buildOrderArchiveModule = ({
     return rows.map((row) => {
       const result = { ...row };
       if (snapshotsByDetail.has(row.orderDetailsId)) {
-        result.customizationList = snapshotsByDetail
-          .get(row.orderDetailsId)
+        result.customizationList = orderedCustomizationSnapshots(snapshotsByDetail.get(row.orderDetailsId))
           .map(mapSnapshotCustomization);
       } else if (legacyByDetail.has(row.orderDetailsId)) {
         result.customizationList = legacyByDetail
@@ -443,8 +444,7 @@ const buildOrderArchiveModule = ({
     return rows.map((row) => {
       const result = { ...row };
       if (snapshotsByDetail.has(row.archiveDetailsId)) {
-        result.customizationList = snapshotsByDetail
-          .get(row.archiveDetailsId)
+        result.customizationList = orderedCustomizationSnapshots(snapshotsByDetail.get(row.archiveDetailsId))
           .map(mapSnapshotCustomization);
       }
       return result;
@@ -640,7 +640,8 @@ const buildOrderArchiveModule = ({
         connection,
       });
       archivedDetails.push({ id: archiveDetailResult.insertId, ...archiveDetail });
-      for (const snapshot of snapshotsByDetail.get(detail.id) || []) {
+      for (const snapshot of orderedCustomizationSnapshots(snapshotsByDetail.get(detail.id) || [])) {
+        const { selection_path: path } = selectionLineageFields(snapshot);
         await repository.insertArchiveSnapshot({
           snapshot: {
             archivesdetail_id: archiveDetailResult.insertId,
@@ -654,6 +655,7 @@ const buildOrderArchiveModule = ({
             choice_position: snapshot.choice_position,
             unit_extra_price: snapshot.unit_extra_price,
             linked_product_id: snapshot.linked_product_id,
+            ...(path && { selection_path: JSON.stringify(path) }),
             created: snapshot.created,
           },
           connection,

@@ -4,6 +4,8 @@ const {
   mCreateAndInitializeShop,
 } = require("../modules/m_shop");
 const { findSystemPoint } = require("../modules/m_servicePoints");
+const { mGetAllUser } = require("../modules/m_users");
+const { ACCESS } = require("../helpers/staffPermissions");
 
 const { custom, success, failed } = require("../helpers/response");
 const response = require("../helpers/response");
@@ -60,6 +62,38 @@ const parseStoredJson = (value, fallback) => {
     return fallback;
   }
 };
+
+const isLocalPrinterIp = (ip) => isIPv4(ip) && /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);
+const printerDestinationFields = ["cash_printer_destinations", "kitchen_printer_destinations"];
+
+function normalizePrinterDestinations(value, cash) {
+  if (!Array.isArray(value)) return null;
+  const destinations = [];
+  const addresses = new Set();
+  const assignedUsers = new Set();
+  for (const agent of value) {
+    const ip = typeof agent?.ip === "string" ? agent.ip.trim() : "";
+    const name = typeof agent?.name === "string" ? agent.name.trim() : "";
+    if (!name || name.length > 80 || addresses.has(ip) ||
+        (!isLocalPrinterIp(ip) && !(cash && ip === "127.0.0.1"))) return null;
+    const destination = { name, ip };
+    if (cash && agent.userIds !== undefined) {
+      if (!Array.isArray(agent.userIds)) return null;
+      const userIds = [];
+      for (const value of agent.userIds) {
+        if (!["number", "string"].includes(typeof value) || !/^[1-9]\d*$/.test(String(value))) return null;
+        const id = Number(value);
+        if (!Number.isSafeInteger(id) || assignedUsers.has(id)) return null;
+        assignedUsers.add(id);
+        userIds.push(id);
+      }
+      destination.userIds = userIds;
+    }
+    destinations.push(destination);
+    addresses.add(ip);
+  }
+  return destinations;
+}
 
 exports.getCreateShopBackoffice = (req, res) => {
   res.sendFile(path.join(__dirname, "../../public/backoffice/shop-init.html"));
@@ -197,6 +231,8 @@ exports.getShopInfoClickAndCollect = async (req, res) => {
         ? {
           kitchen_printer_mode: response?.[0]?.kitchen_printer_mode,
           kitchen_printer_ip: response?.[0]?.kitchen_printer_ip,
+          cash_printer_destinations: parseStoredJson(response?.[0]?.cash_printer_destinations, []),
+          kitchen_printer_destinations: parseStoredJson(response?.[0]?.kitchen_printer_destinations, []),
         }
         : {}),
       auto_print_order_tickets: response?.[0]?.auto_print_order_tickets,
@@ -246,7 +282,25 @@ exports.updateShopInfo = async (req, res) => {
       kitchen_printer_mode: requestedMode,
       kitchen_printer_ip: requestedIp,
     } = req.body;
-    const kitchenPrinterSettings = {};
+    const printerSettings = {};
+    for (const field of printerDestinationFields) {
+      if (req.body[field] === undefined) continue;
+      const destinations = normalizePrinterDestinations(req.body[field], field === "cash_printer_destinations");
+      if (!destinations) {
+        return custom(res, 400, "Renseignez un nom et une adresse IPv4 locale par agent. Un utilisateur peut être affecté à une seule caisse.");
+      }
+      printerSettings[field] = destinations;
+    }
+    const assignedUsers = printerSettings.cash_printer_destinations?.flatMap(agent => agent.userIds || []) || [];
+    if (assignedUsers.length) {
+      const shopUsers = await mGetAllUser(req.shopid);
+      const staffIds = new Set(shopUsers.filter(user => Number(user.status) === 1 &&
+        [ACCESS.ADMIN, ACCESS.CASHIER, ACCESS.SERVER, ACCESS.KITCHEN].includes(Number(user.access)))
+        .map(user => Number(user.id)));
+      if (assignedUsers.some(id => !staffIds.has(id))) {
+        return custom(res, 400, "Les utilisateurs affectés doivent être actifs dans cet établissement.");
+      }
+    }
     if (requestedMode !== undefined || requestedIp !== undefined) {
       const mode = requestedMode === undefined
         ? shopInfo.kitchen_printer_mode || "default"
@@ -256,12 +310,11 @@ exports.updateShopInfo = async (req, res) => {
       }
       const address = requestedIp === undefined ? shopInfo.kitchen_printer_ip : requestedIp;
       const ip = typeof address === "string" ? address.trim() : "";
-      const isLocalIp = isIPv4(ip) && /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);
-      if (mode === "smartprint" && !isLocalIp) {
+      if (mode === "smartprint" && !isLocalPrinterIp(ip)) {
         return custom(res, 400, "Renseignez l’adresse IP locale du PC qui héberge SmartPrint.");
       }
-      kitchenPrinterSettings.kitchen_printer_mode = mode;
-      kitchenPrinterSettings.kitchen_printer_ip = mode === "smartprint" ? ip : null;
+      printerSettings.kitchen_printer_mode = mode;
+      printerSettings.kitchen_printer_ip = mode === "smartprint" ? ip : null;
     }
     console.log("shopInof", shopInfo);
     console.log("Filename", req.file);
@@ -341,7 +394,7 @@ exports.updateShopInfo = async (req, res) => {
       kitchen_closed: prefer(req.body.kitchen_closed, shopInfo.kitchen_closed || 0),
       shop_printer_ip: prefer(req.body.shop_printer_ip, shopInfo.shop_printer_ip),
       smart_print_app: prefer(req.body.smart_print_app, shopInfo.smart_print_app),
-      ...kitchenPrinterSettings,
+      ...printerSettings,
       auto_print_order_tickets: prefer(
         req.body.auto_print_order_tickets,
         shopInfo.auto_print_order_tickets || 0,

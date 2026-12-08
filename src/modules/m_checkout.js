@@ -5,6 +5,8 @@ const { parseMoney } = require("../helpers/money");
 const { custom } = require("../helpers/response");
 const { withTransaction } = require("../helpers/withTransaction");
 const { validateConfiguredItem } = require("../helpers/customizationRules");
+const { normalizeLinkedChoiceConfigurations } = require("../helpers/linkedChoiceConfigurations");
+const { buildCustomizationSnapshot } = require("../helpers/customizationSnapshots");
 const { buildStockRequirements } = require("../helpers/stockRequirements");
 const { isStockTrackedProduct } = require("../helpers/stockInventory");
 const { adjustProductStock } = require("../helpers/productStockMutation");
@@ -51,14 +53,19 @@ const stableValue = (value) => {
 };
 
 const canonicalPayload = (input) => {
-  const items = (input.items || []).map((item) => ({
-    product_id: Number(item.productId),
-    quantity: Number(item.quantity),
-    selected_choice_ids: (item.selectedChoiceIds || []).map(Number).sort((a, b) => a - b),
-  })).sort((left, right) => (
+  const items = (input.items || []).map((item) => {
+    const linked = normalizeLinkedChoiceConfigurations(item.linkedChoiceConfigurations);
+    return {
+      product_id: Number(item.productId),
+      quantity: Number(item.quantity),
+      selected_choice_ids: (item.selectedChoiceIds || []).map(Number).sort((a, b) => a - b),
+      ...(linked.length && { linked_choice_configurations: linked }),
+    };
+  }).sort((left, right) => (
     left.product_id - right.product_id
     || left.quantity - right.quantity
     || JSON.stringify(left.selected_choice_ids).localeCompare(JSON.stringify(right.selected_choice_ids))
+    || JSON.stringify(left.linked_choice_configurations || []).localeCompare(JSON.stringify(right.linked_choice_configurations || []))
   ));
   const customer = input.customer || {};
   return stableValue({
@@ -228,6 +235,7 @@ const normalizeCheckoutRequestBody = (body = {}, { paymentModeOverride } = {}) =
       selectedChoiceIds: publicChoiceIds !== undefined
         ? publicChoiceIds
         : compatibilityChoiceIds,
+      ...(item?.linked_choice_configurations !== undefined && { linkedChoiceConfigurations: item.linked_choice_configurations }),
     };
   }) : body.items;
 
@@ -302,10 +310,13 @@ const validateCheckoutInput = (input = {}, { preview = false } = {}) => {
     if (!Array.isArray(choiceIds) || choiceIds.some((choiceId) => !isPositiveId(choiceId))) {
       throw invalidRequest(`items.${itemIndex}.selected_choice_ids`);
     }
+    const linked = normalizeLinkedChoiceConfigurations(item.linkedChoiceConfigurations,
+      () => invalidRequest(`items.${itemIndex}.linked_choice_configurations`));
     return {
       productId: Number(item.productId),
       quantity: Number(item.quantity),
       selectedChoiceIds: choiceIds.map(Number),
+      ...(linked.length && { linkedChoiceConfigurations: linked }),
     };
   });
 
@@ -1233,27 +1244,8 @@ const buildCheckoutModule = ({
           connection,
         });
         for (const selectedChoice of item.selectedChoices) {
-          const step = item.steps.find(
-            (candidate) => candidate.product_step_id === selectedChoice.step_id,
-          );
-          const choice = step && step.choices.find(
-            (candidate) => candidate.product_step_choice_id
-              === selectedChoice.product_step_choice_id,
-          );
           await repository.insertSnapshot({
-            snapshot: {
-              orderdetail_id: detailResult.insertId,
-              product_customization_step_id: selectedChoice.step_id,
-              product_customization_step_choice_id: selectedChoice.product_step_choice_id,
-              step_name: selectedChoice.step_name,
-              step_position: step ? step.position : 0,
-              choice_type: selectedChoice.choice_type,
-              choice_name: selectedChoice.choice_name,
-              choice_position: choice ? choice.position : 0,
-              unit_extra_price: selectedChoice.extra_price,
-              linked_product_id: selectedChoice.linked_product_id,
-              created: timestamp,
-            },
+            snapshot: buildCustomizationSnapshot({ detailId: detailResult.insertId, item, selection: selectedChoice, timestamp }),
             connection,
           });
         }

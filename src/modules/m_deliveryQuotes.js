@@ -1,4 +1,7 @@
 const DomainError = require("../helpers/domainError");
+const { MAX_DELIVERY_CHOICE_IDS } = require("../helpers/customizationRules");
+const { normalizeLinkedChoiceConfigurations } = require("../helpers/linkedChoiceConfigurations");
+const { deliveryQuoteItemsHash } = require("../helpers/deliveryQuoteItems");
 const { assertCents, toCents, calculateDeliveryDiscount, buildDeliveryFinancials } = require("../helpers/deliveryMoney");
 const { distanceMeters, priceDelivery, validateDeliverySettings } = require("../helpers/deliveryPricing");
 const { buildDeliveryTokenCodec, signAddressResolution, validateAddressResolution, validTokenTime } = require("../helpers/deliveryAddress");
@@ -10,8 +13,14 @@ const normalizeQuoteItems = items => {
   if (!Array.isArray(items) || !items.length || items.length > 100) throw invalidRequest();
   return items.map(item => {
     if (!item || !positiveId(item.productId) || !Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > 10000
-      || !Array.isArray(item.selectedChoiceIds) || item.selectedChoiceIds.length > 100 || !item.selectedChoiceIds.every(positiveId)) throw invalidRequest();
-    return { productId: Number(item.productId), quantity: item.quantity, selectedChoiceIds: item.selectedChoiceIds.map(Number).sort((a, b) => a - b) };
+      || !Array.isArray(item.selectedChoiceIds) || item.selectedChoiceIds.length > MAX_DELIVERY_CHOICE_IDS
+      || !item.selectedChoiceIds.every(positiveId)) throw invalidRequest();
+    const linked = normalizeLinkedChoiceConfigurations(item.linkedChoiceConfigurations, invalidRequest);
+    return {
+      productId: Number(item.productId), quantity: item.quantity,
+      selectedChoiceIds: item.selectedChoiceIds.map(Number).sort((a, b) => a - b),
+      ...(linked.length && { linkedChoiceConfigurations: linked }),
+    };
   });
 };
 const normalizeQuoteDiscount = (discount) => {
@@ -110,7 +119,7 @@ const buildDeliveryQuotes = ({
         feeOptionsCents: [...new Set(settings.bands.map(value => value.feeCents))].sort((a, b) => a - b),
       };
     },
-    async createQuote({ shopId, items, discount, addressResolutionToken, deliveryFeeOverrideCents, connection }) {
+    async createQuote({ shopId, items, discount, addressResolutionToken, deliveryFeeOverrideCents, connection, stockCredit, storedFlatLinkedLines }) {
       if (!positiveId(shopId)) throw invalidRequest();
       const normalizedItems = normalizeQuoteItems(items);
       // Internal callers supply only an already-authorized discount intent; HTTP enforces actor privileges.
@@ -120,7 +129,8 @@ const buildDeliveryQuotes = ({
       if (!settings.enabled) throw new DomainError(422, "DELIVERY_DISABLED", "Delivery is disabled");
       const now = clock();
       const addressSnapshot = validateAddressResolution(addressResolutionToken, now, { tokenCodec, shopId });
-      const itemQuote = await quoteOrderItems({ shopId, items: normalizedItems, isTakeaway: true, connection });
+      const itemQuote = await quoteOrderItems({ shopId, items: normalizedItems, isTakeaway: true, connection,
+        ...(stockCredit && { stockCredit }), ...(storedFlatLinkedLines && { storedFlatLinkedLines }) });
       const itemsTotalCents = toCents(itemQuote.total);
       const { itemsDiscountCents } = calculateDeliveryDiscount({ itemsTotalCents, ...intent });
       const origin = await getOrigin(shopId, settings.origin);
@@ -135,7 +145,7 @@ const buildDeliveryQuotes = ({
       const expiresAt = new Date(new Date(now).getTime() + 300000).toISOString();
       const quote = { shopId, settingsRevision: settings.revision, addressSnapshot, distanceMeters: distance, ...financials, expiresAt,
         ...(deliveryFeeOverrideCents !== undefined && { suggestedFeeCents: suggestedFee }) };
-      const quoteToken = tokenCodec.sign({ kind: "quote", ...quote, items: normalizedItems, discount: intent,
+      const quoteToken = tokenCodec.sign({ kind: "quote", ...quote, itemsHash: deliveryQuoteItemsHash(normalizedItems), discount: intent,
         ...(deliveryFeeOverrideCents !== undefined && { deliveryFeeOverrideCents }), issuedAt: new Date(now).toISOString() });
       return { ...quote, quoteToken };
     },
@@ -146,7 +156,10 @@ const buildDeliveryQuotes = ({
         throw new DomainError(409, "DELIVERY_QUOTE_CHANGED", "Delivery quote must be refreshed");
       }
       if (!payload || payload.kind !== "quote" || !validTokenTime(payload, clock(), 300000)
-        || (shopId !== undefined && String(payload.shopId) !== String(shopId))) throw new DomainError(409, "DELIVERY_QUOTE_CHANGED", "Delivery quote must be refreshed");
+        || (shopId !== undefined && String(payload.shopId) !== String(shopId))
+        || (payload.itemsHash === undefined ? !Array.isArray(payload.items) : !/^[a-f0-9]{64}$/.test(payload.itemsHash))) {
+        throw new DomainError(409, "DELIVERY_QUOTE_CHANGED", "Delivery quote must be refreshed");
+      }
       return payload;
     },
   };

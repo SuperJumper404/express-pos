@@ -15,7 +15,7 @@ test("a copied step gets new choice records and independent images", async () =>
       if (sql.includes("SELECT name, description, active")) {
         return [[{
           name: "Sauces", description: "Maison", active: 1,
-          default_minimum_choices: 1, default_maximum_choices: 2,
+          default_minimum_choices: 1, default_maximum_choices: 2, allow_repeated_choices: 1,
         }]];
       }
       if (sql.includes("SELECT choice_type, name, image")) {
@@ -32,7 +32,8 @@ test("a copied step gets new choice records and independent images", async () =>
     shopId: 7, stepId: 10, connection, copyImage: (image) => image ? "new-bbq.png" : null,
   });
   assert.equal(result.insertId, 100);
-  assert.deepEqual(inserts[0][1], [7, "Sauces (copie)", "Maison", 1, 1, 2]);
+  assert.match(inserts[0][0], /allow_repeated_choices/);
+  assert.deepEqual(inserts[0][1], [7, "Sauces (copie)", "Maison", 1, 1, 2, 1]);
   assert.deepEqual(inserts.slice(1).map(([, params]) => params), [
     [100, "simple", "BBQ", "new-bbq.png", null, "0.70", 2, 0],
     [100, "linked_product", null, null, 23, "1.20", 3, 1],
@@ -50,7 +51,7 @@ test("bulk attachment appends only missing step links and keeps existing product
         return [[{
           step_id: 10, step_active: 1, choice_id: 30, default_position: 4,
           default_extra_price: "2.00", choice_active: 1,
-          default_minimum_choices: 1, default_maximum_choices: 2,
+          default_minimum_choices: 3, default_maximum_choices: 3, allow_repeated_choices: 1,
         }]];
       }
       if (sql.includes("SELECT id, archived FROM products")) {
@@ -69,8 +70,8 @@ test("bulk attachment appends only missing step links and keeps existing product
   });
   assert.deepEqual(result, { added: 2 });
   assert.deepEqual(inserts, [
-    [5, 10, 9, 1, 2],
-    [7, 10, 0, 1, 2],
+    [5, 10, 9, 3, 3],
+    [7, 10, 0, 3, 3],
     [[[400, 30, "2.00", 4, 1], [401, 30, "2.00", 4, 1]]],
   ]);
 });

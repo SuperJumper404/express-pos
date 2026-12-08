@@ -1,8 +1,11 @@
 const assert = require("assert");
 const pool = require("../src/config/dbPool");
 const {
+  createCustomizationStep,
   createCustomizationChoice,
   deleteCustomizationChoicePermanently,
+  getCustomizationStep,
+  listCustomizationSteps,
   replaceProductConfiguration,
   updateCustomizationStep,
 } = require("../src/modules/m_customizations");
@@ -71,6 +74,108 @@ const testStepPriceUpdate = async () => {
 };
 
 const calls = [];
+const testRepeatableStepCatalog = async () => {
+  let stock = 3;
+  let repeatable = true;
+  let blockedProduct = null;
+  const writes = [];
+  const connection = {
+    async query(sql, params) {
+      if (/SELECT step\.id FROM customization_steps step/.test(sql)) return [[{ id: 10 }]];
+      if (/step\.id AS step_id/.test(sql)) {
+        return [[{
+          step_id: 10, step_name: "Viandes", step_active: 1, allow_repeated_choices: repeatable ? 1 : 0,
+          choice_id: 55, choice_active: 1, choice_type: "linked_product", linked_product_id: 12,
+          linked_stock: stock, linked_product_track_stock: 1,
+        }]];
+      }
+      if (/HAVING COUNT\(DISTINCT choice\.id\)/.test(sql)) {
+        assert.deepStrictEqual(params, [10, 7]);
+        assert.match(sql, /product_step\.active = 1/);
+        assert.match(sql, /product_step\.minimum_choices > COUNT\(DISTINCT choice\.id\)|COUNT\(DISTINCT choice\.id\) < product_step\.minimum_choices/);
+        return [blockedProduct ? [blockedProduct] : []];
+      }
+      if (/product_step\.minimum_choices > \?/.test(sql)) {
+        assert.deepStrictEqual(params, [10, 7, 100]);
+        return [blockedProduct ? [blockedProduct] : []];
+      }
+      if (/FROM product_customization_steps product_step/.test(sql)) {
+        return [[{ product_step_id: 20, product_id: 40, product_name: "Taco", step_choice_id: 55 }]];
+      }
+      writes.push({ sql, params });
+      return [{ insertId: 10, affectedRows: 1 }];
+    },
+  };
+  assert.strictEqual((await listCustomizationSteps(7, connection))[0].allow_repeated_choices, true);
+  assert.strictEqual((await getCustomizationStep({ shopId: 7, stepId: 10, connection })).allow_repeated_choices, true);
+  await createCustomizationStep({ shopId: 7, data: { name: "Viandes", allow_repeated_choices: true }, connection });
+  assert.match(writes[0].sql, /allow_repeated_choices/);
+  assert.strictEqual(writes[0].params.at(-1), 1);
+  await createCustomizationStep({ shopId: 7, data: { name: "Sauces" }, connection });
+  assert.strictEqual(writes[1].params.at(-1), 0);
+
+  const raiseMinimum = () => updateCustomizationStep({
+    shopId: 7, stepId: 10, data: { minimum_choices: 3, maximum_choices: 3 }, connection,
+  });
+  await raiseMinimum();
+  await assert.rejects(updateCustomizationStep({
+    shopId: 7, stepId: 10, data: { minimum_choices: 101, maximum_choices: 101 }, connection,
+  }), { code: "CUSTOMIZATION_LIMITS_INVALID" });
+  const disableRepeat = () => updateCustomizationStep({
+    shopId: 7, stepId: 10, data: { allow_repeated_choices: false }, connection,
+  });
+  blockedProduct = { id: 40, name: "Taco" };
+  await assert.rejects(disableRepeat(), {
+    code: "CUSTOMIZATION_PRODUCT_MINIMUM_UNAVAILABLE", product_id: 40,
+  });
+  assert.strictEqual(writes.length, 4);
+  blockedProduct = null;
+  await disableRepeat();
+  assert.match(writes[4].sql, /allow_repeated_choices = \?/);
+  assert.strictEqual(writes[4].params.at(-3), 0);
+  assert.strictEqual(writes.length, 5, "a flag-only update leaves contextual limits intact");
+  stock = 2;
+  await assert.rejects(raiseMinimum(), { code: "CUSTOMIZATION_STEP_MINIMUM_UNAVAILABLE" });
+  repeatable = false;
+  blockedProduct = { id: 40, name: "Taco", minimum_choices: 101 };
+  await assert.rejects(updateCustomizationStep({
+    shopId: 7, stepId: 10, data: { allow_repeated_choices: true }, connection,
+  }), { code: "CUSTOMIZATION_LIMITS_INVALID", product_id: 40 });
+};
+
+const testRepeatableProductLimits = async () => {
+  const writes = [];
+  const save = (stepOverrides) => replaceProductConfiguration({
+    shopId: 7, productId: 40, append: true,
+    steps: [{
+      step_id: 10, minimum_choices: 0, maximum_choices: 1,
+      inherit_minimum_choices: true, inherit_maximum_choices: true,
+      choices: [{ step_choice_id: 55, active: true }],
+      ...stepOverrides,
+    }],
+    connection: {
+      async query(sql, params) {
+        if (/SELECT p\.id/.test(sql)) return [[{ id: 40 }]];
+        if (/SELECT step\.id/.test(sql)) {
+          return [[{ id: 10, default_minimum_choices: 3, default_maximum_choices: 3, allow_repeated_choices: 1 }]];
+        }
+        if (/SELECT[\s\S]*choice\.linked_product_id/.test(sql)) {
+          return [[{ id: 55, step_id: 10, choice_type: "simple", choice_active: 1 }]];
+        }
+        if (/SELECT step_id, position/.test(sql)) return [[]];
+        writes.push(params);
+        return [{ insertId: 20 }];
+      },
+    },
+  });
+  await save();
+  assert.deepStrictEqual(writes[0], [40, 10, 0, 3, 3, 1]);
+  await assert.rejects(save({
+    minimum_choices: 101, maximum_choices: 101,
+    inherit_minimum_choices: false, inherit_maximum_choices: false,
+  }), { code: "CUSTOMIZATION_LIMITS_INVALID" });
+};
+
 const testStepChoiceLimits = async () => {
   const writes = [];
   let blockingProduct = null;
@@ -92,7 +197,7 @@ const testStepChoiceLimits = async () => {
       }
       if (/UPDATE customization_steps/.test(sql)) {
         assert.match(sql, /default_minimum_choices = \?, default_maximum_choices = \?/);
-        assert.deepStrictEqual(params.slice(-4), [1, 2, 10, 7]);
+        assert.deepStrictEqual(params.slice(-5), [0, 1, 2, 10, 7]);
       } else {
         assert.match(sql, /UPDATE product_customization_steps product_step/);
         assert.match(sql, /SET product_step\.minimum_choices = \?, product_step\.maximum_choices = \?/);
@@ -286,6 +391,8 @@ const connection = {
 (async () => {
   await testStepPriceUpdate();
   await testStepChoiceLimits();
+  await testRepeatableStepCatalog();
+  await testRepeatableProductLimits();
   await testStaleProductLimits();
   await testStepChoiceOrder();
   await testAppendProductSteps();

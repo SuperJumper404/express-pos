@@ -13,6 +13,7 @@ const requireAdmin = req => {
 };
 const buildDeliveryController = ({
   quotes = require("../modules/m_deliveryQuotes").buildDeliveryQuotes(),
+  quoteDeliveryAddress = require("../modules/m_orderEditing").quoteDeliveryAddress,
   settings = require("../modules/m_deliverySettings").buildDeliverySettings(),
   dispatch = require("../modules/m_deliveryDispatch").buildDeliveryDispatch(),
   cash = require("../modules/m_courierCash").buildCourierCash(),
@@ -116,6 +117,17 @@ const buildDeliveryController = ({
       }
       return quotes.previewAddress({ shopId: req.shopid, addressResolutionToken: body.address_resolution_token });
     }),
+    createAddressQuote: endpoint(req => {
+      if (req.sessionSubject !== "staff" || !req.id || !req.shopid) throw forbidden();
+      const body = req.body || {};
+      if (Object.keys(body).length !== 1 || typeof body.address_resolution_token !== "string") {
+        throw new DomainError(400, "DELIVERY_REQUEST_INVALID", "An address resolution is required");
+      }
+      return quoteDeliveryAddress({
+        shopId: req.shopid, deliveryId: req.params.id, operatorId: req.id,
+        addressResolutionToken: body.address_resolution_token,
+      });
+    }),
     createQuote: endpoint(req => {
       requireQuoteActor(req);
       const body = req.body || {};
@@ -130,6 +142,7 @@ const buildDeliveryController = ({
       const items = body.items.map(item => ({
         productId: item && item.product_id, quantity: item && item.quantity,
         selectedChoiceIds: item && item.selected_product_step_choice_ids === undefined ? [] : item && item.selected_product_step_choice_ids,
+        ...(item?.linked_choice_configurations !== undefined && { linkedChoiceConfigurations: item.linked_choice_configurations }),
       }));
       return quotes.createQuote({ shopId: req.shopid, items, discount, addressResolutionToken: body.address_resolution_token,
         ...(body.delivery_fee_override_cents !== undefined && { deliveryFeeOverrideCents: body.delivery_fee_override_cents }) });

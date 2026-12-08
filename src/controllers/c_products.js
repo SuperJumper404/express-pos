@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const productModule = require("../modules/m_products");
 const DomainError = require("../helpers/domainError");
+const { validateCustomizationOrderMode } = require("../modules/m_customizations");
 const { createImageCopy } = require("../helpers/catalogDuplication");
 const { envPUBLICIMAGEPATH } = require("../helpers/env");
 const { isMissing, parseMoney } = require("../helpers/money");
@@ -89,6 +90,9 @@ const buildProductController = ({
   const normalizeWriteBody = (requestBody, { creation = false } = {}) => {
     const body = { ...(requestBody || {}) };
     normalizeProductVisibility(body);
+    if (creation && Object.prototype.hasOwnProperty.call(body, "customization_order_mode")) {
+      validateCustomizationOrderMode(body.customization_order_mode);
+    }
     if (Object.prototype.hasOwnProperty.call(body, "product_customization")) {
       body.product_customization = normalizeProductCustomizations(parseArray(
         body.product_customization,
@@ -291,7 +295,8 @@ const buildProductController = ({
         "CUSTOMIZATION_CONFIG_INVALID",
         "La configuration produit doit être un tableau.",
       );
-      if (steps === undefined) {
+      const order = Array.isArray(body) ? undefined : body.order;
+      if (steps === undefined && order === undefined) {
         throw new DomainError(
           422,
           "CUSTOMIZATION_CONFIG_INVALID",
@@ -304,6 +309,7 @@ const buildProductController = ({
         productId: req.params.id,
         steps,
         ...(body.append === true ? { append: true } : {}),
+        ...(order === undefined ? {} : { order }),
       });
       return success(res, "Configuration du produit mise à jour.", null, null);
     } catch (error) {

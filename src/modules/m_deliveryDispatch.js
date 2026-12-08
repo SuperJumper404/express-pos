@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
 const { withTransaction } = require("../helpers/withTransaction");
+const { orderedCustomizationSnapshots, selectionLineageFields } = require("../helpers/customizationSnapshots");
 const { assertNoActiveTerminalPayment } = require("../helpers/terminalOrderPayment");
 const { resolveDeliveryOrder, toDeliveryView } = require("./m_deliveryOrders");
 const { normalizeDeliveryAddress } = require("../services/deliveryAddressViews");
@@ -111,10 +112,12 @@ const repository = {
     if (!rows.length) return [];
     const products = await query(connection, "SELECT id, name FROM products WHERE shopid = ? AND id IN (?)", [order.shopid, rows.map(row => row.productId)]);
     const names = new Map(products.map(product => [product.id, product.name]));
-    const choices = await query(connection, `SELECT ${foreign} AS detailId, step_name, choice_name, unit_extra_price
+    const choices = await query(connection, `SELECT ${foreign} AS detailId, step_name, choice_name, unit_extra_price,
+        selection_path, product_customization_step_choice_id
       FROM ${snapshots} WHERE ${foreign} IN (?) ORDER BY step_position, choice_position, id FOR UPDATE`, [rows.map(row => row.id)]);
     return rows.map(row => ({ name: names.get(row.productId) || null, quantity: row.quantity, unitPrice: row.unitPrice,
-      customizations: choices.filter(choice => choice.detailId === row.id).map(choice => ({ step: choice.step_name, choice: choice.choice_name, unitExtraPrice: choice.unit_extra_price })) }));
+      customizations: orderedCustomizationSnapshots(choices.filter(choice => choice.detailId === row.id))
+        .map(choice => ({ step: choice.step_name, choice: choice.choice_name, unitExtraPrice: choice.unit_extra_price, ...selectionLineageFields(choice) })) }));
   },
   listCouriers: ({ shopId, connection }) => query(connection,
     `SELECT u.id, u.username, u.status, u.courier_available AS available,

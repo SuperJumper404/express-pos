@@ -1,6 +1,7 @@
 const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
 const { copyName } = require("../helpers/catalogDuplication");
+const { minimumConfigurationExtras } = require("../helpers/customizationRules");
 const { withTransaction } = require("../helpers/withTransaction");
 const {
   getProductCustomizationState,
@@ -33,6 +34,7 @@ const projectLegacyCustomizations = (steps) => (steps || []).map((step) => ({
   description: step.description,
   limit_choice: step.maximum_choices,
   mandatory: step.minimum_choices > 0,
+  allow_repeated_choices: step.allow_repeated_choices === true,
   items: (step.choices || [])
     .filter((choice) => choice.active !== false && choice.available !== false)
     .map((choice) => ({
@@ -44,16 +46,7 @@ const projectLegacyCustomizations = (steps) => (steps || []).map((step) => ({
 
 const minimumCommandablePrice = (price, steps, customizationAvailable) => {
   if (!customizationAvailable) return null;
-  const minimumExtras = (steps || []).reduce((total, step) => {
-    if (step.active === false || step.minimum_choices <= 0) return total;
-    const availablePrices = (step.choices || [])
-      .filter((choice) => choice.active !== false && choice.available !== false)
-      .map((choice) => Number(choice.extra_price) || 0)
-      .sort((left, right) => left - right);
-    return total + availablePrices
-      .slice(0, step.minimum_choices)
-      .reduce((stepTotal, extraPrice) => stepTotal + extraPrice, 0);
-  }, 0);
+  const minimumExtras = minimumConfigurationExtras(steps || []);
   return Number((Number(price) + minimumExtras).toFixed(2));
 };
 
@@ -300,6 +293,7 @@ const buildProductModule = ({
     const [source] = await queryRows(connection, `
       SELECT p.name, p.description, p.categoryid, p.price, p.image, p.track_stock,
         p.stock_zero_behavior, p.vat_rate, p.vat_rate_dine_in, p.vat_rate_takeaway,
+        p.customization_order_mode,
         si.unit AS stock_unit, COALESCE(si.minimum_stock, 1) AS minimum_stock,
         COALESCE(si.target_stock, p.stock) AS target_stock
       FROM products p LEFT JOIN stock_items si ON si.id = p.stock_item_id
@@ -349,6 +343,7 @@ const buildProductModule = ({
 
   const mUpdateProduct = (data, id) => runInTransaction(async (transactionConnection) => {
     const productData = { ...data };
+    delete productData.customization_order_mode;
     delete productData.customization_config;
     delete productData.product_customization;
     delete productData.stock_unit;

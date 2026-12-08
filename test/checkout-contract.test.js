@@ -120,6 +120,7 @@ assert.deepStrictEqual(projectLegacyCustomizations([{
   description: "Choisissez",
   limit_choice: 1,
   mandatory: true,
+  allow_repeated_choices: false,
   items: [{ id: 30, name: "Cola", price: 0.5 }],
 }]);
 assert.strictEqual(typeof buildProductModule, "function");
@@ -218,6 +219,7 @@ const runProductReadContracts = async () => {
     description: "Choisissez",
     limit_choice: 2,
     mandatory: true,
+    allow_repeated_choices: false,
     items: [{ id: 30, name: "Cola", price: 1 }],
   }]);
   assert.strictEqual(products[0].customization_available, true);
@@ -260,6 +262,41 @@ const runProductReadContracts = async () => {
   assert.deepStrictEqual(detail[0].customization_steps, []);
   assert.deepStrictEqual(detail[0].product_customization, []);
   assert.strictEqual(detail[0].minimum_commandable_price, 10);
+};
+
+const runRepeatableProductReadContract = async () => {
+  const rows = [
+    { product_step_choice_id: 30, choice_type: "linked_product", linked_product_id: 100, linked_stock: 2, extra_price: "0.50" },
+    { product_step_choice_id: 31, choice_type: "linked_product", linked_product_id: 100, linked_stock: 2, extra_price: "0.75" },
+    { product_step_choice_id: 32, choice_type: "simple", extra_price: "2.00" },
+  ].map((choice) => ({
+    product_id: 1, product_step_id: 10, step_id: 20, step_position: 1,
+    minimum_choices: 3, maximum_choices: 3, allow_repeated_choices: 1,
+    ...choice,
+  }));
+  const productModule = buildProductModule({
+    connection: { query: async () => [[{ id: 1, price: "10.00" }]] },
+    getResolvedProductConfigurations: async () => groupResolvedConfigurationRows(rows),
+  });
+  let [product] = await productModule.mAllProduct(7);
+  assert.strictEqual(product.customization_available, true);
+  assert.strictEqual(product.customization_steps[0].allow_repeated_choices, true);
+  assert.strictEqual(product.product_customization[0].allow_repeated_choices, true);
+  assert.strictEqual(product.minimum_commandable_price, 13);
+
+  rows.pop();
+  [product] = await productModule.mAllProduct(7);
+  assert.strictEqual(product.customization_available, false);
+  assert.strictEqual(product.minimum_commandable_price, null);
+
+  rows.splice(0, 2, { ...rows[0], choice_type: "simple" });
+  [product] = await productModule.mAllProduct(7);
+  assert.strictEqual(product.customization_available, true);
+  assert.strictEqual(product.minimum_commandable_price, 11.5);
+  rows[0].allow_repeated_choices = 0;
+  [product] = await productModule.mAllProduct(7);
+  assert.strictEqual(product.customization_steps[0].allow_repeated_choices, false);
+  assert.strictEqual(product.customization_available, false);
 };
 
 const runProductWriteContracts = async () => {
@@ -1361,6 +1398,13 @@ const runCustomizationApiContracts = async () => {
   assert.strictEqual(stepCreateCalls, 0);
   assert.strictEqual(res.statusCode, 422);
   assert.strictEqual(res.payload.data.code, "CUSTOMIZATION_STEP_NAME_REQUIRED");
+  res = makeResponse();
+  await handlers.createCustomizationStep({
+    shopid: 7, body: { name: "Viandes", allow_repeated_choices: "false" },
+  }, res);
+  assert.strictEqual(stepCreateCalls, 0);
+  assert.strictEqual(res.statusCode, 422);
+  assert.strictEqual(res.payload.data.code, "CUSTOMIZATION_STEP_REPEAT_SETTING_INVALID");
 
   let choiceCreateCalls = 0;
   const rejectedUploadRemovals = [];
@@ -1639,12 +1683,13 @@ const checkoutInput = (overrides = {}) => ({
   ...overrides,
 });
 
-const checkoutConfiguration = ({ linkedTrackStock = 1, linkedZeroBehavior = "block" } = {}) => new Map([[10, [{
+const checkoutConfiguration = ({ linkedTrackStock = 1, linkedZeroBehavior = "block", allowRepeatedChoices = false } = {}) => new Map([[10, [{
   product_step_id: 20,
   name: "Boisson",
   position: 1,
   minimum_choices: 2,
   maximum_choices: 2,
+  allow_repeated_choices: allowRepeatedChoices,
   active: true,
   available: true,
   choices: [{
@@ -1766,6 +1811,8 @@ const makeCheckoutHarness = ({
   product30TrackStock = 1,
   product10ZeroBehavior = "block",
   product30ZeroBehavior = "block",
+  allowRepeatedChoices = false,
+  resolveConfigurations,
 } = {}) => {
   const initial = {
     products: new Map([[10, product10Stock], [30, product30Stock]]),
@@ -1938,10 +1985,11 @@ const makeCheckoutHarness = ({
   const checkout = buildCheckoutModule({
     repository,
     withTransaction,
-    getResolvedProductConfigurations: async () => checkoutConfiguration({
+    getResolvedProductConfigurations: resolveConfigurations || (async () => checkoutConfiguration({
       linkedTrackStock: product30TrackStock,
       linkedZeroBehavior: product30ZeroBehavior,
-    }),
+      allowRepeatedChoices,
+    })),
     ...(validateConfiguredItem ? { validateConfiguredItem } : {}),
     now: () => new Date("2026-07-24T12:00:00.000Z"),
   });
@@ -2374,6 +2422,66 @@ const runTransactionalCheckoutContracts = async () => {
   );
 };
 
+const runRepeatedChoiceCheckoutContract = async () => {
+  const items = [{ productId: 10, quantity: 2, selectedChoiceIds: [102, 102] }];
+  const harness = makeCheckoutHarness({ allowRepeatedChoices: true });
+  const result = await harness.checkout.createCheckout({ ...harness.input, items, expectedTotal: 24 });
+  assert.strictEqual(result.total, 24);
+  assert.deepStrictEqual(harness.getState().snapshots.map((row) => row.product_customization_step_choice_id), [102, 102]);
+  assert.strictEqual(harness.getState().products.get(30), 1);
+  assert.strictEqual(harness.getState().reservations.find((row) => row.product_id === 30).quantity, 4);
+
+  const lowStock = makeCheckoutHarness({ allowRepeatedChoices: true, product30Stock: 3 });
+  await assert.rejects(
+    lowStock.checkout.createCheckout({ ...lowStock.input, items, expectedTotal: 24 }),
+    { code: "INSUFFICIENT_STOCK", shortages: [{ product_id: 30, requested: 4, available: 3 }] },
+  );
+  assert.strictEqual(lowStock.getState().snapshots.length, 0);
+
+  const distinctChoices = makeCheckoutHarness();
+  await assert.rejects(
+    distinctChoices.checkout.createCheckout({ ...distinctChoices.input, items, expectedTotal: 24 }),
+    { code: "CUSTOMIZATION_CHOICE_NOT_ALLOWED", product_step_choice_id: 102 },
+  );
+};
+
+const runNestedLinkedCheckoutContract = async () => {
+  const { canonicalPayloadHash, normalizeCheckoutRequestBody } = require("../src/modules/m_checkout");
+  const configuration = [
+    { choice_id: 102, selected_product_step_choice_ids: [106] },
+    { choice_id: 102, selected_product_step_choice_ids: [105] },
+  ];
+  const normalized = normalizeCheckoutRequestBody({ items: [{
+    product_id: 10, quantity: 2, selected_product_step_choice_ids: [102, 102], linked_choice_configurations: configuration,
+  }] });
+  const input = checkoutInput({ items: normalized.items, expectedTotal: 34 });
+  assert.notStrictEqual(canonicalPayloadHash(input), canonicalPayloadHash({ ...input, items: [{ ...input.items[0],
+    linkedChoiceConfigurations: [{ choice_id: 102, selected_product_step_choice_ids: [106] }, configuration[0]],
+  }] }), "A different linked selection changes the checkout token fingerprint");
+  assert.strictEqual(canonicalPayloadHash(input), canonicalPayloadHash({ ...input, items: [{ ...input.items[0],
+    linkedChoiceConfigurations: [...configuration].reverse(),
+  }] }), "Reordering identical parent occurrences keeps the checkout token fingerprint");
+  const steps = checkoutConfiguration({ allowRepeatedChoices: true });
+  steps.get(10)[0].choices[1].linked_product_customization_steps = [{
+    product_step_id: 40, name: "Topping", position: 4, minimum_choices: 1, maximum_choices: 1,
+    choices: [
+      { product_step_choice_id: 105, choice_type: "linked_product", choice_name: "Fruit", position: 3,
+        extra_price: 2, linked_product_id: 50, linked_product_track_stock: 1 },
+      { product_step_choice_id: 106, choice_type: "simple", choice_name: "Sauce", position: 4, extra_price: 3 },
+    ],
+  }];
+  const harness = makeCheckoutHarness({ resolveConfigurations: async () => steps });
+  harness.getState().products.set(50, 5);
+  const result = await harness.checkout.createCheckout(input);
+  assert.strictEqual(result.total, 34);
+  assert.strictEqual(harness.getState().products.get(30), 1);
+  assert.strictEqual(harness.getState().products.get(50), 3);
+  assert.strictEqual(harness.getState().reservations.find((row) => row.product_id === 50).quantity, 2);
+  assert.deepStrictEqual(harness.getState().snapshots.map((row) => [row.product_customization_step_choice_id, JSON.parse(row.selection_path)]), [
+    [102, [0]], [105, [0, 0]], [102, [1]], [106, [1, 0]],
+  ]);
+};
+
 const runReservationContracts = async () => {
   const harness = makeCheckoutHarness({ paymentMode: "stripe" });
   const created = await harness.checkout.createCheckout(harness.input);
@@ -2539,7 +2647,7 @@ const runCheckoutApiSurfaceContracts = async () => {
       items: [{
         product_id: "10",
         quantity: 2,
-        selected_product_step_choice_ids: [102, 101],
+        selected_product_step_choice_ids: [102, 101, 102],
       }],
       expected_total: "23.00",
       client_order_token: "checkout-token-1",
@@ -2551,7 +2659,7 @@ const runCheckoutApiSurfaceContracts = async () => {
     shopId: 7,
     actorId: 9,
     customer: { id: "12", name: "Ada", phone: "0102", remark: "Sans sac" },
-    items: [{ productId: "10", quantity: 2, selectedChoiceIds: [102, 101] }],
+    items: [{ productId: "10", quantity: 2, selectedChoiceIds: [102, 101, 102] }],
     expectedTotal: "23.00",
     isTakeaway: false,
     clientOrderToken: "checkout-token-1",
@@ -2594,8 +2702,8 @@ const runCheckoutApiSurfaceContracts = async () => {
       items: [{
         product_id: 10,
         quantity: 1,
-        selected_product_step_choice_ids: [101, 102],
-        selected_choice_ids: [102, 101],
+        selected_product_step_choice_ids: [101, 102, 101],
+        selected_choice_ids: [102, 101, 101],
       }],
       expected_total: "11.50",
       client_order_token: "checkout-token-3",
@@ -2603,7 +2711,7 @@ const runCheckoutApiSurfaceContracts = async () => {
     },
   }, response);
   assert.strictEqual(response.statusCode, 201, "equivalent aliases are accepted");
-  assert.deepStrictEqual(checkoutCalls[2].items[0].selectedChoiceIds, [101, 102]);
+  assert.deepStrictEqual(checkoutCalls[2].items[0].selectedChoiceIds, [101, 102, 101]);
 
   response = makeResponse();
   await controller({
@@ -2614,8 +2722,8 @@ const runCheckoutApiSurfaceContracts = async () => {
       items: [{
         product_id: 10,
         quantity: 1,
-        selected_product_step_choice_ids: [101],
-        selected_choice_ids: [102],
+        selected_product_step_choice_ids: [101, 101],
+        selected_choice_ids: [101],
       }],
       expected_total: "10.50",
       client_order_token: "checkout-token-4",
@@ -3325,7 +3433,78 @@ const runArchiveSnapshotContracts = async () => {
   assert.ok(harness.events.includes("rollback"));
 };
 
+const runNestedLinkedCatalogContract = async () => {
+  const { getResolvedProductConfigurations } = require("../src/modules/m_customizations");
+  const calls = [];
+  const row = (productId, choiceId, linkedProductId) => ({
+    product_id: productId,
+    product_step_id: 100 + productId,
+    step_id: 100 + productId,
+    step_name: `Step ${productId}`,
+    step_position: 1,
+    minimum_choices: 0,
+    maximum_choices: 1,
+    product_step_active: 1,
+    step_active: 1,
+    product_step_choice_id: choiceId,
+    choice_type: linkedProductId ? "linked_product" : "simple",
+    linked_product_id: linkedProductId,
+    linked_stock: 10,
+    linked_archived: 0,
+    choice_active: 1,
+    product_step_choice_active: 1,
+    choice_position: choiceId,
+  });
+  const rows = [row(1, 21, 2), row(1, 22, 3), row(2, 23, 4), row(3, 24), row(4, 25, 1)];
+  const configurations = await getResolvedProductConfigurations({ shopId: 7, productIds: [1], connection: {
+    query: async (sql, [shopId, ids]) => {
+      assert.strictEqual(shopId, 7);
+      calls.push(ids);
+      return [rows.filter((entry) => ids.includes(entry.product_id))];
+    },
+  } });
+  const steps = configurations.get(1);
+  const [two, three] = steps[0].choices;
+  const [four] = two.linked_product_customization_steps[0].choices;
+  const [cycle] = four.linked_product_customization_steps[0].choices;
+  assert.strictEqual(cycle.available, false);
+  assert.strictEqual(cycle.linked_product_customization_steps, undefined);
+  assert.strictEqual(three.linked_product_customization_steps[0].choices[0].product_step_choice_id, 24);
+  assert.deepStrictEqual(calls, [[1], [2, 3], [4]]);
+
+  const deepRows = Array.from({ length: 10 }, (_, index) => row(index + 1, index + 10, index + 2));
+  const limited = await getResolvedProductConfigurations({ shopId: 7, productIds: [1], connection: {
+    query: async (sql, [shopId, ids]) => [deepRows.filter((entry) => ids.includes(entry.product_id))],
+  } });
+  let step = limited.get(1)[0];
+  for (let depth = 1; depth <= 8; depth += 1) {
+    assert.strictEqual(step.choices[0].available, true);
+    step = step.choices[0].linked_product_customization_steps[0];
+  }
+  assert.strictEqual(step.choices[0].available, false);
+  assert.strictEqual(step.choices[0].linked_product_customization_steps, undefined);
+};
+
+const runNestedArchiveSnapshotContract = async () => {
+  const harness = makeArchiveHarness();
+  const [root, child] = harness.getState().activeSnapshots;
+  root.selection_path = [0];
+  child.selection_path = "[0,0]";
+  child.step_position = 0;
+  await harness.orderModule.mArchiveOrder(42, "Carte", 7);
+  assert.deepStrictEqual(harness.getState().archiveSnapshots.map((snapshot) => JSON.parse(snapshot.selection_path)), [[0], [0, 0]]);
+  const [line] = await harness.orderModule.mDetailArchivedOrder(100);
+  assert.deepStrictEqual(line.customizationList.map((choice) => [choice.name, choice.selection_path]), [
+    ["Cola", [0]], ["Tarte", [0, 0]],
+  ]);
+  assert.deepStrictEqual(line.customizationList.map((choice) => choice.product_customization_step_choice_id), [
+    root.product_customization_step_choice_id, child.product_customization_step_choice_id,
+  ]);
+};
+
 runProductReadContracts()
+  .then(runRepeatableProductReadContract)
+  .then(runNestedLinkedCatalogContract)
   .then(runProductWriteContracts)
   .then(runProductControllerContracts)
   .then(runRepositoryReadContracts)
@@ -3333,11 +3512,14 @@ runProductReadContracts()
   .then(runCustomizationApiContracts)
   .then(runSharedOrderQuoteContract)
   .then(runTransactionalCheckoutContracts)
+  .then(runRepeatedChoiceCheckoutContract)
+  .then(runNestedLinkedCheckoutContract)
   .then(runReservationContracts)
   .then(runCheckoutApiSurfaceContracts)
   .then(runArchiveConnectionPreconditionContract)
   .then(runLockedArchiveOrderBoundaryContracts)
   .then(runArchivePrimitiveContracts)
+  .then(runNestedArchiveSnapshotContract)
   .then(runSharedArchiveLoyaltyContracts)
   .then(runArchiveSnapshotContracts)
   .then(() => console.log("customization and checkout contracts passed"))
