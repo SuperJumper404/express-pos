@@ -12,6 +12,10 @@ const writes = [];
 const mock = (path, exports) => { require.cache[require.resolve(path)] = { exports }; };
 mock("../src/config/db", {
   query(sql, values, callback) {
+    if (sql.startsWith("SELECT users.id")) return callback(null, [
+      { id: 11, access: 1, status: 1 },
+      { id: 12, access: 1, status: 1 },
+    ]);
     if (sql.startsWith("SELECT")) return callback(null, [shop]);
     assert.equal((sql.match(/\?/g) || []).length, values.length);
     writes.push({ sql, values });
@@ -65,6 +69,24 @@ test("saves separate named SmartPrint agents and rejects repeated addresses in o
   const previous = writes.length;
   await updateShopInfo({ shopid: shopId, body: { cash_printer_destinations: [destinations[0], destinations[0]] } }, duplicate);
   assert.equal(duplicate.statusCode, 400);
+  assert.equal(writes.length, previous);
+});
+
+test("saves cash assignments and rejects assigning the same user to a second cash printer", async () => {
+  const destinations = [
+    { name: "Comptoir", ip: "192.168.1.20", userIds: [11] },
+    { name: "Arrière-caisse", ip: "192.168.1.21", userIds: [12] },
+  ];
+  const update = async (value) => {
+    const res = response();
+    await updateShopInfo({ shopid: shopId, body: { cash_printer_destinations: value } }, res);
+    return res.statusCode;
+  };
+  assert.equal(await update(destinations), 200);
+  assert.deepEqual(writes.at(-1).values.slice(-2), [JSON.stringify(destinations), shopId]);
+  const previous = writes.length;
+  assert.equal(await update([destinations[0], { ...destinations[1], userIds: [11] }]), 400);
+  assert.equal(await update([{ ...destinations[0], userIds: [99] }]), 400);
   assert.equal(writes.length, previous);
 });
 
