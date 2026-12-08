@@ -1,5 +1,6 @@
 const { randomUUID } = require("crypto");
 const { toStripeAmount } = require("../helpers/stripePayment");
+const { snapshotStripeMargin } = require("../helpers/stripeSettlement");
 const { standalonePaymentDto } = require("../helpers/standaloneTerminalPayment");
 const { cardWaitExpired, staleTerminalCreation } = require("../helpers/terminalCardWait");
 const {
@@ -296,6 +297,7 @@ const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore, r
     try {
       const params = buildTerminalPaymentIntentParams({
         totalCents: session.amount_cents, applicationFeeAmount: session.application_fee_amount,
+        marginBps: session.stripe_margin_bps,
         connectedAccountId: session.stripe_connected_account_id, terminalPaymentId: session.id, shopId: session.shopid,
       });
       if (session.payment_kind === "standalone") params.metadata.payment_kind = "standalone";
@@ -419,10 +421,12 @@ const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore, r
       } catch (error) { fail("TERMINAL_INVALID_INPUT"); }
       if (store.applyLoyaltyDiscounts) amounts = await store.applyLoyaltyDiscounts({ shopId, orders, allocations: amounts.allocations });
       if (amounts.totalCents < 50) fail("TERMINAL_INVALID_INPUT");
-      const applicationFeeAmount = calculateTerminalApplicationFee(amounts.totalCents, shop.stripe_commission_percent);
+      const marginBps = snapshotStripeMargin(shop.stripe_commission_percent);
+      const applicationFeeAmount = marginBps == null
+        ? calculateTerminalApplicationFee(amounts.totalCents, shop.stripe_commission_percent) : 0;
       const saved = await store.createPaymentSession({
         shopId, readerId: reader.id, cashierUserId, idempotencyKey: `terminal:${shopId}:${randomUUID()}`,
-        connectedAccountId: shop.stripe_account_id, amountCents: amounts.totalCents, applicationFeeAmount, currency: "eur",
+        connectedAccountId: shop.stripe_account_id, amountCents: amounts.totalCents, applicationFeeAmount, marginBps, currency: "eur",
         discountType: input.discountType || "none", discountValue: input.discountValue === undefined ? 0 : input.discountValue,
       });
       if (!saved || saved.affectedRows !== 1 || !Number.isSafeInteger(saved.insertId) || saved.insertId <= 0) fail("TERMINAL_INTERNAL_ERROR");
@@ -474,9 +478,11 @@ const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore, r
         if (await store.findActivePaymentForReader({ shopId, readerId: assigned.id, forUpdate: true })) fail("TERMINAL_READER_BUSY");
         if (!shop || Number(shop.id) !== shopId || !shop.stripe_account_id || Number(shop.stripe_charges_enabled) !== 1) fail("TERMINAL_CONNECT_NOT_READY");
         if (requireActiveStripe) await requireActiveStripe(shopId, store);
+        const marginBps = snapshotStripeMargin(shop.stripe_commission_percent);
         const saved = await store.createStandalonePaymentSession({ shopId, cashierUserId, readerId: assigned.id,
           idempotencyKey, connectedAccountId: shop.stripe_account_id, amountCents: input.amountCents,
-          applicationFeeAmount: calculateTerminalApplicationFee(input.amountCents, shop.stripe_commission_percent) });
+          marginBps, applicationFeeAmount: marginBps == null
+            ? calculateTerminalApplicationFee(input.amountCents, shop.stripe_commission_percent) : 0 });
         if (!saved || saved.affectedRows !== 1 || !Number.isSafeInteger(saved.insertId) || saved.insertId <= 0) fail("TERMINAL_INTERNAL_ERROR");
         return { session: await store.findPaymentSession({ shopId, paymentId: saved.insertId }), reader: assigned };
       }));

@@ -9,6 +9,7 @@ const { calculateApplicationFee } = require("../helpers/stripePayment");
 const { resolveStripePaymentMethod } = require("../helpers/stripePaymentMethod");
 const { resolveDeliveryOrder } = require("../modules/m_deliveryOrders");
 const { getStripe } = require("../config/stripe");
+const { buildSettlementParams, readSettlementTerms, snapshotStripeMargin } = require("../helpers/stripeSettlement");
 
 const PROVIDER = "stripe_delivery_checkout";
 const SOURCE = "delivery_checkout";
@@ -34,24 +35,27 @@ const configuredReturnUrl = () => {
   }
 };
 
-const checkoutParams = ({ shop, order, delivery, amountCents, fee, returnUrl, now }) => ({
-  mode: "payment",
-  locale: "fr",
-  success_url: returnUrl,
-  expires_at: Math.floor(now / 1000) + 1860,
-  adaptive_pricing: { enabled: false },
-  payment_method_types: ["card"],
-  line_items: [{ quantity: 1, price_data: {
-    currency: "eur", unit_amount: amountCents, product_data: { name: "Commande en livraison" },
-  } }],
-  payment_intent_data: {
+const checkoutParams = ({ shop, order, delivery, amountCents, fee, marginBps, returnUrl, now }) => {
+  const paymentParams = {
     application_fee_amount: fee || undefined,
     on_behalf_of: shop.stripe_account_id,
     transfer_data: { destination: shop.stripe_account_id },
     metadata: { source: SOURCE, shop_id: String(shop.id), order_id: String(order.id), delivery_id: delivery.id },
-  },
-  metadata: { source: SOURCE },
-});
+  };
+  return {
+    mode: "payment",
+    locale: "fr",
+    success_url: returnUrl,
+    expires_at: Math.floor(now / 1000) + 1860,
+    adaptive_pricing: { enabled: false },
+    payment_method_types: ["card"],
+    line_items: [{ quantity: 1, price_data: {
+      currency: "eur", unit_amount: amountCents, product_data: { name: "Commande en livraison" },
+    } }],
+    payment_intent_data: marginBps == null ? paymentParams : buildSettlementParams(paymentParams, marginBps / 100),
+    metadata: { source: SOURCE },
+  };
+};
 
 const buildDeliveryCheckoutPayments = ({
   run = withTransaction, resolve = resolveDeliveryOrder, stripe = getStripe, findSession = findWebhookSession,
@@ -82,11 +86,15 @@ const buildDeliveryCheckoutPayments = ({
 
     let fields = { payment_provider: null, payment_status: "unpaid" };
     if (paid) {
+      const settlement = readSettlementTerms(intent);
+      const accountMatches = row.stripe_margin_bps == null
+        ? intent.transfer_data?.destination === row.stripe_account_id
+        : settlement?.accountId === row.stripe_account_id && settlement.rateBps === Number(row.stripe_margin_bps);
       if (intent.amount_received !== row.amount_cents ||
         intent.currency !== "eur" || intent.metadata?.source !== SOURCE ||
         intent.metadata.shop_id !== String(delivery.shopid) || intent.metadata.order_id !== String(order.id) ||
         intent.metadata.delivery_id !== delivery.id ||
-        intent.transfer_data?.destination !== row.stripe_account_id ||
+        !accountMatches ||
         Number(intent.application_fee_amount || 0) !== row.application_fee_cents ||
         toCents(order.subtotal) !== row.amount_cents) throw conflict();
       const charge = intent.latest_charge;
@@ -133,15 +141,17 @@ const buildDeliveryCheckoutPayments = ({
     if (amountCents < 50 || amountCents > 99999999) throw new DomainError(422, "DELIVERY_ONLINE_PAYMENT_AMOUNT", "Le montant ne peut pas être encaissé par QR code.");
     const url = returnUrl();
     if (!url || !shop.stripe_account_id || Number(shop.stripe_charges_enabled) !== 1) throw unavailable();
-    const fee = calculateApplicationFee(amountCents, shop.stripe_commission_percent);
+    const marginBps = snapshotStripeMargin(shop.stripe_commission_percent);
+    const fee = marginBps == null ? calculateApplicationFee(amountCents, shop.stripe_commission_percent) : 0;
     const session = await stripe().checkout.sessions.create(
-      checkoutParams({ shop, order, delivery, amountCents, fee, returnUrl: url, now: clock() }),
+      checkoutParams({ shop, order, delivery, amountCents, fee, marginBps, returnUrl: url, now: clock() }),
       { ...requestOptions, idempotencyKey: `delivery-checkout:${randomUUID()}` },
     );
     if (!session?.id || !session.url || session.status !== "open") throw unavailable();
     await query(connection, "INSERT INTO delivery_checkout_sessions SET ?", [{
       shopid: shop.id, delivery_id: delivery.id, stripe_session_id: session.id,
       amount_cents: amountCents, application_fee_cents: fee, stripe_account_id: shop.stripe_account_id,
+      ...(marginBps != null && { stripe_margin_bps: marginBps }),
     }]);
     const result = await query(connection, "UPDATE orders SET payment_provider=?,payment_status='requires_payment' WHERE shopid=? AND id=? AND payment_status='unpaid'",
       [PROVIDER, shop.id, order.id]);

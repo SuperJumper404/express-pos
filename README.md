@@ -91,6 +91,14 @@ Le fichier racine `.env` sert à l’interpolation par défaut de Compose. L’A
 
 `GOOGLE_PLACES_API_KEY` appartient à l’environnement du backend. Pour Wallet, les fichiers privés `wallet.env` et les montages des serveurs fournissent les secrets et les chemins de signature. Les visuels persistants utilisent `WALLET_ARTWORK_HOST_PATH` avec l’override dédié. Voir les configurations [staging](docs/loyalty-wallet-staging-docker.md) et [production](docs/loyalty-wallet-production-docker.md).
 
+### Règlement Stripe aux frais réels
+
+Le taux de marge par restaurant est `shop.stripe_commission_percent` (5 % par défaut). Le champ `stripe_commission_percent` de `PATCH /baseurl/api/v1/updateShopInfo` permet de choisir ce taux avec les droits d’administration du restaurant. La marge est mémorisée à la création du paiement. Un taux de 0 % couvre uniquement les frais Stripe.
+
+Après application des migrations, activer `STRIPE_REAL_FEE_SETTLEMENT_ENABLED=true` dans l’environnement backend ciblé. Le webhook Stripe de la plateforme doit recevoir `payment_intent.succeeded`, `charge.updated`, `charge.refunded`, `refund.created`, `refund.updated` et `refund.failed`, en plus des événements existants. Vérifier en mode test la remontée des frais dans la Balance Transaction pour chaque moyen de paiement activé et le transfert au compte connecté. Cette intégration utilise les frais détaillés par paiement que Stripe expose dans la Balance Transaction. Les comptes Stripe IC+ requièrent un autre rapprochement à partir des rapports Stripe.
+
+Le règlement transfère au restaurant le montant encaissé diminué du coût Stripe et de la marge. Un remboursement recalcule la marge sur le montant conservé et maintient à la charge du restaurant les frais facturés par Stripe. SmartEat tente une reprise sur le transfert initial, puis déduit le solde restant des futurs règlements du même compte connecté. Les montants à récupérer figurent dans `stripe_settlement_accounts.debt_cents`. Le drapeau s’applique aux nouvelles tentatives. Les règlements et rapprochements déjà créés continuent d’être traités après sa désactivation.
+
 -installer docker
 
 - passer le user de VM en admin

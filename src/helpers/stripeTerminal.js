@@ -1,4 +1,5 @@
 const { normalizeCommissionPercent } = require("./stripePayment");
+const { buildSettlementParams } = require("./stripeSettlement");
 
 const TERMINAL_PAYMENT_METHOD = "Carte bancaire - TPE Stripe";
 const TERMINAL_PAYMENT_STATUSES = Object.freeze({
@@ -94,7 +95,7 @@ const calculateTerminalApplicationFee = (totalCents, commissionPercent) => {
 };
 
 const buildTerminalPaymentIntentParams = ({ totalCents, connectedAccountId,
-  applicationFeeAmount, terminalPaymentId, shopId }) => {
+  applicationFeeAmount, terminalPaymentId, shopId, marginBps }) => {
   if (!isPositiveCents(totalCents)) {
     throw new Error("Invalid Terminal total");
   }
@@ -109,7 +110,7 @@ const buildTerminalPaymentIntentParams = ({ totalCents, connectedAccountId,
     throw new Error("Invalid Terminal payment or shop ID");
   }
 
-  return {
+  const params = {
     amount: totalCents,
     currency: "eur",
     payment_method_types: ["card_present"],
@@ -122,6 +123,7 @@ const buildTerminalPaymentIntentParams = ({ totalCents, connectedAccountId,
       shop_id: String(shopId),
     },
   };
+  return marginBps == null ? params : buildSettlementParams(params, marginBps / 100);
 };
 
 module.exports = {

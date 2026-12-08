@@ -30,6 +30,7 @@ const {
 } = require("./src/services/stripePaymentMaintenance");
 const dbPool = require("./src/config/dbPool");
 const { runStripeTerminalMaintenance } = require("./src/services/stripeTerminalMaintenance");
+const { runStripeSettlementMaintenance } = require("./src/services/stripeSettlements");
 const { waitForDatabase } = require("./src/helpers/waitForDatabase");
 const { envPORT, envPUBLICIMAGEPATH } = require("./src/helpers/env");
 const prefix = require("./src/config/prefix");
@@ -155,6 +156,11 @@ const startServer = async () => {
     });
   }, 60 * 1000);
   reservationReleaseTimer.unref();
+  const runSettlement = buildNonOverlappingRunner(runStripeSettlementMaintenance, { info() {} });
+  const settlementTimer = setInterval(() => runSettlement().catch(() => {
+    console.error("Stripe settlement maintenance unavailable; retrying");
+  }), 15 * 1000);
+  settlementTimer.unref();
   const mollieMaintenance = [
     runMollieQrMaintenance,
     runMollieQrRefundMaintenance,

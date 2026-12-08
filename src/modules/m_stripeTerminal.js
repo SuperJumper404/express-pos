@@ -286,58 +286,59 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
 
   const createPaymentSession = async ({ shopId, readerId, cashierUserId, idempotencyKey, connectedAccountId,
     amountCents, applicationFeeAmount, currency = "eur", discountType = null,
-    discountValue = null }) => {
+    discountValue = null, marginBps = null }) => {
     requireShopId(shopId);
     const result = await query(
       `INSERT INTO stripe_terminal_payments
          (shopid, terminal_reader_id, reader_label, cashier_user_id, idempotency_key, stripe_connected_account_id,
           amount_cents, application_fee_amount, currency, discount_type,
-          discount_value, status)
-       SELECT r.shopid, r.id, r.label, u.id, ?, ?, ?, ?, ?, ?, ?, 'creating'
+          discount_value${marginBps == null ? "" : ", stripe_margin_bps"}, status)
+       SELECT r.shopid, r.id, r.label, u.id, ?, ?, ?, ?, ?, ?, ?${marginBps == null ? "" : ", ?"}, 'creating'
        FROM stripe_terminal_readers r
        JOIN users u ON u.id = r.assigned_user_id AND u.shopid = r.shopid
        WHERE r.provider = '${provider}' AND r.shopid = ? AND r.id = ? AND r.assigned_user_id = ?
          AND r.is_active = 1 AND u.status = 1`,
       [idempotencyKey, connectedAccountId, amountCents, applicationFeeAmount, currency,
-        discountType, discountValue, shopId, readerId, cashierUserId],
+        discountType, discountValue, ...(marginBps == null ? [] : [marginBps]), shopId, readerId, cashierUserId],
     );
     if (result.affectedRows !== 1) throw new Error("Invalid Terminal reader assignment");
     return result;
   };
 
   const createKioskPaymentSession = async ({ shopId, readerId, servicePointId, idempotencyKey,
-    connectedAccountId, amountCents, applicationFeeAmount, currency = "eur" }) => {
+    connectedAccountId, amountCents, applicationFeeAmount, currency = "eur", marginBps = null }) => {
     requireShopId(shopId);
     const result = await query(
       `INSERT INTO stripe_terminal_payments
          (shopid, terminal_reader_id, reader_label, cashier_user_id, idempotency_key, stripe_connected_account_id,
-          amount_cents, application_fee_amount, currency, status)
-       SELECT r.shopid, r.id, r.label, 0, ?, ?, ?, ?, ?, 'creating'
+          amount_cents, application_fee_amount, currency${marginBps == null ? "" : ", stripe_margin_bps"}, status)
+       SELECT r.shopid, r.id, r.label, 0, ?, ?, ?, ?, ?${marginBps == null ? "" : ", ?"}, 'creating'
        FROM stripe_terminal_readers r
        JOIN service_points sp ON sp.id = r.assigned_service_point_id
          AND sp.shopid = r.shopid
        WHERE r.provider = '${provider}' AND r.shopid = ? AND r.id = ? AND r.assigned_service_point_id = ?
          AND r.is_active = 1 AND sp.is_active = 1 AND sp.type = 'kiosk'`,
       [idempotencyKey, connectedAccountId, amountCents, applicationFeeAmount,
-        currency, shopId, readerId, servicePointId],
+        currency, ...(marginBps == null ? [] : [marginBps]), shopId, readerId, servicePointId],
     );
     if (result.affectedRows !== 1) throw new Error("Invalid Terminal reader assignment");
     return result;
   };
 
   const createStandalonePaymentSession = async ({ shopId, readerId, cashierUserId, idempotencyKey,
-    connectedAccountId, amountCents, applicationFeeAmount }) => {
+    connectedAccountId, amountCents, applicationFeeAmount, marginBps = null }) => {
     requireShopId(shopId);
     const result = await query(
       `INSERT INTO stripe_terminal_payments
          (shopid, terminal_reader_id, reader_label, cashier_user_id, idempotency_key, stripe_connected_account_id,
-          amount_cents, application_fee_amount, currency, status, payment_kind)
-       SELECT r.shopid, r.id, r.label, u.id, ?, ?, ?, ?, 'eur', 'creating', 'standalone'
+          amount_cents, application_fee_amount${marginBps == null ? "" : ", stripe_margin_bps"}, currency, status, payment_kind)
+       SELECT r.shopid, r.id, r.label, u.id, ?, ?, ?, ?${marginBps == null ? "" : ", ?"}, 'eur', 'creating', 'standalone'
        FROM stripe_terminal_readers r
        JOIN users u ON u.id = r.assigned_user_id AND u.shopid = r.shopid
        WHERE r.provider = '${provider}' AND r.shopid = ? AND r.id = ? AND r.assigned_user_id = ?
          AND r.is_active = 1 AND u.status = 1`,
-      [idempotencyKey, connectedAccountId, amountCents, applicationFeeAmount, shopId, readerId, cashierUserId],
+      [idempotencyKey, connectedAccountId, amountCents, applicationFeeAmount,
+        ...(marginBps == null ? [] : [marginBps]), shopId, readerId, cashierUserId],
     );
     if (result.affectedRows !== 1) throw new Error("Invalid Terminal reader assignment");
     return result;
