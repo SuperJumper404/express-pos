@@ -88,6 +88,9 @@ jobs:
             unset DOTENV_PRIVATE_KEY
             if grep -q "encrypted:" "$ENV_FILE"; then exit 1; fi
             chmod 600 "$ENV_FILE"
+            # MySQL lit ce montage avec son utilisateur dans le conteneur.
+            chmod 755 db/mysql/conf.d
+            chmod 644 db/mysql/conf.d/my.cnf
 
             # Applique les migrations et garde l’ancien dossier en sauvegarde.
             sh scripts/migrate-compose-database.sh "$APP_CONTAINER" "$DB_CONTAINER" "$PWD/db/migrations"
