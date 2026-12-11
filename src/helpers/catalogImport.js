@@ -1,0 +1,363 @@
+const { createHash } = require("node:crypto");
+const DomainError = require("./domainError");
+
+const VARIANT_STEP_REF = "@variants";
+const MAX_PRICE_CENTS = 9999999999;
+const MAX_PRODUCTS = 500;
+const MAX_STEPS = 30;
+const MAX_CHOICES = 100;
+const refPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/;
+
+const invalid = (message) => { throw new DomainError(422, "CATALOG_IMPORT_INVALID", message); };
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const requireObject = (value, label) => {
+  if (!isObject(value)) invalid(`${label} doit être un objet.`);
+  return value;
+};
+const string = (value, label, max) => {
+  if (typeof value !== "string" || !value.trim() || value.length > max) invalid(`${label} est invalide.`);
+  return value.trim().normalize("NFC");
+};
+const reference = (value, label) => {
+  if (typeof value !== "string" || !refPattern.test(value)) invalid(`Référence invalide pour ${label}.`);
+  return value;
+};
+const price = (value, label) => {
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_PRICE_CENTS) invalid(`Prix en centimes invalide pour ${label}.`);
+  return value;
+};
+const imagePath = (value, label) => {
+  if (value === undefined || value === null) return undefined;
+  const path = string(value, `Image de ${label}`, 512);
+  if (path.includes("\\") || path.includes(":") || path.split("/").some(part => !part || part === "." || part === "..")) {
+    invalid(`Chemin d’image invalide pour ${label}.`);
+  }
+  return path;
+};
+const normalizeList = (value, label, max, mapper) => {
+  if (!Array.isArray(value) || value.length > max) invalid(`${label} doit contenir au maximum ${max} entrées.`);
+  const refs = new Set();
+  return value.map((item, index) => {
+    const row = mapper(requireObject(item, `${label}, entrée ${index + 1}`));
+    if (refs.has(row.ref)) invalid(`Référence en double dans ${label} : ${row.ref}.`);
+    refs.add(row.ref);
+    return row;
+  });
+};
+
+const normalizeCatalogImport = (input) => {
+  requireObject(input, "Le catalogue");
+  if (input.schemaVersion !== 1 || input.currency !== "EUR") {
+    invalid("Choisissez la version 1 du catalogue avec des prix en euros.");
+  }
+  const categories = normalizeList(input.categories ?? [], "Catégories", MAX_PRODUCTS, (item) => ({
+    ref: reference(item.ref, "une catégorie"),
+    name: string(item.name, "Nom de catégorie", 255),
+  }));
+  const products = normalizeList(input.products, "Produits", MAX_PRODUCTS, (item) => {
+    const name = string(item.name, "Nom de produit", 255);
+    const variants = normalizeList(item.variants ?? [], `Tailles de ${name}`, MAX_CHOICES, (variant) => ({
+      ref: reference(variant.ref, name),
+      name: string(variant.name, `Nom de taille de ${name}`, 255),
+      priceCents: price(variant.priceCents, name),
+    }));
+    const options = normalizeList(item.options ?? [], `Étapes de ${name}`, MAX_STEPS, (step) => {
+      const stepName = string(step.name, `Nom d’étape de ${name}`, 255);
+      const minChoices = step.minChoices ?? 0;
+      const maxChoices = step.maxChoices ?? 1;
+      if (!Number.isInteger(minChoices) || !Number.isInteger(maxChoices)
+        || minChoices < 0 || maxChoices < 1 || maxChoices < minChoices || maxChoices > MAX_CHOICES) {
+        invalid(`Règles de sélection invalides pour ${name} · ${stepName}.`);
+      }
+      return {
+        ref: reference(step.ref, stepName),
+        name: stepName,
+        minChoices,
+        maxChoices,
+        choices: normalizeList(step.choices, `Choix de ${name} · ${stepName}`, MAX_CHOICES, (choice) => ({
+          ref: reference(choice.ref, stepName),
+          name: string(choice.name, `Nom de choix de ${stepName}`, 255),
+          productRef: choice.productRef === undefined ? undefined : reference(choice.productRef, stepName),
+          extraPriceCents: choice.extraPriceCents === undefined
+            ? undefined
+            : price(choice.extraPriceCents, stepName),
+          image: imagePath(choice.image, stepName),
+        })),
+      };
+    });
+    if (variants.length && options.some((step) => step.name === "Taille")) {
+      invalid(`Déclarez les tailles de ${name} uniquement dans « variants ».`);
+    }
+    return {
+      ref: reference(item.ref, name),
+      name,
+      categoryRef: reference(item.categoryRef, name),
+      description: item.description == null || item.description === "" ? null : string(item.description, `Description de ${name}`, 512),
+      variants,
+      options,
+      image: imagePath(item.image, name),
+    };
+  });
+  if (!products.length) invalid("Le fichier ne contient aucun produit.");
+  const notes = Array.isArray(input.review) ? input.review.slice(0, 100)
+    .filter((note) => isObject(note) && typeof note.section === "string" && typeof note.note === "string")
+    .map(({ section, note }) => ({ section: section.slice(0, 255), note: note.slice(0, 2000) })) : [];
+  return { categories, products, notes };
+};
+
+const exactName = (left, right) => left?.trim().normalize("NFC") === right?.trim().normalize("NFC");
+const latestPosition = (items) => items.reduce((largest, item) => Math.max(largest, item.position ?? -1), -1);
+const matchChoices = (step, ref, predicate) => {
+  const attached = step?.choices ?? [];
+  const templates = step?.templateChoices ?? [];
+  const referenced = [...attached, ...templates].filter((choice) => choice.ref === ref);
+  if (referenced.length) return referenced;
+  const matched = attached.filter(predicate);
+  return matched.length ? matched : templates.filter(predicate);
+};
+const sameTarget = (left, right) => left.id == null || right.id == null ? left.ref === right.ref : left.id === right.id;
+
+const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) => {
+  const catalog = normalizeCatalogImport(rawCatalog);
+  requireObject(resolutions, "Les correspondances");
+  const operations = { categories: [], products: [] };
+  const issues = [];
+  const changes = [];
+  const imageTargets = [];
+  const issue = (key, message, candidates) => issues.push({ key, message, ...(candidates ? { candidates } : {}) });
+  const create = (key, label, after) => changes.push({ key, label, action: "create", ...(after === undefined ? {} : { after }) });
+  const updatePrice = (key, label, before, after) => {
+    if (before !== after) changes.push({ key, label, action: "update", before, after });
+  };
+  const imageTarget = (key, label, kind, existing, sourcePath) => {
+    imageTargets.push({
+      key, label, kind,
+      ...(existing?.id == null ? {} : { targetId: existing.id }),
+      ...(existing?.image ? { existingImage: existing.image, existingImageKind: existing.imageKind ?? kind } : {}),
+      ...(sourcePath ? { sourcePath } : {}),
+    });
+  };
+  const resolve = (key, label, candidates) => {
+    const selected = Object.hasOwn(resolutions, key) ? Number(resolutions[key]) : null;
+    if (selected !== null) {
+      const match = candidates.find(({ id }) => id === selected);
+      if (match) return match;
+      issue(key, `La correspondance de « ${label} » a changé. Vérifiez la sélection.`,
+        candidates.length ? candidates.map(({ id, name }) => ({ id, label: `${name} (n°${id})` })) : undefined);
+      return undefined;
+    }
+    if (candidates.length <= 1) return candidates[0] ?? null;
+    issue(key, `Plusieurs correspondances pour « ${label} ».`,
+      candidates.map(({ id, name }) => ({ id, label: `${name} (n°${id})` })));
+    return undefined;
+  };
+  const byRef = new Map(catalog.categories.map((row) => [row.ref, row]));
+  const knownCategories = new Map();
+  const claimedCategories = new Set();
+  for (const ref of new Set(catalog.products.map((item) => item.categoryRef))) {
+    const source = byRef.get(ref);
+    const key = `category:${ref}`;
+    const savedByRef = snapshot.categories.find((row) => row.ref === ref);
+    const name = source?.name ?? savedByRef?.name;
+    if (!name) {
+      issue(key, `Catégorie inconnue « ${ref} ». Déclarez son nom dans le JSON.`);
+      continue;
+    }
+    const candidates = savedByRef ? [savedByRef] : snapshot.categories.filter((row) => exactName(row.name, name));
+    const old = resolve(key, name, candidates);
+    if (old === undefined) continue;
+    const claim = old ? `id:${old.id}` : `name:${name}`;
+    if (claimedCategories.has(claim)) {
+      issue(key, `Plusieurs références de catégorie correspondent à « ${name} ».`);
+      continue;
+    }
+    claimedCategories.add(claim);
+    knownCategories.set(ref, { ref, id: old?.id ?? null });
+    operations.categories.push({ ref, name, id: old?.id ?? null, ...(old ? { currentRef: old.ref } : {}) });
+    if (!old) create(key, `Catégorie · ${name}`);
+  }
+  const planned = new Map();
+  const claimedProducts = new Set();
+  for (const item of catalog.products) {
+    const category = knownCategories.get(item.categoryRef);
+    if (!category) continue;
+    const key = `product:${item.ref}`;
+    const savedByRef = snapshot.products.find((row) => row.ref === item.ref);
+    if (savedByRef?.archived) {
+      issue(key, `Le produit « ${savedByRef.name} » est archivé dans le shop.`);
+      continue;
+    }
+    const candidates = savedByRef ? [savedByRef] : snapshot.products.filter((row) => !row.archived
+      && row.categoryId === category.id && exactName(item.name, row.name));
+    const old = resolve(key, item.name, candidates);
+    if (old === undefined) continue;
+    if (old?.ref && old.ref !== item.ref) {
+      issue(key, `« ${old.name} » utilise déjà la référence « ${old.ref} ».`);
+      continue;
+    }
+    const claim = old ? `id:${old.id}` : `name:${category.ref}:${item.name}`;
+    if (claimedProducts.has(claim)) {
+      issue(key, `Plusieurs fiches du fichier correspondent à « ${item.name} ».`);
+      continue;
+    }
+    claimedProducts.add(claim);
+    if (!old && !item.variants.length) {
+      issue(key, `Indiquez le prix d’au moins une taille pour « ${item.name} ».`);
+      continue;
+    }
+    if (!old) create(key, `Produit · ${item.name}`);
+    else changes.push({ key, label: `Produit · ${old.name} (n°${old.id})`, action: "match" });
+    imageTarget(key, old?.name ?? item.name, "product", old, item.image);
+    planned.set(item.ref, { item, old });
+  }
+  const linkedProducts = new Map(snapshot.products.filter((row) => row.ref && !row.archived).map((row) => [row.ref, row]));
+  for (const [ref, { old }] of planned) linkedProducts.set(ref, { ref, id: old?.id ?? null });
+
+  for (const { item, old } of planned.values()) {
+    const productWrite = {
+      id: old?.id ?? null,
+      ref: item.ref,
+      name: item.name,
+      categoryRef: item.categoryRef,
+      description: item.description,
+      basePriceCents: old?.basePriceCents ?? null,
+      previousBasePriceCents: old?.basePriceCents ?? null,
+      steps: [],
+    };
+    operations.products.push(productWrite);
+    const currentSteps = old?.steps ?? [];
+    let stepPosition = latestPosition(currentSteps) + 1;
+    const claimedStepIds = new Set();
+
+    const sizeCandidates = currentSteps.filter((step) => step.ref === VARIANT_STEP_REF);
+    const oldSize = item.variants.length ? resolve(`step:${item.ref}:${VARIANT_STEP_REF}`, `${item.name} · Taille`,
+      sizeCandidates.length ? sizeCandidates : currentSteps.filter((step) => !step.ref && exactName(step.name, "Taille")
+        && step.minChoices === 1 && step.maxChoices === 1 && step.choices.every((choice) => choice.choiceType === "simple"))) : null;
+
+    if (item.variants.length && oldSize !== undefined) {
+      if (!oldSize && item.variants.length === 1 && item.variants[0].ref === "standard") {
+        const [variant] = item.variants;
+        productWrite.basePriceCents = variant.priceCents;
+        const key = `price:${item.ref}:standard`;
+        const label = `${item.name} · ${variant.name}`;
+        if (old) updatePrice(key, label, old.basePriceCents, variant.priceCents);
+        else create(key, label, variant.priceCents);
+      } else {
+        const sizeKey = `step:${item.ref}:${VARIANT_STEP_REF}`;
+        if (oldSize) claimedStepIds.add(oldSize.id);
+        else create(sizeKey, `${item.name} · Taille`);
+        const sizeWrite = {
+          id: oldSize?.id ?? null, templateId: oldSize?.templateId ?? null, ref: VARIANT_STEP_REF,
+          name: "Taille", position: oldSize?.position ?? stepPosition++,
+          minChoices: 1, maxChoices: 1, choices: [],
+        };
+        productWrite.steps.push(sizeWrite);
+        const currentChoices = oldSize?.choices ?? [];
+        const claimed = new Set();
+        let choicePosition = latestPosition(currentChoices) + 1;
+        const desired = item.variants.map((variant) => {
+          const key = `price:${item.ref}:${variant.ref}`;
+          const label = `${item.name} · ${variant.name}`;
+          const current = resolve(key, label, matchChoices(oldSize, variant.ref,
+            (choice) => choice.choiceType === "simple" && exactName(choice.name, variant.name)));
+          if (current === undefined) return null;
+          if (current && claimed.has(current.templateId)) {
+            issue(key, `Plusieurs variantes correspondent à « ${label} ».`);
+            return null;
+          }
+          if (current) claimed.add(current.templateId);
+          const alreadyAssigned = current && !current.unassigned;
+          const before = alreadyAssigned ? old.basePriceCents + current.extraPriceCents : null;
+          if (before === null) create(key, label, variant.priceCents);
+          else updatePrice(key, label, before, variant.priceCents);
+          return {
+            id: alreadyAssigned ? current.id : null, templateId: current?.templateId ?? null, ref: current?.ref ?? variant.ref,
+            name: variant.name, position: alreadyAssigned ? current.position : choicePosition++,
+            total: variant.priceCents, previousExtraPriceCents: current?.extraPriceCents ?? null,
+          };
+        }).filter(Boolean);
+        for (const current of currentChoices.filter(({ templateId }) => !claimed.has(templateId))) {
+          desired.push({
+            id: current.id, templateId: current.templateId, ref: current.ref, name: current.name,
+            position: current.position, total: old.basePriceCents + current.extraPriceCents,
+            previousExtraPriceCents: current.extraPriceCents,
+          });
+        }
+        if (desired.length) productWrite.basePriceCents = Math.min(...desired.map(({ total }) => total));
+        sizeWrite.choices = desired.map(({ total, ...entry }) => ({
+          ...entry, extraPriceCents: total - productWrite.basePriceCents,
+        }));
+      }
+    }
+
+    for (const step of item.options) {
+      const label = `${item.name} · ${step.name}`;
+      const stepKey = `step:${item.ref}:${step.ref}`;
+      const byStepRef = currentSteps.filter((saved) => saved.ref === step.ref);
+      const current = resolve(stepKey, label, byStepRef.length ? byStepRef
+        : currentSteps.filter((saved) => exactName(step.name, saved.name)));
+      if (current === undefined) continue;
+      if (current?.ref === VARIANT_STEP_REF) {
+        issue(stepKey, `Déclarez les tailles de ${item.name} dans « variants ».`);
+        continue;
+      }
+      if (current && claimedStepIds.has(current.id)) {
+        issue(stepKey, `Plusieurs étapes correspondent à « ${label} ».`);
+        continue;
+      }
+      if (current) claimedStepIds.add(current.id);
+      if (!current) create(stepKey, label);
+      const stepWrite = {
+        id: current?.id ?? null, templateId: current?.templateId ?? null,
+        ref: current?.ref ?? step.ref, name: step.name, position: current?.position ?? stepPosition++,
+        minChoices: current?.minChoices ?? step.minChoices, maxChoices: current?.maxChoices ?? step.maxChoices,
+        choices: [],
+      };
+      productWrite.steps.push(stepWrite);
+      const currentChoices = current?.choices ?? [];
+      const claimedChoices = new Set();
+      let choicePosition = latestPosition(currentChoices) + 1;
+      for (const choice of step.choices) {
+        const choiceKey = `choice:${item.ref}:${step.ref}:${choice.ref}`;
+        const choiceLabel = `${label} · ${choice.name}`;
+        const linked = choice.productRef ? linkedProducts.get(choice.productRef) : null;
+        if (choice.productRef && (!linked || sameTarget(productWrite, linked))) {
+          issue(choiceKey, `Produit lié manquant ou identique pour « ${choiceLabel} ».`);
+          continue;
+        }
+        const matched = resolve(choiceKey, choiceLabel, matchChoices(current, choice.ref, (saved) => {
+          if (linked) return saved.choiceType === "linked_product" && linked.id !== null && linked.id === saved.linkedProductId;
+          return saved.choiceType === "simple" && exactName(choice.name, saved.name);
+        }));
+        if (matched === undefined) continue;
+        if (matched && claimedChoices.has(matched.templateId)) {
+          issue(choiceKey, `Plusieurs choix correspondent à « ${choiceLabel} ».`);
+          continue;
+        }
+        if (matched && choice.productRef && (matched.choiceType !== "linked_product" || matched.linkedProductId !== linked.id)) {
+          issue(choiceKey, `Le produit lié de « ${choiceLabel} » diffère de la fiche existante.`);
+          continue;
+        }
+        if (matched) claimedChoices.add(matched.templateId);
+        const alreadyAssigned = matched && !matched.unassigned;
+        const extraPriceCents = choice.extraPriceCents ?? matched?.extraPriceCents ?? 0;
+        if (alreadyAssigned) updatePrice(choiceKey, choiceLabel, matched.extraPriceCents, extraPriceCents);
+        else create(choiceKey, choiceLabel, extraPriceCents);
+        imageTarget(choiceKey, choiceLabel, "choice", matched, choice.image);
+        stepWrite.choices.push({
+          id: alreadyAssigned ? matched.id : null, templateId: matched?.templateId ?? null, ref: matched?.ref ?? choice.ref, name: choice.name,
+          position: alreadyAssigned ? matched.position : choicePosition++, linkedProductRef: choice.productRef, linkedProductId: linked?.id ?? null,
+          extraPriceCents, previousExtraPriceCents: matched?.extraPriceCents ?? null, imageKey: choiceKey,
+        });
+      }
+      const activeCount = currentChoices.filter((choice) => choice.active).length
+        + stepWrite.choices.filter((choice) => choice.id === null).length;
+      if (activeCount < stepWrite.minChoices) issue(stepKey, `Ajoutez assez de choix pour atteindre le minimum de « ${label} ».`);
+    }
+  }
+
+  const revision = createHash("sha256").update(JSON.stringify({ catalog, snapshot, resolutions })).digest("hex");
+  return { revision, changes, issues, imageTargets, notes: catalog.notes, operations };
+};
+
+module.exports = { normalizeCatalogImport, planCatalogImport };

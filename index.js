@@ -4,6 +4,7 @@ const bodyParser = require("body-parser");
 const { failed } = require("./src/helpers/response");
 const routerUsers = require("./src/routers/r_users");
 const routerProducts = require("./src/routers/r_products");
+const routerCatalogImport = require("./src/routers/r_catalogImport");
 const routerCategory = require("./src/routers/r_category");
 const routerStock = require("./src/routers/stocks");
 const routerStockInventory = require("./src/routers/r_stockInventory");
@@ -104,6 +105,7 @@ app.get(`${prefix}`, function (req, res) {
 });
 app.use(`${prefix}`, routerUsers);
 app.use(`${prefix}`, routerProducts);
+app.use(`${prefix}`, routerCatalogImport);
 app.use(`${prefix}`, routerCategory);
 app.use(`${prefix}`, routerStock);
 app.use(`${prefix}`, routerStockInventory);
@@ -131,6 +133,9 @@ app.use(
     maxAge: "7d",
   }),
 );
+app.get("/api/v1/imgproducts/default.png", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "products", "default.png"));
+});
 app.use(
   "/api/v1/imgcategories",
   express.static(categoriesPath),
