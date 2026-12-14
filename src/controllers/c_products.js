@@ -60,6 +60,7 @@ const buildProductController = ({
   };
 
   const removeImageBestEffort = (filename) => {
+    if (filename === "default.png") return;
     const resolved = productImagePath(filename);
     if (!resolved) return;
     try {

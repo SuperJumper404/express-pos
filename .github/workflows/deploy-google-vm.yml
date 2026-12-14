@@ -103,6 +103,9 @@ jobs:
           fi
           if [[ -n "$COMPOSE_OVERRIDE" ]]; then cp -p "$APP_DIR/$COMPOSE_OVERRIDE" "$COMPOSE_OVERRIDE"; fi
           decrypt_and_verify_env
+          # Le processus MySQL doit pouvoir lire le montage après un redémarrage.
+          chmod 755 db/mysql/conf.d
+          chmod 644 db/mysql/conf.d/my.cnf
           unset DOTENV_PRIVATE_KEY
 
           # Applique les migrations et garde l’ancien dossier en sauvegarde.

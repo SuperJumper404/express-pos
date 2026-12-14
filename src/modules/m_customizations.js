@@ -122,9 +122,9 @@ const groupResolvedConfigurationRows = (rows, { stockCredit } = {}) => {
       const name = row.choice_type === "linked_product"
         ? row.linked_name
         : row.simple_name;
-      const image = row.choice_type === "linked_product"
+      const image = row.override_image || (row.choice_type === "linked_product"
         ? row.linked_image
-        : row.simple_image;
+        : row.simple_image);
 
       const choice = {
         product_step_choice_id: row.product_step_choice_id,
@@ -133,6 +133,7 @@ const groupResolvedConfigurationRows = (rows, { stockCredit } = {}) => {
         name,
         choice_name: name,
         image,
+        ...(row.override_image && { image_kind: "choice" }),
         linked_product_id: row.linked_product_id,
         linked_product_track_stock: row.linked_product_track_stock,
         linked_product_stock_zero_behavior: row.linked_product_stock_zero_behavior,
@@ -187,6 +188,7 @@ const RESOLVED_PRODUCT_CONFIGURATIONS_SQL = `
     step_choice.choice_type,
     step_choice.name AS simple_name,
     step_choice.image AS simple_image,
+    imported_choice.image AS override_image,
     step_choice.linked_product_id,
     linked_product.id AS resolved_linked_product_id,
     linked_product.name AS linked_name,
@@ -211,6 +213,8 @@ const RESOLVED_PRODUCT_CONFIGURATIONS_SQL = `
   LEFT JOIN customization_step_choices step_choice
     ON step_choice.id = product_choice.step_choice_id
     AND step_choice.step_id = step.id
+  LEFT JOIN catalog_import_choices imported_choice
+    ON imported_choice.product_id = p.id AND imported_choice.choice_id = step_choice.id
   LEFT JOIN products linked_product
     ON linked_product.id = step_choice.linked_product_id
     AND linked_product.shopid = p.shopid
