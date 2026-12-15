@@ -1,3 +1,4 @@
+const { createHash } = require("node:crypto");
 const { nanoid } = require("nanoid");
 const conn = require("../config/db");
 const pool = require("../config/dbPool");
@@ -295,6 +296,12 @@ const normalizeArchiveDiscount = (discount = {}) => {
 
 const archiveTimestamp = () => new Date().toISOString().slice(0, 19).replace("T", " ");
 
+const assertNotHeldCounterCheckout = (order) => {
+  if (Number(order.status) === 0 && order.counter_checkout_hold) {
+    throw new DomainError(409, "COUNTER_PREPAYMENT_PENDING", "Reprenez l’encaissement depuis la caisse express.");
+  }
+};
+
 const buildHiddenArchiveVisibilityFields = (options = {}) => {
   if (!options.hiddenFromHistory) return {};
   return {
@@ -442,7 +449,7 @@ const buildOrderArchiveModule = ({
     const snapshots = await repository.findArchiveSnapshots({ detailIds, connection });
     const snapshotsByDetail = groupBy(snapshots, "archivesdetail_id");
     return rows.map((row) => {
-      const result = { ...row };
+      const { counter_checkout_token_hash, counter_checkout_payload_hash, ...result } = row;
       if (snapshotsByDetail.has(row.archiveDetailsId)) {
         result.customizationList = orderedCustomizationSnapshots(snapshotsByDetail.get(row.archiveDetailsId))
           .map(mapSnapshotCustomization);
@@ -480,6 +487,7 @@ const buildOrderArchiveModule = ({
       connection,
     });
     if (!order) throw new Error("Commande introuvable");
+    assertNotHeldCounterCheckout(order);
     assertMollieOrderSettled(order);
 
     if (order.delivery_id == null && repository.assertNoActiveTerminalPayment) {
@@ -504,6 +512,11 @@ const buildOrderArchiveModule = ({
     }
 
     const hiddenFromHistory = Boolean(discount.hiddenFromHistory);
+    const paidCounterPrepayment = ["split", "terminal"].includes(order.counter_checkout_hold) && order.payment_status === "paid";
+    const paidSplit = paidCounterPrepayment && order.counter_checkout_hold === "split";
+    if (paidCounterPrepayment && Number(order.status) !== 3) {
+      throw new DomainError(409, "COUNTER_PREPAYMENT_NOT_FINISHED", "Terminez la préparation de la commande avant de la clôturer.");
+    }
     if (hiddenFromHistory) assertTerminalOrderCanBeDiscarded(order);
     if (hiddenFromHistory && Array.isArray(discount.allowedStatuses)) {
       const allowedStatuses = new Set(discount.allowedStatuses.map(Number));
@@ -554,13 +567,13 @@ const buildOrderArchiveModule = ({
     const discountApplication = applyArchiveDiscountToDetails({
       order,
       orderDetails,
-      discount: deliveryContext ? {} : terminalAllocation && orderDetails.length ? {
+      discount: deliveryContext || paidCounterPrepayment ? {} : terminalAllocation && orderDetails.length ? {
         discountType: "amount",
         discountValue: (orderDetails.reduce((sum, detail) => sum + cents(detail.total), 0)
           - terminalAllocation.amount_cents) / 100,
       } : terminalAllocation ? {} : discount,
     });
-    if (!deliveryContext && terminalAllocation && !orderDetails.length) {
+    if (!deliveryContext && !paidCounterPrepayment && terminalAllocation && !orderDetails.length) {
       const discountAmount = (cents(order.subtotal) - terminalAllocation.amount_cents) / 100;
       discountApplication.archiveDiscountFields = {
         subtotal: terminalAllocation.amount_cents / 100, subtotal_before_discount: parseMoney(order.subtotal),
@@ -578,6 +591,14 @@ const buildOrderArchiveModule = ({
       ...discountApplication.archiveDiscountFields,
       ...archivePaymentFields,
       ...buildHiddenArchiveVisibilityFields(discount),
+      ...(paidCounterPrepayment && order.client_order_token && order.client_order_payload_hash && {
+        counter_checkout_token_hash: createHash("sha256").update(order.client_order_token.trim()).digest("hex"),
+        counter_checkout_payload_hash: order.client_order_payload_hash,
+      }),
+      ...(paidSplit && {
+        counter_split_order_id: order.id,
+        payment_parts: typeof order.payment_parts === "string" ? order.payment_parts : JSON.stringify(order.payment_parts),
+      }),
       token: createToken(),
     };
     if (settlementId != null) archive.cash_register_settlement_id = settlementId;
@@ -586,9 +607,9 @@ const buildOrderArchiveModule = ({
     }
     if (loyalty) {
       if (hiddenFromHistory) await loyalty.release({ connection, shopId: Number(order.shopid), orderId: order.id });
-      else if (archive.payment_status === 'paid') await loyalty.settlePaidOrder({ connection,
+      else if (archive.payment_status === 'paid' && !paidCounterPrepayment) await loyalty.settlePaidOrder({ connection,
         shopId: Number(order.shopid), orderId: order.id, paymentKey: `counter:${order.id}`, paidCents: cents(archive.subtotal),
-        allowUnissued: order.payment_status !== 'paid' });
+        ...(order.payment_status !== 'paid' && { allowUnissued: true }) });
     }
     const archiveResult = await repository.insertArchive({ archive, connection });
     const archiveOrderId = archiveResult.insertId;
@@ -814,7 +835,7 @@ module.exports = {
           ${tableQrOnly ? "AND orders.service_point_id = ? AND orders.order_source = 'table_qr' AND orders.status <> 0" : `AND (
             orders.service_point_id = ?
             OR (orders.service_point_id IS NULL AND orders.customerID = ?)
-          )`}
+          ) AND (orders.status <> 0 OR orders.counter_checkout_hold IS NULL)`}
         ORDER BY orders.created DESC`;
       const parameters = tableQrOnly ? [shopid, servicePointId] : [shopid, servicePointId, servicePointId];
       conn.query(query, parameters, (err, result) => {
@@ -1017,7 +1038,11 @@ module.exports = {
   mUpdateOrders: (data, id) => withTransaction(async (connection) => {
     const order = await archiveSqlRepository.findOrderForArchive({ orderId: id, connection });
     if (!order) return { affectedRows: 0 };
+    assertNotHeldCounterCheckout(order);
     await assertNoActiveTerminalPayment({ connection, shopId: order.shopid, orderId: order.id });
+    if (order.counter_checkout_hold === "split" && order.payment_status === "paid") {
+      throw new DomainError(409, "CASH_SPLIT_ALREADY_PAID", "Cette commande est déjà encaissée.");
+    }
     if (order.stripe_terminal_payment_id != null) {
       throw new DomainError(409, "TERMINAL_PAYMENT_ALREADY_COLLECTED", "Cette commande a deja ete encaissee par TPE.");
     }
@@ -1381,7 +1406,7 @@ module.exports = {
       const query1 = `
       SELECT archives.*, CAST(archives.delivery_id AS CHAR) AS delivery_id,
         CAST(archives.customer_account_id AS CHAR) AS customer_account_id, service_points.name AS service_point_name,
-        settlements.payment_parts
+        COALESCE(archives.payment_parts, settlements.payment_parts) AS payment_parts
       FROM archives 
       LEFT JOIN service_points ON service_points.id = archives.service_point_id
       LEFT JOIN cash_register_settlements settlements
@@ -1487,7 +1512,8 @@ const legacyAllOrders = module.exports.mAllOrder;
 module.exports.findLegacyReadIdentity = async ({ id, shopId, archived = false, includeLoyaltyGift = false }) => {
   const rows = await queryResult(null, `SELECT shopid, service_point_id, order_source, CAST(delivery_id AS CHAR) delivery_id,fulfillment_type
     ${!archived && includeLoyaltyGift ? ",EXISTS (SELECT 1 FROM loyalty_gift_requests g WHERE g.shopid=orders.shopid AND g.order_id=orders.id) AS has_loyalty_gift" : ""}
-    FROM ${archived ? "archives" : "orders"} WHERE id=?${archived ? "" : " AND shopid=?"} LIMIT 1`, archived ? [id] : [id, shopId]);
+    FROM ${archived ? "archives" : "orders"} WHERE id=?${archived ? "" : " AND shopid=? AND (status <> 0 OR counter_checkout_hold IS NULL)"} LIMIT 1`,
+    archived ? [id] : [id, shopId]);
   return rows[0] || null;
 };
 const withDeliveryFinancials = async (rows) => {

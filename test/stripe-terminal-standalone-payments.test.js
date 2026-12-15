@@ -273,10 +273,13 @@ const fixture = () => {
   assert.match(submittedWrite.sql, /SET stripe_create_submitted_at = \?/);
   assert.match(submittedWrite.sql, /WHERE shopid = \? AND id = \?/);
   assert.deepStrictEqual(submittedWrite.params, ['2026-10-28 12:00:00', 7, 41]);
-  const sqlCalls = []; const row = { id: 41, shopid: 7, payment_kind: 'standalone', status: 'processing', stripe_payment_intent_id: 'pi_standalone', amount_cents: 5000, currency: 'eur' };
+  const sqlCalls = []; const row = { id: 41, shopid: 7, payment_kind: 'standalone', status: 'processing', stripe_payment_intent_id: 'pi_standalone', amount_cents: 5000, currency: 'eur',
+    idempotency_key: 'terminal:standalone:7:11:unattached' };
   const moduleStore = buildStripeTerminalModule({ connection: { query: async (sql, params) => {
     sqlCalls.push({ sql, params });
     if (/FROM stripe_terminal_payments(?: p)?\b/.test(sql)) return [[clone(row)]];
+    if (/FROM shop/.test(sql)) return [[{ id: row.shopid }]];
+    if (/FROM cash_register_split_parts/.test(sql)) return [[]];
     if (/UPDATE stripe_terminal_payments/.test(sql)) { row.status = 'succeeded'; return [{ affectedRows: 1 }]; }
     throw new Error('Unexpected order/allocation query: ' + sql);
   } } });
@@ -285,6 +288,8 @@ const fixture = () => {
   assert.strictEqual((await webhook(event)).finalized, true);
   assert.strictEqual((await webhook(event)).finalized, false);
   assert(sqlCalls.some(call => /confirmed_at/.test(call.sql)));
+  assert(sqlCalls.findIndex(call => /FROM shop.*FOR UPDATE/.test(call.sql)) <
+    sqlCalls.findIndex(call => /FROM stripe_terminal_payments.*FOR UPDATE/s.test(call.sql)));
   assert(!sqlCalls.some(call => /(?:FROM|UPDATE|JOIN) (?:orders|archives|stripe_terminal_payment_orders)\b/.test(call.sql)));
   console.log('Standalone Terminal payments: passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

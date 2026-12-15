@@ -26,6 +26,12 @@ const first = (rows) => rows[0] || null;
 const activePaymentStatus = (payment) => ["creating", "processing"].includes(payment.status);
 const staleCreatingPaymentSeconds = 120;
 
+const isHeldCounterTerminal = (order) => Number(order.status) === 0
+  && order.counter_checkout_hold === "terminal"
+  && order.delivery_id == null && order.payment_provider === "counter";
+
+const canCollectOrder = (order) => (order.delivery_id == null ? [1, 2, 3] : [3]).includes(Number(order.status));
+
 const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = null, provider = "stripe" }) => {
   if (!connection || typeof connection.query !== "function") {
     throw new Error("A database connection is required");
@@ -351,8 +357,9 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     return Number(rows[0].total);
   };
 
-  const findPaymentSession = async ({ shopId, paymentId, forUpdate = false }) => {
+  const findPaymentSession = async ({ shopId, paymentId, forUpdate = false, lockShop = false }) => {
     requireShopId(shopId);
+    if (lockShop) await query("SELECT id FROM shop WHERE id = ? FOR UPDATE", [shopId]);
     return first(await query(
       `SELECT p.* FROM stripe_terminal_payments p
        WHERE p.provider = '${provider}' AND p.shopid = ? AND p.id = ? LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
@@ -506,7 +513,8 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     if (orders.length !== sortedIds.length || orders.some((order, index) => (
       order.id !== sortedIds[index]
       || Number(order.shopid) !== Number(shopId)
-      || !(order.delivery_id == null ? [1, 2, 3] : [3]).includes(Number(order.status))
+      || !(canCollectOrder(order) || (sortedIds.length === 1 && !courierDelivery
+        && isHeldCounterTerminal(order) && Number(order.operator) === Number(userId)))
       || order.payment_status !== "unpaid"
       || Number(order.has_cash_split) === 1
       || order.stripe_terminal_payment_id != null
@@ -586,9 +594,13 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
     if (payment.status === "succeeded") return { finalized: false };
     const count = allocations.length;
     if (!count) throw new Error("Terminal payment has no allocations");
+    const heldOrder = count === 1 && lockedOrders.find(isHeldCounterTerminal);
+    const heldAllocationMatches = heldOrder && Number(heldOrder.operator) === Number(payment.cashier_user_id)
+      && Number(allocations[0].order_id) === Number(heldOrder.id)
+      && Number(allocations[0].amount_cents) === toCents(heldOrder.subtotal);
     if (lockedOrders.length !== count || lockedOrders.some((order) => (
       Number(order.shopid) !== Number(shopId)
-      || !(order.delivery_id == null ? [1, 2, 3] : [3]).includes(Number(order.status))
+      || !(canCollectOrder(order) || (order === heldOrder && heldAllocationMatches))
       || order.payment_status !== "unpaid" || order.stripe_terminal_payment_id != null
     ))) throw new Error("Terminal order finalization incomplete");
     if (lockedOrders.some(order => order.delivery_id != null && (
@@ -603,7 +615,8 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
            o.payment_provider = '${orderProvider}',
            o.payment = '${paymentLabel}',
            o.stripe_terminal_payment_id = ?,
-           o.finished = CASE WHEN o.delivery_id IS NULL AND o.status = 3 THEN ? ELSE o.finished END
+           o.finished = CASE WHEN o.delivery_id IS NULL AND o.status = 3 THEN ? ELSE o.finished END,
+           o.status = CASE WHEN o.status = 0 AND o.counter_checkout_hold = 'terminal' THEN 1 ELSE o.status END
        WHERE o.shopid = ? AND a.shopid = ? AND a.terminal_payment_id = ?
          AND o.payment_status = 'unpaid' AND o.stripe_terminal_payment_id IS NULL`,
       [paymentId, timestamp, shopId, shopId, paymentId],
@@ -617,8 +630,17 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
       [stripeChargeId, cardReceiptDetails, shopId, paymentId, providerPaymentId],
     );
     if (result.affectedRows !== 1) throw new Error("Terminal payment finalization incomplete");
-    if (loyalty) for (const allocation of allocations) await loyalty.settlePaidOrder({ connection: loyaltyConnection,
-      shopId: Number(shopId), orderId: allocation.order_id, paymentKey: `terminal:${paymentId}`, paidCents: allocation.amount_cents });
+    if (loyalty || heldOrder) {
+      const paymentLoyalty = loyalty || require("./m_loyalty").buildLoyalty();
+      for (const allocation of allocations) await paymentLoyalty.settlePaidOrder({ connection: loyaltyConnection,
+        shopId: Number(shopId), orderId: allocation.order_id, paymentKey: `terminal:${paymentId}`, paidCents: allocation.amount_cents });
+    }
+    if (heldOrder) {
+      await require("./m_checkout").finalizeReservations({
+        orderId: heldOrder.id, status: "commit", operator: heldOrder.operator,
+        existingReservationsOnly: true, connection,
+      });
+    }
     return { finalized: true };
   };
 
@@ -679,7 +701,7 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
 
   const finalizeStandalonePaymentSucceeded = async ({ shopId, paymentId,
     stripePaymentIntentId, providerPaymentId = stripePaymentIntentId, stripeChargeId = null, cardReceiptDetails = null, timestamp }) => {
-    const payment = await findPaymentSession({ shopId, paymentId, forUpdate: true });
+    const payment = await findPaymentSession({ shopId, paymentId, forUpdate: true, lockShop: !mollie });
     if (!payment || payment.payment_kind !== "standalone" || !providerPaymentId
       || payment[paymentIdColumn] !== providerPaymentId) throw new Error("Terminal payment cannot be finalized");
     if (payment.status === "succeeded") return { finalized: false };
@@ -691,6 +713,11 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
       [stripeChargeId, cardReceiptDetails, timestamp, shopId, paymentId, providerPaymentId],
     );
     if (result.affectedRows !== 1) throw new Error("Terminal payment finalization incomplete");
+    if (!mollie && payment.idempotency_key) {
+      await require("./m_cashRegisterSplit").completeCashRegisterPrepaymentForTerminalKey({
+        connection: loyaltyConnection, shopId, terminalKey: payment.idempotency_key,
+      });
+    }
     return { finalized: true };
   };
 
@@ -822,6 +849,10 @@ const buildStripeTerminalModule = ({ connection, lockContext = null, loyalty = n
       const adjusted = [];
       for (const allocation of allocations) {
         const order = orders.find(row => Number(row.id) === Number(allocation.orderId));
+        if (isHeldCounterTerminal(order)) {
+          adjusted.push(allocation);
+          continue;
+        }
         const gross = toCents(order.subtotal);
         const reward = await loyalty.getOrderDiscount({ connection: loyaltyConnection, shopId: Number(shopId), orderId: allocation.orderId,
           subtotalCents: gross, otherDiscountCents: gross - allocation.amountCents });

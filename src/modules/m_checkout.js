@@ -23,7 +23,9 @@ const { hashTrackingToken } = require("../helpers/deliveryTrackingToken");
 const { calculateDiscount } = require("../helpers/discount");
 const { LOYALTY_PAYMENT_METHOD, normalizePaymentMethod } = require("../helpers/paymentMethod");
 const { parseModulePermissions } = require("../helpers/staffPermissions");
-const { assertCheckoutPaymentAuthority } = require("../helpers/checkoutPaymentAuthority");
+const {
+  assertCheckoutPaymentAuthority, counterPaymentForbidden, getCounterCheckoutHold,
+} = require("../helpers/checkoutPaymentAuthority");
 const { registerMethod, recordRegisterSettlement } = require("./m_deliveryRegisterPayments");
 const { findQrCheckout, qrCheckoutView, recordQrCheckout } = require("./m_qrCheckoutRecovery");
 
@@ -85,6 +87,7 @@ const canonicalPayload = (input) => {
     payment_mode: typeof input.paymentMode === "string"
       ? input.paymentMode.trim().toLowerCase()
       : input.paymentMode,
+    ...(getCounterCheckoutHold(input.paymentMode) && { actor_id: input.actorId }),
     ...(input.verifiedCustomer && { customer_account_id: input.verifiedCustomer.customerId }),
     ...(input.loyaltyGiftRewardId && { loyalty_gift_reward_id: input.loyaltyGiftRewardId }),
     ...(input.loyaltyRewardId && { loyalty_reward_id: input.loyaltyRewardId, loyalty_confirmed: input.loyaltyConfirmed }),
@@ -136,6 +139,15 @@ const resolveCheckoutPaymentState = (paymentMode) => {
       payment: mollie ? "Carte bancaire - TPE Mollie" : "Carte bancaire - TPE Stripe",
       payment_status: "requires_payment",
       payment_provider: mollie ? "mollie_terminal" : "stripe_terminal",
+    };
+  }
+
+  const hold = getCounterCheckoutHold(comparablePaymentMode);
+  if (hold) {
+    return {
+      payment: hold === "split" ? "Mixte" : "Carte bancaire",
+      payment_status: "unpaid",
+      payment_provider: "counter",
     };
   }
 
@@ -208,6 +220,9 @@ const comparableChoiceIds = (values) => {
 };
 
 const normalizeCheckoutRequestBody = (body = {}, { paymentModeOverride } = {}) => {
+  if (paymentModeOverride === undefined && body.payment_mode === undefined && getCounterCheckoutHold(body.payment)) {
+    throw invalidRequest("payment_mode");
+  }
   const customer = body.customer && typeof body.customer === "object"
     ? {
       id: body.customer.id,
@@ -273,6 +288,9 @@ const normalizeCheckoutRequestBody = (body = {}, { paymentModeOverride } = {}) =
 
 const validateCheckoutInput = (input = {}, { preview = false } = {}) => {
   if (!isPositiveId(input.shopId)) throw invalidRequest("shop_id");
+  if (getCounterCheckoutHold(input.paymentMode) && (input.sessionSubject !== "staff" || input.fulfillmentType === "delivery")) {
+    throw counterPaymentForbidden();
+  }
   const publicServicePointSession = input.sessionSubject === "service_point";
   if (!publicServicePointSession && !isPositiveId(input.actorId)) {
     throw invalidRequest("actor_id");
@@ -427,6 +445,12 @@ const queryResult = async (connection, sql, params = []) => {
 };
 
 const sqlRepository = {
+  lockShopForCounterCheckout: ({ shopId, connection }) => queryResult(
+    connection,
+    "SELECT id FROM shop WHERE id = ? FOR UPDATE",
+    [shopId],
+  ),
+
   findUserById: ({ userId, shopId, connection }) => queryResult(
     connection,
     `SELECT id, shopid, username, access, status, module_permissions
@@ -456,7 +480,8 @@ const sqlRepository = {
 
   findOrderByToken: async ({ shopId, token, connection }) => {
     const [active] = await queryResult(connection,
-      `SELECT id, shopid, subtotal, payment_status, client_order_payload_hash, order_source, client_order_token
+      `SELECT id, shopid, subtotal, payment_status, client_order_payload_hash, order_source, client_order_token,
+              CASE WHEN counter_checkout_hold IS NOT NULL THEN ordernumber END AS ordernumber
        FROM orders WHERE shopid = ? AND client_order_token = ? LIMIT 1`, [shopId, token]);
     if (active && active.order_source !== "table_qr") return active;
     if (active && active.client_order_token !== token) return { id: active.id };
@@ -471,6 +496,14 @@ const sqlRepository = {
        FROM deliveries d JOIN delivery_events e ON e.shopid = d.shopid AND e.delivery_id = d.id
        AND e.event_type = 'checkout_created' WHERE d.shopid = ? AND d.client_order_token = ? LIMIT 1`, [shopId, token]);
     return durable || null;
+  },
+
+  findArchivedCounterCheckoutByToken: async ({ shopId, token, connection }) => {
+    const [archive] = await queryResult(connection,
+      `SELECT counter_checkout_payload_hash FROM archives
+       WHERE shopid = ? AND counter_checkout_token_hash = ? LIMIT 1`,
+      [shopId, crypto.createHash("sha256").update(token).digest("hex")]);
+    return archive || null;
   },
 
   getProducts: ({ shopId, productIds, connection }) => queryResult(
@@ -721,11 +754,11 @@ const buildCheckoutController = ({ checkout, preview = false, logger = console }
     const checkoutInput = {
       shopId: req.shopid,
       actorId: req.id,
+      ...(req.sessionSubject && { sessionSubject: req.sessionSubject }),
       ...normalized,
       ...(verifiedCustomer && { verifiedCustomer }),
     };
     if (req.sessionSubject === "service_point") {
-      checkoutInput.sessionSubject = "service_point";
       checkoutInput.servicePointId = req.servicePointId;
       checkoutInput.orderSource = req.orderSource;
     }
@@ -1025,16 +1058,21 @@ const buildCheckoutModule = ({
       throw invalidRequest('payment_mode');
     }
     const payloadHash = canonicalPayloadHash(checkout);
+    const hold = getCounterCheckoutHold(checkout.paymentMode);
     const isDelivery = checkout.fulfillmentType === "delivery";
     const publicWeb = checkout.sessionSubject === "service_point" && checkout.orderSource === "web";
     const deliveryReplay = connection => deliveryOrders.findCheckoutReplay({
       shopId: checkout.shopId, token: checkout.clientOrderToken, requestHash: payloadHash, connection,
     });
     const transactionWork = async (connection) => {
+      // Archiving takes the same shop lock before moving the token out of orders.
+      if (hold) await repository.lockShopForCounterCheckout({ shopId: checkout.shopId, connection });
+      const heldActor = hold ? await findCheckoutActor(checkout, connection) : null;
+      if (hold) assertCheckoutPaymentAuthority({ ...checkout, actor: heldActor });
       const qrOnline = !isDelivery && checkout.sessionSubject === 'service_point' && checkout.orderSource === 'table_qr'
         && ['stripe', 'mollie'].includes(checkout.paymentMode.toLowerCase()) && repository === sqlRepository;
       const guestPickup = customerPhone && publicWeb && !isDelivery && !checkout.verifiedCustomer;
-      if (qrOnline || checkout.loyaltyGiftRewardId || checkout.loyaltyRewardId || checkout.loyaltyMemberId || guestPickup) await queryResult(connection, 'SELECT id FROM shop WHERE id=? FOR UPDATE', [checkout.shopId]);
+      if (!hold && (qrOnline || checkout.loyaltyGiftRewardId || checkout.loyaltyRewardId || checkout.loyaltyMemberId || guestPickup)) await queryResult(connection, 'SELECT id FROM shop WHERE id=? FOR UPDATE', [checkout.shopId]);
       if (isDelivery) {
         await queryResult(connection, "SELECT id FROM shop WHERE id=? FOR UPDATE", [checkout.shopId]);
         if (checkout.paymentMode.toLowerCase().startsWith(COUNTER_PAY_BEFORE_PREFIX)) {
@@ -1057,6 +1095,17 @@ const buildCheckoutModule = ({
       if (existing) {
         if (isDelivery) throw new DomainError(409, "DELIVERY_IDEMPOTENCY_CONFLICT", "Checkout token is already used");
         return checkoutReplay(existing, checkout, payloadHash);
+      }
+      if (hold) {
+        const archive = await repository.findArchivedCounterCheckoutByToken({
+          shopId: checkout.shopId, token: checkout.clientOrderToken, connection,
+        });
+        if (archive) {
+          if (archive.counter_checkout_payload_hash !== payloadHash) {
+            throw new DomainError(409, "IDEMPOTENCY_KEY_REUSED", "The client order token was already used for another payload");
+          }
+          throw new DomainError(409, "COUNTER_CHECKOUT_CLOSED", "Cette commande est déjà encaissée et clôturée.");
+        }
       }
 
       if (checkout.loyaltyRewardId && !allowLegacyRewardCheckout) throw giftRequestRequired();
@@ -1106,12 +1155,13 @@ const buildCheckoutModule = ({
       const timestamp = formatDate(timestampDate);
       const paymentState = resolveCheckoutPaymentState(checkout.paymentMode);
       const pendingExternalPayment = ["stripe", "mollie", "stripe_terminal", "mollie_terminal"].includes(paymentState.payment_provider);
-      const actor = await findCheckoutActor(checkout, connection);
-      assertCheckoutPaymentAuthority({ ...checkout, actor });
+      const actor = heldActor || await findCheckoutActor(checkout, connection);
+      if (!hold) assertCheckoutPaymentAuthority({ ...checkout, actor });
       const takenBy = actor && isOrderTakerAccess(actor.access)
         ? { id: Number(actor.id), name: actor.username }
         : { id: null, name: null };
       const servicePoint = await findCheckoutPoint(checkout, connection);
+      if (hold && !["counter", "table"].includes(servicePoint.type)) throw counterPaymentForbidden();
       if (checkout.loyaltyGiftRewardId && checkout.sessionSubject === 'service_point'
         && !(checkout.orderSource === 'table_qr' || checkout.orderSource === 'web' || (checkout.orderSource === 'borne' && servicePoint.type === 'kiosk'))) {
         throw loyaltyForbidden();
@@ -1165,7 +1215,8 @@ const buildCheckoutModule = ({
           payment: paymentState.payment,
           payment_status: paymentState.payment_status,
           payment_provider: paymentState.payment_provider,
-          status: 1,
+          status: hold ? 0 : 1,
+          ...(hold && { counter_checkout_hold: hold }),
           created: timestamp,
           finished: timestamp,
           remark: checkout.customer.remark,
@@ -1288,6 +1339,9 @@ const buildCheckoutModule = ({
         await loyalty.attachProfileOrder({ ...loyaltyScope, customerId: phoneProfile.customer.id });
       }
       if (checkout.paymentMode === 'loyalty_zero_total' && total !== 0) throw invalidRequest('loyalty_zero_total');
+      if (hold && cents(total) <= 0) {
+        throw new DomainError(409, 'COUNTER_PAYMENT_AMOUNT_REQUIRED', 'Le montant à encaisser doit être positif.');
+      }
       const minimumOnlineCents = paymentState.payment_provider === 'mollie' ? input.minimumMollieAmountCents ?? 50 : 50;
       if ((checkout.loyaltyRewardId || loyaltyChannel === 'kiosk') && pendingExternalPayment && cents(total) < minimumOnlineCents) {
         throw new DomainError(409, 'LOYALTY_COUNTER_PAYMENT_REQUIRED', 'Use counter payment for this amount', { minimum_cents: minimumOnlineCents });
@@ -1295,14 +1349,14 @@ const buildCheckoutModule = ({
       if (paymentState.payment_provider === 'mollie') {
         await input.reserveMollieAttempt({ connection, checkout, orderId, total });
       }
-      if (!pendingExternalPayment && stockProductIds.length) {
+      if (!hold && !pendingExternalPayment && stockProductIds.length) {
         await finalizeReservations({ orderId, status: 'commit', operator: checkout.actorId, connection });
       }
       if (loyalty && paymentState.payment_status === 'paid') await loyalty.settlePaidOrder({ connection,
         shopId: checkout.shopId, orderId, paymentKey: `counter:${orderId}`, paidCents: Math.round(total * 100) });
       const result = {
         orderId,
-        ...(tableQr && repository === sqlRepository && { orderNumber }),
+        ...((hold || (tableQr && repository === sqlRepository)) && { orderNumber }),
         total,
         idempotent_replay: false,
         payment_status: paymentState.payment_status,

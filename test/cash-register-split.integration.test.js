@@ -8,8 +8,42 @@ const { buildCashRegisterSettlementModule } = require("../src/modules/m_cashRegi
 const { buildCashRegisterSettlementService } = require("../src/services/cashRegisterSettlements");
 const { buildStripeTerminalModule } = require("../src/modules/m_stripeTerminal");
 const { buildStripeTerminalPaymentService } = require("../src/services/stripeTerminalPayments");
+const { buildPaymentSummary } = require("../src/helpers/cashClosure");
 
 const localDb = process.env.DELIVERY_TEST_DATABASE_URL;
+
+test("prepaid express split archives the original ledger and is recoverable by checkout id", { skip: !localDb }, async () => {
+  const legacyDbPath = require.resolve("../src/config/db");
+  require.cache[legacyDbPath] = { exports: { query() { throw new Error("Use the disposable connection"); } } };
+  const { archiveOrderInTransaction } = require("../src/modules/m_orders");
+  await withDeliveryDatabase(async ({ pool, seedScenario, readRows }) => {
+    await seedScenario({ legacy: true });
+    await pool.query(`UPDATE orders SET status=0, payment_status='unpaid', order_source='pos',
+      payment_provider='counter', counter_checkout_hold='split', operator=10, taken_by_user_id=10 WHERE id=31`);
+    await pool.query(`INSERT INTO orderdetail (orderid, productid, qty, price, total) VALUES (31,21,1,12.50,12.50)`);
+    const transaction = createTransactionRunner(pool);
+    const context = { shopId: 7, cashierId: 10, orderId: 31 };
+    const archive = () => transaction(connection => archiveOrderInTransaction({ ...context, connection,
+      paymentMethod: "Ticket restaurant", discount: { discountType: "amount", discountValue: 1 } }));
+    await assert.rejects(archive(), { code: "COUNTER_PREPAYMENT_PENDING" });
+
+    const split = buildCashRegisterSplit({ connection: pool, transaction });
+    const add = (amountCents, paymentMethod) => split.add(context, { requestId: randomUUID(), amountCents, paymentMethod });
+    assert.equal((await add(500, "Espèces")).remainingCents, 750);
+    assert.equal((await add(750, "Carte bancaire")).paid, true);
+    await pool.query(`UPDATE orders SET status=3, operator=11 WHERE id=31`);
+    const closed = await archive();
+    assert.equal(closed.archive.payment, "Mixte");
+    assert.equal(Number(closed.archive.subtotal), 12.5);
+    assert.equal(closed.archive.counter_split_order_id, 31);
+    assert.equal((await readRows("SELECT id FROM orders WHERE id=31")).length, 0);
+    assert.equal((await split.get(context)).paid, true);
+    assert.deepEqual(buildPaymentSummary([closed.archive]), [
+      { payment: "Espèces", orders_count: 1, total: 5 },
+      { payment: "Carte bancaire", orders_count: 1, total: 7.5 },
+    ]);
+  });
+});
 
 test("the actual archive path closes a QR cash-register split exactly once", { skip: !localDb }, async () => {
   const legacyDbPath = require.resolve("../src/config/db");

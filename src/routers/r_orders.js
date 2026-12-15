@@ -11,6 +11,7 @@ const routers = express.Router();
 
 routers
   .get("/orders", authentication, orders.allOrder)
+  .get("/cash-register/terminal-prepayments/:id", authentication, authorizeCashRegister, orders.terminalPrepayment)
   .get("/orders/:id/edit", authentication, orderEditing.getEditableOrder)
   .patch("/orders/:id/items", authentication, orderEditing.amendOrder)
   .get("/detailorder/:id", authentication, orders.detailOrder)

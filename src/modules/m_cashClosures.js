@@ -113,7 +113,7 @@ const getArchivedOrdersForPeriod = ({ shopId, openedAt, closedAt, connection = p
   params.push(closedAt);
 
   return queryResult(
-    `SELECT archives.*, settlements.payment_parts, CAST(archives.delivery_id AS CHAR) AS delivery_id,
+    `SELECT archives.*, COALESCE(archives.payment_parts, settlements.payment_parts) AS payment_parts, CAST(archives.delivery_id AS CHAR) AS delivery_id,
             DATE_FORMAT(archives.archived_at, '%Y-%m-%d %H:%i:%s.%f') AS archived_at
      FROM archives
      LEFT JOIN cash_register_settlements settlements

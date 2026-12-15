@@ -51,6 +51,43 @@ const hasShopFilter = (call, alias, shopId) => {
       assert(!realistic.calls.some((call) => /UPDATE orders/.test(call.sql)));
     }
   }
+  for (const [hold, actor, cents, accepted] of [
+    ["terminal", userId, 1200, true],
+    ["terminal", userId, 1000, false],
+    ["terminal", userId + 1, 1200, false],
+    ["split", userId, 1200, false],
+  ]) {
+    const held = makeStore((sql) => {
+      if (/FROM stripe_terminal_readers r/.test(sql)) return [reader];
+      if (/FROM orders o/.test(sql)) return [{ id: 21, shopid: shopId, status: 0, operator: actor,
+        counter_checkout_hold: hold, payment_provider: "counter", payment_status: "unpaid", subtotal: "12.00" }];
+      if (/FROM stripe_terminal_payment_orders a/.test(sql)) return /SELECT a\.\*/.test(sql)
+        ? [{ order_id: 21, amount_cents: cents }] : [];
+      if (/FROM stripe_terminal_payments p/.test(sql)) return /status IN/.test(sql) ? [] : [{
+        id: 42, shopid: shopId, cashier_user_id: userId, stripe_payment_intent_id: "pi_held", status: "processing",
+      }];
+      if (/FROM order_stock_reservations|FROM loyalty_orders|FROM orders WHERE shopid/.test(sql)) return [];
+      return { affectedRows: 1 };
+    });
+    const reserve = () => held.store.lockReaderAndOrders({ shopId, userId, orderIds: [21] });
+    const settle = () => held.store.finalizePaymentSucceeded({
+      shopId, paymentId: 42, stripePaymentIntentId: "pi_held", timestamp: new Date(),
+    });
+    if (hold === "terminal" && actor === userId) {
+      assert.strictEqual((await reserve()).orders[0].status, 0);
+    } else {
+      await assert.rejects(reserve, /Invalid Terminal order selection/);
+    }
+    if (accepted) {
+      assert.deepStrictEqual(await settle(), { finalized: true });
+      const update = held.calls.find(({ sql }) => /UPDATE orders/.test(sql));
+      assert.match(update.sql, /o\.status = CASE WHEN o\.status = 0 AND o\.counter_checkout_hold = 'terminal' THEN 1 ELSE o\.status END/);
+      assert(held.calls.some(({ sql }) => /FROM order_stock_reservations/.test(sql)));
+    } else {
+      await assert.rejects(settle, /Terminal order finalization incomplete/);
+      assert(!held.calls.some(({ sql }) => /UPDATE orders/.test(sql)));
+    }
+  }
   for (const status of [1, 2, 3, 4]) {
     const delivery = makeStore((sql) => {
       if (/FROM stripe_terminal_readers r/.test(sql)) return [reader];

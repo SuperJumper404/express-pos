@@ -156,13 +156,15 @@ const buildSqlLoyaltyRepository = ({ pool = require('../config/dbPool') } = {}) 
     'INSERT IGNORE INTO loyalty_wallet_jobs (shopid,member_id,revision,next_attempt_at,created_at) VALUES (?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())', [shopId, memberId, revision]),
   async expired({ connection, now }) {
     const [rows] = await connection.query(`SELECT shopid,order_id FROM loyalty_orders l WHERE l.status='reserved' AND l.reservation_expires_at < ?
-      AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.shopid=l.shopid AND o.id=l.order_id AND o.payment_status='requires_payment')
+      AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.shopid=l.shopid AND o.id=l.order_id
+        AND (o.payment_status='requires_payment' OR (o.status=0 AND o.counter_checkout_hold IS NOT NULL AND o.payment_status='unpaid')))
       AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.shop_id=l.shopid AND p.order_id=l.order_id AND p.status IN ('pending','processing'))
       AND NOT EXISTS (SELECT 1 FROM stripe_terminal_payment_orders a JOIN stripe_terminal_payments p ON p.id=a.terminal_payment_id
         WHERE a.shopid=l.shopid AND a.order_id=l.order_id AND p.status IN ('creating','processing')) LIMIT 100`, [sqlTime(now)]); return rows;
   },
   async paymentBusy({ shopId, orderId, connection }) {
-    const [[row]] = await connection.query(`SELECT EXISTS(SELECT 1 FROM orders WHERE shopid=? AND id=? AND payment_status='requires_payment')
+    const [[row]] = await connection.query(`SELECT EXISTS(SELECT 1 FROM orders WHERE shopid=? AND id=?
+      AND (payment_status='requires_payment' OR (status=0 AND counter_checkout_hold IS NOT NULL AND payment_status='unpaid')))
       OR EXISTS(SELECT 1 FROM stripe_terminal_payment_orders a JOIN stripe_terminal_payments p ON p.id=a.terminal_payment_id AND p.shopid=a.shopid
         WHERE a.shopid=? AND a.order_id=? AND p.status IN ('creating','processing')) AS busy`, [shopId, orderId, shopId, orderId]);
     return !!Number(row.busy);

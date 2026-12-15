@@ -111,7 +111,7 @@ const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore, r
     const cashierUserId = positiveId(input.cashierUserId);
     const paymentId = positiveId(input.paymentId);
     const session = forUpdate && input.paymentKind === "standalone"
-      ? await store.findPaymentSession({ shopId, paymentId, forUpdate: true })
+      ? await store.findPaymentSession({ shopId, paymentId, forUpdate: true, lockShop: true })
       : forUpdate
       ? (await store.lockPaymentSession({ shopId, paymentId })).payment
       : await store.findPaymentSession({ shopId, paymentId });
@@ -387,6 +387,8 @@ const buildStripeTerminalPaymentService = ({ stripe, terminalStore, shopStore, r
       const { reader, orders, activePayment } = locked;
       if (orders.some(order => order.delivery_id != null || order.fulfillment_type === "delivery")
         && Number(input.discountValue || 0) !== 0) fail("DELIVERY_REQUOTE_REQUIRED");
+      if (orders.some(order => Number(order.status) === 0 && order.counter_checkout_hold === "terminal")
+        && Number(input.discountValue || 0) !== 0) fail("TERMINAL_INVALID_INPUT");
       if (activePayment) {
         if (activePayment.payment_kind === "standalone") fail("TERMINAL_READER_BUSY");
         if (input.courierDelivery) {

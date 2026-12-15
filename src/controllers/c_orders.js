@@ -20,6 +20,7 @@ const { trustedDeliveryStaff, isNewDelivery } = require("../modules/m_deliveryTr
 const { normalizeDeliveryAddress } = require("../services/deliveryAddressViews");
 
 const { custom, success, failed } = require("../helpers/response");
+const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
 const { envJWTKEY } = require("../helpers/env");
 const { isMissing, parseMoney } = require("../helpers/money");
@@ -240,6 +241,49 @@ const readOrders = async (req, res, servicePointId) => {
 exports.allOrder = async (req, res) => {
   return readOrders(req, res);
 };
+exports.terminalPrepayment = async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const orderId = Number(req.params.id);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+    return custom(res, 404, "Commande introuvable.", null, null);
+  }
+
+  try {
+    const [[order]] = await pool.query(
+      `SELECT o.id, o.ordernumber, o.status, o.customer, o.subtotal, o.subtotal_before_discount,
+              o.discount_type, o.discount_value, o.discount_amount, o.is_takeaway,
+              o.created, o.finished, o.payment, o.payment_status, o.payment_provider,
+              o.operator, o.taken_by_user_id, o.taken_by_name, o.service_point_id,
+              o.order_source, o.remark, service_point.name AS service_point_name,
+              o.stripe_terminal_payment_id,
+              IF(terminal.status = 'succeeded', allocation.amount_cents, NULL) AS stripe_terminal_amount_cents,
+              terminal.mollie_payment_id AS provider_payment_id,
+              terminal.mollie_terminal_id AS provider_terminal_id,
+              terminal.reader_label AS terminal_reader_label,
+              pending.id AS pending_terminal_payment_id, pending.provider AS terminal_provider
+       FROM orders o
+       LEFT JOIN service_points service_point ON service_point.id = o.service_point_id AND service_point.shopid = o.shopid
+       LEFT JOIN stripe_terminal_payments pending ON pending.shopid = o.shopid AND pending.id = (
+         SELECT active.id FROM stripe_terminal_payment_orders a
+         JOIN stripe_terminal_payments active ON active.id = a.terminal_payment_id AND active.shopid = a.shopid
+         WHERE a.shopid = o.shopid AND a.order_id = o.id AND active.status IN ('creating', 'processing')
+         ORDER BY active.id DESC LIMIT 1)
+       LEFT JOIN stripe_terminal_payment_orders allocation ON allocation.order_id = o.id
+         AND allocation.shopid = o.shopid AND allocation.terminal_payment_id = o.stripe_terminal_payment_id
+       LEFT JOIN stripe_terminal_payments terminal ON terminal.id = allocation.terminal_payment_id
+         AND terminal.shopid = allocation.shopid
+       WHERE o.shopid = ? AND o.id = ? AND COALESCE(o.taken_by_user_id, o.operator) = ?
+         AND o.counter_checkout_hold = 'terminal'`,
+      [req.shopid, orderId, req.id],
+    );
+    return order
+      ? success(res, "Commande trouvée.", null, order)
+      : custom(res, 404, "Commande introuvable.", null, null);
+  } catch (error) {
+    return failed(res, "Impossible de charger l’encaissement.", "TERMINAL_INTERNAL_ERROR");
+  }
+};
+
 exports.ordersbyUserId = async (req, res) => {
   return readOrders(req, res, req.query.servicePointId || req.query.userId || null);
 };
@@ -476,6 +520,11 @@ exports.addDetailOrder = (req, res) => {
       .then((orders) => {
         if (!orders.length) return custom(res, 404, "Commande introuvable.", null, null);
         const order = orders[0];
+        if (order.counter_checkout_hold) {
+          return custom(res, 409, "Cette commande doit être modifiée depuis la caisse.", null, {
+            code: "COUNTER_PREPAYMENT_PENDING",
+          });
+        }
         if (order.delivery_id != null || order.fulfillment_type === "delivery") {
           return custom(res, 409, "Utilisez le checkout pour une livraison.", null, {
             code: "DELIVERY_CHECKOUT_REQUIRED",
@@ -664,7 +713,9 @@ const buildArchiveOrderController = ({
       if (error instanceof DomainError) return custom(res, error.status, error.message, null, { code: error.code });
       return failed(res, "Impossible d'archiver la commande payee sur le terminal.");
     }
-    if (error instanceof DomainError && ["STRIPE_PAYMENT_NOT_SETTLED", "MOLLIE_PAYMENT_NOT_SETTLED"].includes(error.code)) {
+    if (error instanceof DomainError && [
+      "STRIPE_PAYMENT_NOT_SETTLED", "MOLLIE_PAYMENT_NOT_SETTLED", "COUNTER_PREPAYMENT_PENDING", "COUNTER_PREPAYMENT_NOT_FINISHED",
+    ].includes(error.code)) {
       return custom(res, error.status, error.message, null, { code: error.code });
     }
     if (String(error.message || "").includes("Moyen de paiement requis")) {
