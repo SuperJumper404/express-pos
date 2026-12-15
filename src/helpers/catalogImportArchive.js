@@ -8,7 +8,7 @@ const MAX_ARCHIVE_BYTES = 25 * MiB;
 const MAX_CATALOG_BYTES = 2 * MiB;
 const MAX_IMAGE_BYTES = 5 * MiB;
 const MAX_EXPANDED_BYTES = 60 * MiB;
-const MAX_ASSETS = 120;
+const MAX_ASSETS = 160;
 const MAX_ARCHIVE_ENTRIES = 400;
 const IMAGE_TYPES = new Map([
   [".jpg", { extension: ".jpg", contentType: "image/jpeg" }],

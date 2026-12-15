@@ -60,6 +60,7 @@ const normalizeCatalogImport = (input) => {
       ref: reference(variant.ref, name),
       name: string(variant.name, `Nom de taille de ${name}`, 255),
       priceCents: price(variant.priceCents, name),
+      image: imagePath(variant.image, variant.name),
     }));
     const options = normalizeList(item.options ?? [], `Étapes de ${name}`, MAX_STEPS, (step) => {
       const stepName = string(step.name, `Nom d’étape de ${name}`, 255);
@@ -106,6 +107,7 @@ const normalizeCatalogImport = (input) => {
 };
 
 const exactName = (left, right) => left?.trim().normalize("NFC") === right?.trim().normalize("NFC");
+const variantNameKey = (name) => name?.trim().normalize("NFC").toLowerCase();
 const latestPosition = (items) => items.reduce((largest, item) => Math.max(largest, item.position ?? -1), -1);
 const matchChoices = (step, ref, predicate) => {
   const attached = step?.choices ?? [];
@@ -124,6 +126,7 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
   const issues = [];
   const changes = [];
   const imageTargets = [];
+  const notes = [...catalog.notes];
   const issue = (key, message, candidates) => issues.push({ key, message, ...(candidates ? { candidates } : {}) });
   const create = (key, label, after) => changes.push({ key, label, action: "create", ...(after === undefined ? {} : { after }) });
   const updatePrice = (key, label, before, after) => {
@@ -259,7 +262,7 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
           const key = `price:${item.ref}:${variant.ref}`;
           const label = `${item.name} · ${variant.name}`;
           const current = resolve(key, label, matchChoices(oldSize, variant.ref,
-            (choice) => choice.choiceType === "simple" && exactName(choice.name, variant.name)));
+            (choice) => choice.choiceType === "simple" && variantNameKey(choice.name) === variantNameKey(variant.name)));
           if (current === undefined) return null;
           if (current && claimed.has(current.templateId)) {
             issue(key, `Plusieurs variantes correspondent à « ${label} ».`);
@@ -270,10 +273,12 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
           const before = alreadyAssigned ? old.basePriceCents + current.extraPriceCents : null;
           if (before === null) create(key, label, variant.priceCents);
           else updatePrice(key, label, before, variant.priceCents);
+          const imageKey = `choice:${item.ref}:${VARIANT_STEP_REF}:${variant.ref}`;
+          imageTarget(imageKey, label, "choice", current, variant.image);
           return {
             id: alreadyAssigned ? current.id : null, templateId: current?.templateId ?? null, ref: current?.ref ?? variant.ref,
-            name: variant.name, position: alreadyAssigned ? current.position : choicePosition++,
-            total: variant.priceCents, previousExtraPriceCents: current?.extraPriceCents ?? null,
+            name: current?.name ?? variant.name, position: alreadyAssigned ? current.position : choicePosition++,
+            total: variant.priceCents, previousExtraPriceCents: current?.extraPriceCents ?? null, imageKey,
           };
         }).filter(Boolean);
         for (const current of currentChoices.filter(({ templateId }) => !claimed.has(templateId))) {
@@ -287,6 +292,35 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
         sizeWrite.choices = desired.map(({ total, ...entry }) => ({
           ...entry, extraPriceCents: total - productWrite.basePriceCents,
         }));
+        const shared = snapshot.sharedVariants;
+        const alreadyHasSharedStep = shared && currentSteps.some((step) => step.templateId === shared.id);
+        const merge = oldSize?.canShareVariants && !alreadyHasSharedStep && currentChoices.length > 0
+          && new Set(currentChoices.map((choice) => variantNameKey(choice.name))).size === currentChoices.length;
+        sizeWrite.mergeVariants = Boolean(merge);
+        sizeWrite.shareVariants = !oldSize || oldSize.sharedVariants || Boolean(merge);
+        if (sizeWrite.shareVariants) {
+          const added = sizeWrite.choices.filter((choice) => merge || choice.templateId === null);
+          const names = sizeWrite.choices.map((choice) => variantNameKey(choice.name));
+          if (added.length && names.length !== new Set(names).size) {
+            issue(sizeKey, `Plusieurs tailles portent le même nom pour « ${item.name} ».`);
+          }
+          if (!oldSize && alreadyHasSharedStep) {
+            issue(sizeKey, `Vérifiez l’étape Taille déjà associée à « ${item.name} ».`);
+          }
+          if (shared && (!oldSize || merge) && !shared.active) {
+            issue(sizeKey, "L’étape Taille partagée est désactivée. Réactivez-la avant d’ajouter ces tailles.");
+          }
+          for (const choice of added) {
+            const matches = shared?.choices.filter((saved) => variantNameKey(saved.name) === variantNameKey(choice.name)) ?? [];
+            if (matches.length > 1 || (matches.length === 1 && !matches[0].active)) {
+              issue(`price:${item.ref}:${choice.ref}`, `Vérifiez le choix « ${choice.name} » dans l’étape Taille partagée.`);
+            }
+          }
+        }
+        if (merge) changes.push({ key: sizeKey, label: `${item.name} · Réutiliser l’étape Taille partagée`, action: "update" });
+        if (oldSize?.ref === VARIANT_STEP_REF && !sizeWrite.shareVariants) {
+          notes.push({ section: item.name, note: "L’étape Taille existante reste associée à ce produit." });
+        }
       }
     }
 
@@ -357,7 +391,7 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
   }
 
   const revision = createHash("sha256").update(JSON.stringify({ catalog, snapshot, resolutions })).digest("hex");
-  return { revision, changes, issues, imageTargets, notes: catalog.notes, operations };
+  return { revision, changes, issues, imageTargets, notes, operations };
 };
 
-module.exports = { normalizeCatalogImport, planCatalogImport };
+module.exports = { normalizeCatalogImport, planCatalogImport, VARIANT_STEP_REF, variantNameKey };

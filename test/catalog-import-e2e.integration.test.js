@@ -61,7 +61,7 @@ test("pizza catalogue imports into MySQL with both real multipart photo workflow
   const { createTransactionRunner } = require("../src/helpers/withTransaction");
   const { buildAuthentication, authAdmin } = require("../src/helpers/middleware/auth");
   const { createCatalogImportStore } = require("../src/modules/m_catalogImport");
-  const { getResolvedProductConfigurations } = require("../src/modules/m_customizations");
+  const { getResolvedProductConfigurations, listCustomizationSteps, updateDefaultCustomizationOrder } = require("../src/modules/m_customizations");
   const { createCatalogImportRouter } = require("../src/routers/r_catalogImport");
 
   const pool = mysql.createPool(database);
@@ -143,6 +143,7 @@ test("pizza catalogue imports into MySQL with both real multipart photo workflow
   const directImages = {
     "product:calzone": { assetId: directPhoto.id, replace: false },
     "choice:calzone:garniture:jambon": { assetId: directPhoto.id, replace: false },
+    "choice:calzone:@variants:junior": { assetId: directPhoto.id, replace: false },
   };
   const directPreview = await (await request("/" + originalDraft.draftId + "/preview", { body: { images: directImages } })).json();
   await confirm(directPreview, directImages);
@@ -153,14 +154,18 @@ test("pizza catalogue imports into MySQL with both real multipart photo workflow
   assert.equal(categories.length, 1);
   assert.equal(categories[0].name, expected.categories[0].name);
   assert.ok(actualProducts.every(product => product.categoryid === categories[0].id));
-  const [sizeRows] = await pool.query(
-    "SELECT p.catalog_ref, p.price, c.name, pc.extra_price " +
+  const readSizes = async () => (await pool.query(
+    "SELECT p.catalog_ref, p.price, c.name, pc.extra_price, ps.step_id, c.id AS choice_id, " +
+    "ps.id AS assignment_id, pc.id AS selection_id " +
     "FROM products p JOIN product_customization_steps ps ON ps.product_id = p.id " +
     "JOIN customization_steps s ON s.id = ps.step_id " +
     "JOIN product_customization_step_choices pc ON pc.product_customization_step_id = ps.id " +
     "JOIN customization_step_choices c ON c.id = pc.step_choice_id " +
-    "WHERE p.shopid = ? AND s.name = 'Taille' AND pc.active = 1", [admin.shopId],
-  );
+    "WHERE p.shopid = ? AND s.name = 'Taille' AND pc.active = 1 ORDER BY ps.id, pc.id", [admin.shopId],
+  ))[0];
+  const sizeRows = await readSizes();
+  assert.equal(new Set(sizeRows.map(row => row.step_id)).size, 1);
+  assert.equal(new Set(sizeRows.map(row => row.choice_id)).size, 3);
   for (const product of expected.products) {
     const pricesBySize = new Map(sizeRows.filter(row => row.catalog_ref === product.ref).map(row => [
       row.name, Math.round((Number(row.price) + Number(row.extra_price)) * 100),
@@ -178,9 +183,36 @@ test("pizza catalogue imports into MySQL with both real multipart photo workflow
   const publicChoicePhoto = await fetch(base + "/imgchoices/" + jambon.image);
   assert.equal(publicChoicePhoto.status, 200);
   assert.deepEqual(Buffer.from(await publicChoicePhoto.arrayBuffer()), photoBytes);
+  const junior = configurations.get(firstCalzone.id).find(step => step.name === "Taille").choices[0];
+  assert.equal(junior.name, "Junior");
+  assert.equal(junior.image_kind, "choice");
+  const publicSizePhoto = await fetch(base + "/imgchoices/" + junior.image);
+  assert.equal(publicSizePhoto.status, 200);
+  assert.deepEqual(Buffer.from(await publicSizePhoto.arrayBuffer()), photoBytes);
+
+  // Recreate the old import layout for one pizza, retaining its product-level selection IDs.
+  const calzoneSizes = sizeRows.filter(row => row.catalog_ref === "calzone");
+  const calzoneStep = calzoneSizes[0];
+  const [legacy] = await pool.query(`
+    INSERT INTO customization_steps (shop_id, name, default_minimum_choices, default_maximum_choices, created)
+    VALUES (?, 'Taille', 1, 1, NOW())
+  `, [admin.shopId]);
+  await pool.query("UPDATE product_customization_steps SET step_id = ? WHERE id = ?", [legacy.insertId, calzoneStep.assignment_id]);
+  await pool.query("UPDATE catalog_import_steps SET step_id = ? WHERE product_id = ? AND step_id = ?",
+    [legacy.insertId, firstCalzone.id, calzoneStep.step_id]);
+  for (const option of calzoneSizes) {
+    const [copy] = await pool.query(`
+      INSERT INTO customization_step_choices (step_id, choice_type, name, created) VALUES (?, 'simple', ?, NOW())
+    `, [legacy.insertId, option.name]);
+    await pool.query("UPDATE product_customization_step_choices SET step_choice_id = ? WHERE id = ?", [copy.insertId, option.selection_id]);
+    await pool.query("UPDATE catalog_import_choices SET step_id = ?, choice_id = ? WHERE product_id = ? AND choice_id = ?",
+      [legacy.insertId, copy.insertId, firstCalzone.id, option.choice_id]);
+  }
 
   const zipDraft = await uploadZip(zipBytes);
   assert.deepEqual(zipDraft.preview.issues, []);
+  assert.ok(zipDraft.preview.changes.some(change => change.label === "Calzone · Réutiliser l’étape Taille partagée"));
+  assert.ok((await readSizes()).some(row => row.step_id === legacy.insertId));
   assert.equal(zipDraft.assets.length, 1);
   const zipPhoto = zipDraft.assets[0];
   const zipThumbnail = await request("/" + zipDraft.draftId + "/images/" + zipPhoto.id, { method: "GET" });
@@ -188,10 +220,20 @@ test("pizza catalogue imports into MySQL with both real multipart photo workflow
   assert.notDeepEqual(zipPhotoBytes, photoBytes);
   assert.equal(zipDraft.preview.imageTargets.find(target => target.key === "product:calzone").existingImage, firstCalzone.image);
   await confirm(zipDraft, { "product:calzone": { assetId: zipPhoto.id, replace: false } });
+  assert.deepEqual((await readSizes()).filter(row => row.catalog_ref === "calzone"), calzoneSizes);
+  const merged = await getResolvedProductConfigurations({ shopId: admin.shopId, productIds: [firstCalzone.id], connection: pool });
+  assert.equal(merged.get(firstCalzone.id).find(step => step.name === "Taille").choices[0].image, junior.image);
+  const shopSteps = await listCustomizationSteps(admin.shopId, pool);
+  assert.deepEqual(shopSteps.filter(step => step.name === "Taille").map(step => step.id), [calzoneStep.step_id]);
+  const stepIds = shopSteps.map(step => step.id);
+  const sorted = await createTransactionRunner(pool)(connection =>
+    updateDefaultCustomizationOrder({ shopId: admin.shopId, stepIds, connection }));
+  assert.deepEqual(sorted.step_ids, stepIds);
   assert.equal((await getCalzone()).image, firstCalzone.image);
   assert.equal((await readProducts()).length, 34);
 
   const replacementDraft = await uploadZip(zipBytes);
+  assert.ok(!replacementDraft.preview.changes.some(change => change.label.includes("Réutiliser l’étape Taille partagée")));
   await confirm(replacementDraft, { "product:calzone": { assetId: replacementDraft.assets[0].id, replace: true } });
   const secondCalzone = await getCalzone();
   assert.equal(secondCalzone.id, firstCalzone.id);
@@ -250,4 +292,20 @@ test("pizza catalogue imports into MySQL with both real multipart photo workflow
   assert.deepEqual(menuChoices.map(row => [row.linked_ref, Number(row.extra_price)]), [["salade-test", 2]]);
   assert.equal((await readProducts()).length, 36);
 
+  const subsetDraft = await uploadJson(Buffer.from(JSON.stringify({
+    schemaVersion: 1, currency: "EUR", categories: expected.categories,
+    products: [{
+      ref: "pizza-courte", name: "Pizza courte", categoryRef: expected.categories[0].ref,
+      variants: [{ ref: "junior", name: "Junior", priceCents: 500 }, { ref: "cheesy", name: "Méga Cheesy", priceCents: 900 }],
+    }],
+  })));
+  assert.deepEqual(subsetDraft.preview.issues, []);
+  await confirm(subsetDraft);
+  const subset = (await readSizes()).filter(row => row.catalog_ref === "pizza-courte");
+  assert.deepEqual(subset.map(row => row.name).sort(), ["Junior", "Méga Cheesy"]);
+  assert.ok(subset.every(row => row.step_id === calzoneStep.step_id));
+  assert.equal(subset.find(row => row.name === "Junior").choice_id, calzoneSizes.find(row => row.name === "Junior").choice_id);
+  const currentSteps = await getResolvedProductConfigurations({ shopId: admin.shopId, productIds: [firstCalzone.id], connection: pool });
+  assert.deepEqual(currentSteps.get(firstCalzone.id).find(step => step.name === "Taille").choices.map(choice => choice.name),
+    ["Junior", "Senior", "Méga"]);
 });
