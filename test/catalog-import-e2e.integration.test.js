@@ -308,4 +308,69 @@ test("pizza catalogue imports into MySQL with both real multipart photo workflow
   const currentSteps = await getResolvedProductConfigurations({ shopId: admin.shopId, productIds: [firstCalzone.id], connection: pool });
   assert.deepEqual(currentSteps.get(firstCalzone.id).find(step => step.name === "Taille").choices.map(choice => choice.name),
     ["Junior", "Senior", "Méga"]);
+
+  const uploadOptions = (products) => uploadJson(Buffer.from(JSON.stringify({
+    schemaVersion: 1, currency: "EUR", categories: expected.categories, products,
+  })));
+  const withSides = (ref, name, choices, stepName = "Accompagnement", stepRef = "side", maxChoices = 1) => ({
+    ref, name, categoryRef: expected.categories[0].ref,
+    variants: [{ ref: "standard", name: "Standard", priceCents: 500 }],
+    options: [{ ref: stepRef, name: stepName, minChoices: 0, maxChoices, choices }],
+  });
+  const fries = { ref: "fries", name: "Frites", extraPriceCents: 0 };
+  const wedges = { ref: "wedges", name: "Potatoes", extraPriceCents: 100 };
+  const one = withSides("pizza-side-one", "Pizza accompagnement 1", [fries, wedges]);
+  const two = withSides("pizza-side-two", "Pizza accompagnement 2", [
+    { ...wedges, ref: "potatoes", extraPriceCents: 200 }, fries,
+  ], "Accompagnement provisoire", "garniture", 2);
+  const three = withSides("pizza-side-three", "Pizza accompagnement 3", [wedges, fries]);
+  const four = withSides("pizza-side-four", "Pizza accompagnement 4", [fries]);
+  const sidesDraft = await uploadOptions([one, two, three, four]);
+  assert.deepEqual(sidesDraft.preview.issues, []);
+  assert.ok(sidesDraft.preview.changes.some(change => change.label === "Pizza accompagnement 3 · Accompagnement · Réutiliser l’étape partagée"));
+  const sidesPhoto = await (await request("/" + sidesDraft.draftId + "/images", {
+    body: postFile("potatoes.png", photoBytes, "images", "image/png"),
+  })).json();
+  await confirm(sidesDraft, { "choice:pizza-side-two:garniture:potatoes": { assetId: sidesPhoto.assets[0].id } });
+  const readSides = async () => (await pool.query(`
+    SELECT p.catalog_ref, ps.step_id, ps.id AS assignment_id, ps.maximum_choices,
+      c.id AS choice_id, c.name, pc.id AS selection_id, pc.extra_price, pc.active, cc.image
+    FROM products p
+    JOIN product_customization_steps ps ON ps.product_id = p.id
+    JOIN product_customization_step_choices pc ON pc.product_customization_step_id = ps.id
+    JOIN customization_step_choices c ON c.id = pc.step_choice_id
+    JOIN catalog_import_choices cc ON cc.product_id = p.id AND cc.choice_id = c.id
+    WHERE p.shopid = ? AND p.catalog_ref LIKE 'pizza-side-%'
+    ORDER BY p.catalog_ref, pc.position
+  `, [admin.shopId]))[0].map(row => ({ ...row }));
+  const beforeSides = await readSides();
+  const bySide = (rows, item) => rows.filter(row => row.catalog_ref === item.ref);
+  const primary = bySide(beforeSides, one)[0].step_id;
+  const oldDuplicate = bySide(beforeSides, two)[0].step_id;
+  assert.notEqual(primary, oldDuplicate);
+  assert.equal(bySide(beforeSides, three)[0].step_id, primary);
+  assert.notEqual(bySide(beforeSides, four)[0].step_id, primary);
+  assert.deepEqual(bySide(beforeSides, three).map(row => row.name), ["Potatoes", "Frites"]);
+  await pool.query("UPDATE customization_steps SET name = 'Accompagnement' WHERE id = ?", [oldDuplicate]);
+  two.options[0].name = "Accompagnement";
+  const mergeSidesDraft = await uploadOptions([two, one, three, four]);
+  assert.deepEqual(mergeSidesDraft.preview.issues, []);
+  assert.ok(mergeSidesDraft.preview.changes.some(change => change.label === "Pizza accompagnement 2 · Accompagnement · Réutiliser l’étape partagée"));
+  assert.deepEqual(await readSides(), beforeSides);
+  await confirm(mergeSidesDraft);
+  const afterSides = await readSides();
+  assert.deepEqual(bySide(afterSides, two), bySide(beforeSides, two).map(row => ({
+    ...row, step_id: primary, choice_id: bySide(beforeSides, one).find(choice => choice.name === row.name).choice_id,
+  })));
+  assert.ok(bySide(afterSides, two)[0].image);
+  assert.ok(!(await listCustomizationSteps(admin.shopId, pool)).some(step => step.id === oldDuplicate));
+
+  three.options[0].choices = [...three.options[0].choices, { ref: "sauce", name: "Sauce", extraPriceCents: 50 }];
+  const separateDraft = await uploadOptions([three]);
+  assert.deepEqual(separateDraft.preview.issues, []);
+  await confirm(separateDraft);
+  const separateSides = await readSides();
+  assert.deepEqual(bySide(separateSides, one), bySide(afterSides, one));
+  assert.deepEqual(bySide(separateSides, two), bySide(afterSides, two));
+  assert.deepEqual(bySide(separateSides, three).map(row => row.name), ["Potatoes", "Frites", "Sauce"]);
 });

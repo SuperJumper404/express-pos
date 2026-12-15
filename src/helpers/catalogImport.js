@@ -119,6 +119,62 @@ const matchChoices = (step, ref, predicate) => {
 };
 const sameTarget = (left, right) => left.id == null || right.id == null ? left.ref === right.ref : left.id === right.id;
 
+const optionChoiceIdentity = (choice) => JSON.stringify(
+  choice.linkedProductId != null ? ["product_id", choice.linkedProductId]
+    : choice.linkedProductRef ? ["product_ref", choice.linkedProductRef]
+      : ["simple", choice.name.trim().normalize("NFC")],
+);
+
+const optionSignature = (name, choices) => {
+  const identities = new Set(choices.map(optionChoiceIdentity));
+  if (!identities.size || identities.size !== choices.length) return null;
+  return JSON.stringify([name.trim().normalize("NFC"), [...identities].sort()]);
+};
+
+const existingOptionGroups = (products) => {
+  const groups = new Map();
+  for (const product of products) {
+    for (const step of product.steps ?? []) {
+      if (!step.canShareOptions) continue;
+      const signature = optionSignature(step.name, step.choices);
+      if (!signature) continue;
+      const options = groups.get(signature) ?? [];
+      if (!options.some((group) => group.id === step.templateId)) {
+        options.push({
+          id: step.templateId,
+          choices: new Map(step.choices.map((choice) => [optionChoiceIdentity(choice), choice.templateId])),
+        });
+        groups.set(signature, options);
+      }
+    }
+  }
+  for (const groupsForSignature of groups.values()) groupsForSignature.sort((first, second) => first.id - second.id);
+  return groups;
+};
+
+const shareOptionStep = ({ step, current, groups, usedGroups, existingTemplates }) => {
+  if (current && !current.canShareOptions) return;
+  const claimed = new Set(step.choices.map((choice) => choice.id));
+  const choices = [...step.choices, ...(current?.choices ?? []).filter((choice) => !claimed.has(choice.id))
+    .map((choice) => ({ ...choice, previousExtraPriceCents: choice.extraPriceCents }))];
+  const signature = optionSignature(step.name, choices);
+  if (!signature) return;
+  const grouped = groups.get(signature) ?? [];
+  let destination = grouped.find((group) => !usedGroups.has(group)
+    && (group.id === current?.templateId || !existingTemplates.has(group.id)));
+  if (current && destination?.id === current.templateId) return;
+  const reused = Boolean(destination);
+  if (!destination) {
+    destination = { id: null, choices: new Map() };
+    grouped.push(destination);
+    groups.set(signature, grouped);
+  }
+  usedGroups.add(destination);
+  step.sharedOption = destination;
+  if (current) step.choices = choices;
+  return { reused };
+};
+
 const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) => {
   const catalog = normalizeCatalogImport(rawCatalog);
   requireObject(resolutions, "Les correspondances");
@@ -127,6 +183,7 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
   const changes = [];
   const imageTargets = [];
   const notes = [...catalog.notes];
+  const optionGroups = existingOptionGroups(snapshot.products);
   const issue = (key, message, candidates) => issues.push({ key, message, ...(candidates ? { candidates } : {}) });
   const create = (key, label, after) => changes.push({ key, label, action: "create", ...(after === undefined ? {} : { after }) });
   const updatePrice = (key, label, before, after) => {
@@ -229,6 +286,8 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
     };
     operations.products.push(productWrite);
     const currentSteps = old?.steps ?? [];
+    const existingTemplates = new Set(currentSteps.map((step) => step.templateId));
+    const usedOptionGroups = new Set();
     let stepPosition = latestPosition(currentSteps) + 1;
     const claimedStepIds = new Set();
 
@@ -296,7 +355,6 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
         const alreadyHasSharedStep = shared && currentSteps.some((step) => step.templateId === shared.id);
         const merge = oldSize?.canShareVariants && !alreadyHasSharedStep && currentChoices.length > 0
           && new Set(currentChoices.map((choice) => variantNameKey(choice.name))).size === currentChoices.length;
-        sizeWrite.mergeVariants = Boolean(merge);
         sizeWrite.shareVariants = !oldSize || oldSize.sharedVariants || Boolean(merge);
         if (sizeWrite.shareVariants) {
           const added = sizeWrite.choices.filter((choice) => merge || choice.templateId === null);
@@ -379,14 +437,29 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
         else create(choiceKey, choiceLabel, extraPriceCents);
         imageTarget(choiceKey, choiceLabel, "choice", matched, choice.image);
         stepWrite.choices.push({
-          id: alreadyAssigned ? matched.id : null, templateId: matched?.templateId ?? null, ref: matched?.ref ?? choice.ref, name: choice.name,
-          position: alreadyAssigned ? matched.position : choicePosition++, linkedProductRef: choice.productRef, linkedProductId: linked?.id ?? null,
+          id: alreadyAssigned ? matched.id : null, templateId: matched?.templateId ?? null, ref: matched?.ref ?? choice.ref,
+          name: matched?.name ?? choice.name,
+          position: alreadyAssigned ? matched.position : choicePosition++, linkedProductRef: choice.productRef,
+          linkedProductId: linked?.id ?? matched?.linkedProductId ?? null,
           extraPriceCents, previousExtraPriceCents: matched?.extraPriceCents ?? null, imageKey: choiceKey,
         });
       }
       const activeCount = currentChoices.filter((choice) => choice.active).length
         + stepWrite.choices.filter((choice) => choice.id === null).length;
       if (activeCount < stepWrite.minChoices) issue(stepKey, `Ajoutez assez de choix pour atteindre le minimum de « ${label} ».`);
+      // Reassigning a template must preserve the order already chosen for this product and its step name.
+      if (old?.customizationOrderMode === "default" || (current && !exactName(current.name, step.name))) continue;
+      const sharing = shareOptionStep({
+        step: stepWrite, current, groups: optionGroups, usedGroups: usedOptionGroups, existingTemplates,
+      });
+      if (sharing?.reused || (sharing && current)) {
+        const change = {
+          key: stepKey, label: `${label} · ${sharing.reused ? "Réutiliser l’étape partagée" : "Créer une étape pour ses choix"}`,
+          action: current ? "update" : "match",
+        };
+        if (current) changes.push(change);
+        else Object.assign(changes.find((row) => row.key === stepKey), change);
+      }
     }
   }
 
@@ -394,4 +467,4 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
   return { revision, changes, issues, imageTargets, notes, operations };
 };
 
-module.exports = { normalizeCatalogImport, planCatalogImport, VARIANT_STEP_REF, variantNameKey };
+module.exports = { normalizeCatalogImport, optionChoiceIdentity, planCatalogImport, VARIANT_STEP_REF, variantNameKey };

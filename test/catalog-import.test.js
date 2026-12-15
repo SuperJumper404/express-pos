@@ -202,3 +202,29 @@ test("attaches an existing unassigned choice from a shared step instead of recre
   assert.equal(step.choices[0].extraPriceCents, 150);
   assert.deepEqual(result.issues, []);
 });
+
+test("shares an option only for the same name and the same choice identities", () => {
+  const stage = (ref, name, productRef) => ({
+    ref, name, choices: [{ ref: "frites", name: "Frites", ...(productRef && { productRef }) }],
+  });
+  const configured = (ref, options) => product([size("standard", 900)], { ref, name: ref, options });
+  const plan = planCatalogImport({
+    catalog: catalog(
+      configured("one", [stage("side", "Accompagnement", "frites"), stage("side-2", "Accompagnement", "frites")]),
+      configured("two", [stage("garnish", "Accompagnement", "frites")]),
+      configured("three", [stage("side", "Garniture", "frites")]),
+      configured("four", [stage("side", "Accompagnement", "other-fries")]),
+      configured("five", [stage("side", "Accompagnement")]),
+      product([size("standard", 400)], { ref: "frites", name: "Frites" }),
+      product([size("standard", 400)], { ref: "other-fries", name: "Autres frites" }),
+    ),
+    snapshot: snapshot(),
+  });
+  assert.deepEqual(plan.issues, []);
+  const [one, two, three, four, five] = plan.operations.products;
+  assert.equal(one.steps[0].sharedOption, two.steps[0].sharedOption);
+  assert.notEqual(one.steps[0].sharedOption, one.steps[1].sharedOption);
+  assert.notEqual(one.steps[0].sharedOption, three.steps[0].sharedOption);
+  assert.notEqual(one.steps[0].sharedOption, four.steps[0].sharedOption);
+  assert.notEqual(one.steps[0].sharedOption, five.steps[0].sharedOption);
+});

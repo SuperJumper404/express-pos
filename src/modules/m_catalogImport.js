@@ -1,5 +1,5 @@
 const DomainError = require("../helpers/domainError");
-const { planCatalogImport, VARIANT_STEP_REF, variantNameKey } = require("../helpers/catalogImport");
+const { optionChoiceIdentity, planCatalogImport, VARIANT_STEP_REF, variantNameKey } = require("../helpers/catalogImport");
 
 const queryRows = async (connection, sql, parameters) => {
   const [rows] = await connection.query(sql, parameters);
@@ -19,7 +19,7 @@ const readCatalog = async (connection, shopId, { lock = false } = {}) => {
     SELECT id, catalog_ref, name, sort_order FROM category WHERE shopid = ? ORDER BY id${forUpdate}
   `, [shopId]);
   const products = await queryRows(connection, `
-    SELECT p.id, p.catalog_ref, p.name, p.categoryid, p.price, p.image, p.archived, p.sort_order
+    SELECT p.id, p.catalog_ref, p.name, p.categoryid, p.price, p.image, p.archived, p.sort_order, p.customization_order_mode
     FROM products p
     WHERE p.shopid = ?
     ORDER BY p.id${forUpdate}
@@ -28,9 +28,9 @@ const readCatalog = async (connection, shopId, { lock = false } = {}) => {
     SELECT ps.id, ps.product_id, ps.step_id, ps.position, ps.minimum_choices, ps.maximum_choices,
       ps.active, s.name, cs.ref, s.catalog_import_shared_variants,
       (s.catalog_import_shared_variants IS NULL AND s.active = 1 AND s.updated IS NULL
-        AND s.description IS NULL AND s.default_position IS NULL
-        AND s.default_minimum_choices = 1 AND s.default_maximum_choices = 1
-        AND s.allow_repeated_choices = 0 AND NOT EXISTS (
+        AND s.description IS NULL AND s.default_position IS NULL AND s.allow_repeated_choices = 0
+      ) AS unmodified_template,
+      (s.default_minimum_choices = 1 AND s.default_maximum_choices = 1 AND NOT EXISTS (
           SELECT 1 FROM product_customization_steps other WHERE other.step_id = s.id AND other.id <> ps.id
         )) AS can_share_variants
     FROM product_customization_steps ps
@@ -75,7 +75,8 @@ const readCatalog = async (connection, shopId, { lock = false } = {}) => {
     categories: categories.map((row) => ({ id: row.id, ref: row.catalog_ref, name: row.name, sortOrder: row.sort_order })),
     products: products.map((row) => ({
       id: row.id, ref: row.catalog_ref, name: row.name, categoryId: row.categoryid,
-      basePriceCents: toCents(row.price), image: row.image, archived: asBoolean(row.archived), sortOrder: row.sort_order, steps: [],
+      basePriceCents: toCents(row.price), image: row.image, archived: asBoolean(row.archived), sortOrder: row.sort_order,
+      customizationOrderMode: row.customization_order_mode, steps: [],
     })),
   };
   const productsById = new Map(result.products.map((item) => [item.id, item]));
@@ -85,7 +86,8 @@ const readCatalog = async (connection, shopId, { lock = false } = {}) => {
       id: row.id, templateId: row.step_id, ref: row.ref, name: row.name, position: row.position,
       minChoices: row.minimum_choices, maxChoices: row.maximum_choices, active: asBoolean(row.active), choices: [], templateChoices: [],
       sharedVariants: asBoolean(row.catalog_import_shared_variants),
-      canShareVariants: row.ref === VARIANT_STEP_REF && row.name === "Taille" && asBoolean(row.can_share_variants)
+      canShareOptions: Boolean(row.ref && row.ref !== VARIANT_STEP_REF && asBoolean(row.unmodified_template)),
+      canShareVariants: row.ref === VARIANT_STEP_REF && row.name === "Taille" && asBoolean(row.can_share_variants) && asBoolean(row.unmodified_template)
         && asBoolean(row.active) && row.minimum_choices === 1 && row.maximum_choices === 1,
     };
     productsById.get(row.product_id).steps.push(step);
@@ -95,9 +97,11 @@ const readCatalog = async (connection, shopId, { lock = false } = {}) => {
     const linked = row.choice_type === "linked_product";
     const step = stepsById.get(row.product_customization_step_id);
     const unassigned = row.id === null;
-    if (unassigned || linked || !row.name || !row.ref || row.image || row.updated || !asBoolean(row.template_active)) {
+    if (unassigned || !(linked ? row.linked_name : row.name) || !row.ref || row.image || row.updated || !asBoolean(row.template_active)) {
+      step.canShareOptions = false;
       step.canShareVariants = false;
     }
+    if (linked) step.canShareVariants = false;
     if (unassigned && !asBoolean(row.template_active)) continue;
     const target = unassigned ? step.templateChoices : step.choices;
     target.push({
@@ -121,6 +125,7 @@ const writeCatalog = async ({ connection, shopId, snapshot, plan, images }) => {
   let sharedVariantId = snapshot.sharedVariants?.id ?? null;
   const sharedChoices = new Map((snapshot.sharedVariants?.choices ?? []).filter((choice) => choice.active)
     .map((choice) => [variantNameKey(choice.name), choice.id]));
+  const replacedSteps = new Map();
   let categoryOrder = maxOrder(snapshot.categories);
   let productOrder = maxOrder(snapshot.products);
 
@@ -177,20 +182,24 @@ const writeCatalog = async ({ connection, shopId, snapshot, plan, images }) => {
         sharedVariantId = shared.insertId;
       }
       if (step.shareVariants) templateId = sharedVariantId;
-      if (stepId === null && templateId === null) {
+      else if (step.sharedOption) templateId = step.sharedOption.id;
+      if (templateId === null) {
         const template = await insert(connection, "customization_steps", {
           shop_id: shopId, name: step.name, default_minimum_choices: step.minChoices, default_maximum_choices: step.maxChoices,
         });
         templateId = template.insertId;
+        if (step.sharedOption) step.sharedOption.id = templateId;
       }
+      const move = stepId !== null && step.templateId !== templateId;
       if (stepId === null) {
         const assigned = await insert(connection, "product_customization_steps", {
           product_id: productId, step_id: templateId, position: step.position,
           minimum_choices: step.minChoices, maximum_choices: step.maxChoices,
         });
         stepId = assigned.insertId;
-      } else if (step.mergeVariants) {
+      } else if (move) {
         await queryRows(connection, "UPDATE product_customization_steps SET step_id = ? WHERE id = ?", [templateId, stepId]);
+        replacedSteps.set(step.templateId, templateId);
       }
       await queryRows(connection, `
         DELETE FROM catalog_import_steps
@@ -204,31 +213,32 @@ const writeCatalog = async ({ connection, shopId, snapshot, plan, images }) => {
 
       for (const choice of step.choices) {
         const approvedImage = choice.imageKey ? imageFor(images, choice.imageKey) : undefined;
-        const sharedChoiceName = step.shareVariants && variantNameKey(choice.name);
-        let choiceTemplateId = step.mergeVariants ? null : choice.templateId;
-        if (sharedChoiceName && choiceTemplateId === null) choiceTemplateId = sharedChoices.get(sharedChoiceName) ?? null;
+        const shared = step.shareVariants ? sharedChoices : step.sharedOption?.choices;
+        const identity = step.shareVariants ? variantNameKey(choice.name) : shared && optionChoiceIdentity(choice);
+        let choiceTemplateId = move ? null : choice.templateId;
+        if (shared && choiceTemplateId === null) choiceTemplateId = shared.get(identity) ?? null;
         if (choiceTemplateId === null) {
-          const linkedId = choice.linkedProductRef ? productIds.get(choice.linkedProductRef) : null;
+          const linkedId = choice.linkedProductId ?? (choice.linkedProductRef ? productIds.get(choice.linkedProductRef) : null);
           const template = await insert(connection, "customization_step_choices", {
             step_id: templateId, choice_type: linkedId ? "linked_product" : "simple",
             name: linkedId ? null : choice.name, linked_product_id: linkedId,
-            default_extra_price: inEuros(sharedChoiceName ? 0 : choice.extraPriceCents), default_position: choice.position,
+            default_extra_price: inEuros(step.shareVariants ? 0 : choice.extraPriceCents), default_position: choice.position,
           });
           choiceTemplateId = template.insertId;
-          if (sharedChoiceName) sharedChoices.set(sharedChoiceName, choiceTemplateId);
+          if (shared) shared.set(identity, choiceTemplateId);
         }
         if (choice.id === null) {
           await queryRows(connection, "INSERT INTO product_customization_step_choices SET ?", [{
             product_customization_step_id: stepId, step_choice_id: choiceTemplateId,
             extra_price: inEuros(choice.extraPriceCents), position: choice.position,
           }]);
-        } else if (step.mergeVariants || choice.previousExtraPriceCents !== choice.extraPriceCents) {
+        } else if (move || choice.previousExtraPriceCents !== choice.extraPriceCents) {
           await queryRows(connection, `
             UPDATE product_customization_step_choices SET step_choice_id = ?, extra_price = ?
             WHERE id = ? AND product_customization_step_id = ?
           `, [choiceTemplateId, inEuros(choice.extraPriceCents), choice.id, stepId]);
         }
-        if (step.mergeVariants && choice.id !== null) {
+        if (move && choice.id !== null) {
           await queryRows(connection, `
             UPDATE catalog_import_choices SET step_id = ?, choice_id = ?
             WHERE product_id = ? AND step_id = ? AND choice_id = ?
@@ -246,13 +256,15 @@ const writeCatalog = async ({ connection, shopId, snapshot, plan, images }) => {
           `, [productId, templateId, choiceTemplateId, choice.ref, approvedImage || null]);
         }
       }
-      if (step.mergeVariants) {
-        await queryRows(connection, `
-          UPDATE customization_steps SET active = 0, catalog_import_replaced_by = ?, updated = NOW()
-          WHERE id = ? AND shop_id = ?
-        `, [templateId, step.templateId, shopId]);
-      }
     }
+  }
+  for (const [previous, replacement] of replacedSteps) {
+    await queryRows(connection, `
+      UPDATE customization_steps SET active = 0, catalog_import_replaced_by = ?, updated = NOW()
+      WHERE id = ? AND shop_id = ? AND NOT EXISTS (
+        SELECT 1 FROM product_customization_steps WHERE step_id = ?
+      )
+    `, [replacement, previous, shopId, previous]);
   }
   return { categoriesCreated: plan.operations.categories.filter((row) => row.id === null).length,
     productsCreated: plan.operations.products.filter((row) => row.id === null).length,
