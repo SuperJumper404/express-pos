@@ -30,7 +30,8 @@ test("express checkout withholds partial orders and publishes once when Stripe c
     const createOrder = (paymentMode, clientOrderToken = randomUUID()) => checkout.createCheckout({
       shopId, actorId: cashierId, sessionSubject: "staff", servicePointId: point.insertId,
       orderSource: "pos", customer: { name: "Test" }, paymentMode, clientOrderToken,
-      expectedTotal: 25, items: [{ productId, quantity: 2, selectedChoiceIds: [] }],
+      expectedTotal: 25, isTakeaway: true, requestedReadyTime: "19:30",
+      items: [{ productId, quantity: 2, selectedChoiceIds: [] }],
     });
 
     const confirm = (paymentId, remoteId, amount, kind) => webhook({
@@ -58,12 +59,22 @@ test("express checkout withholds partial orders and publishes once when Stripe c
         },
       }),
     });
-    const getOrder = async orderId => (await readRows("SELECT status, payment_status, payment_parts FROM orders WHERE id = ?", [orderId]))[0];
+    const getOrder = async orderId => (await readRows("SELECT status, payment_status, payment_parts, requested_ready_time FROM orders WHERE id = ?", [orderId]))[0];
     const stockState = async orderId => (await readRows("SELECT status FROM order_stock_reservations WHERE order_id = ?", [orderId]))[0].status;
 
     const deferred = await createOrder("Paiement au comptoir");
     assert.equal((await getOrder(deferred.orderId)).status, 1);
     assert.equal((await getOrder(deferred.orderId)).payment_status, "unpaid");
+    assert.equal((await getOrder(deferred.orderId)).requested_ready_time, "19:30:00");
+
+    const [webPoint] = await pool.query("INSERT INTO service_points (shopid,name,type,is_active,created) VALUES (?,'Retrait', 'click_collect', 1, UTC_TIMESTAMP())", [shopId]);
+    const web = await checkout.createCheckout({
+      shopId, sessionSubject: "service_point", servicePointId: webPoint.insertId, orderSource: "web",
+      customer: { name: "Client Click & Collect" }, paymentMode: "Paiement au comptoir", clientOrderToken: randomUUID(),
+      expectedTotal: 12.5, isTakeaway: true, requestedReadyTime: "20:15",
+      items: [{ productId, quantity: 1, selectedChoiceIds: [] }],
+    });
+    assert.equal((await getOrder(web.orderId)).requested_ready_time, "20:15:00");
 
     for (const [firstMethod, firstCents, secondCents] of [["TPE Stripe", 2000, 500], ["Espèces", 500, 2000]]) {
       const { orderId } = await createOrder("counter_split_prepaid");
@@ -114,7 +125,9 @@ test("express checkout withholds partial orders and publishes once when Stripe c
     const legacyDbPath = require.resolve("../src/config/db");
     require.cache[legacyDbPath] = { exports: { query() { throw new Error("Use the disposable connection"); } } };
     const { archiveOrderInTransaction } = require("../src/modules/m_orders");
-    await run(connection => archiveOrderInTransaction({ connection, shopId, orderId, operatorId: cashierId }));
+    const archived = await run(connection => archiveOrderInTransaction({ connection, shopId, orderId, operatorId: cashierId }));
+    const [receipt] = await readRows("SELECT requested_ready_time FROM archives WHERE id = ?", [archived.archiveId]);
+    assert.equal(receipt.requested_ready_time, "19:30:00");
     await assert.rejects(() => createOrder("counter_terminal_prepaid", checkoutToken), { code: "COUNTER_CHECKOUT_CLOSED" });
     assert.equal(await getOrder(orderId), undefined);
     assert.deepEqual(await readRows("SELECT id FROM orders WHERE shopid = ? AND client_order_token = ?", [shopId, checkoutToken]), []);

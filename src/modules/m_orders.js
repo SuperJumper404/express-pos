@@ -251,6 +251,7 @@ const ARCHIVE_ORDER_FIELDS = [
   "finished",
   "remark",
   "is_takeaway",
+  "requested_ready_time",
   "delivery_id",
   "customer_account_id",
   "customer_profile_id",

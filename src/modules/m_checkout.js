@@ -83,6 +83,7 @@ const canonicalPayload = (input) => {
     discount_type: input.discountType || "none",
     discount_value: input.fulfillmentType === "delivery" ? input.discountValue : parseMoney(input.discountValue) || 0,
     is_takeaway: input.isTakeaway === true,
+    ...(input.requestedReadyTime && { requested_ready_time: input.requestedReadyTime }),
     items,
     payment_mode: typeof input.paymentMode === "string"
       ? input.paymentMode.trim().toLowerCase()
@@ -274,6 +275,7 @@ const normalizeCheckoutRequestBody = (body = {}, { paymentModeOverride } = {}) =
       ? {}
       : { discountValue: body.discount_value }),
     isTakeaway: normalizeBoolean(body.is_takeaway, "is_takeaway"),
+    ...(body.requested_ready_time !== undefined && { requestedReadyTime: body.requested_ready_time }),
     clientOrderToken: body.client_order_token,
     ...(body.fulfillment_type !== undefined && { fulfillmentType: body.fulfillment_type }),
     ...(body.delivery_quote_token !== undefined && { deliveryQuoteToken: body.delivery_quote_token }),
@@ -366,6 +368,12 @@ const validateCheckoutInput = (input = {}, { preview = false } = {}) => {
   }
   const isTakeaway = normalizeBoolean(input.isTakeaway, "is_takeaway");
   const delivery = input.fulfillmentType === "delivery";
+  const requestedReadyTime = input.requestedReadyTime;
+  const pickup = !delivery && (publicServicePointSession ? input.orderSource === "web" : isTakeaway);
+  if (requestedReadyTime != null && (!pickup || typeof requestedReadyTime !== "string"
+    || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(requestedReadyTime))) {
+    throw invalidRequest("requested_ready_time");
+  }
   const verifiedCustomer = input.verifiedCustomer;
   const paymentMode = input.paymentMode.trim().toLowerCase();
   const zeroTotal = paymentMode === 'loyalty_zero_total';
@@ -421,6 +429,7 @@ const validateCheckoutInput = (input = {}, { preview = false } = {}) => {
     discountType: discountValue > 0 ? discountType : "none",
     discountValue: discountValue > 0 ? discountValue : 0,
     isTakeaway: delivery ? true : isTakeaway,
+    ...(requestedReadyTime && { requestedReadyTime }),
     ...(delivery && {
       fulfillmentType: "delivery", deliveryQuoteToken: input.deliveryQuoteToken,
       addressResolutionToken: input.addressResolutionToken, deliveryConfirmationSecret: input.deliveryConfirmationSecret,
@@ -1221,6 +1230,7 @@ const buildCheckoutModule = ({
           finished: timestamp,
           remark: checkout.customer.remark,
           is_takeaway: checkout.isTakeaway ? 1 : 0,
+          ...(checkout.requestedReadyTime && { requested_ready_time: checkout.requestedReadyTime }),
           client_order_token: checkout.clientOrderToken,
           client_order_payload_hash: payloadHash,
           ...(checkout.verifiedCustomer && { customer_account_id: checkout.verifiedCustomer.customerId }),

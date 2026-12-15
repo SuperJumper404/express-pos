@@ -2429,6 +2429,22 @@ const runTransactionalCheckoutContracts = async () => {
   );
 };
 
+const runRequestedReadyTimeContracts = async () => {
+  const harness = makeCheckoutHarness();
+  const input = { ...harness.input, isTakeaway: true, requestedReadyTime: "19:30" };
+  await harness.checkout.createCheckout(input);
+  assert.strictEqual(harness.getState().orders[0].requested_ready_time, "19:30");
+  assert.strictEqual((await harness.checkout.createCheckout(input)).idempotent_replay, true);
+  await assert.rejects(() => harness.checkout.createCheckout({ ...input, requestedReadyTime: "19:45" }),
+    { code: "IDEMPOTENCY_KEY_REUSED" });
+  for (const changes of [{ requestedReadyTime: "24:00" }, { isTakeaway: false },
+    { sessionSubject: "service_point", orderSource: "table_qr" }]) {
+    await assert.rejects(() => harness.checkout.createCheckout({
+      ...input, ...changes, clientOrderToken: "invalid-ready-time",
+    }), { code: "CHECKOUT_REQUEST_INVALID" });
+  }
+};
+
 const runHeldCounterCheckoutContracts = async () => {
   for (const [paymentMode, hold] of [
     ["counter_split_prepaid", "split"],
@@ -3654,6 +3670,7 @@ runProductReadContracts()
   .then(runCustomizationApiContracts)
   .then(runSharedOrderQuoteContract)
   .then(runTransactionalCheckoutContracts)
+  .then(runRequestedReadyTimeContracts)
   .then(runHeldCounterCheckoutContracts)
   .then(runArchivedCounterCheckoutReplayContract)
   .then(runRepeatedChoiceCheckoutContract)
