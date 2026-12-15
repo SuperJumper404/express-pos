@@ -2437,7 +2437,10 @@ const runRequestedReadyTimeContracts = async () => {
   assert.strictEqual((await harness.checkout.createCheckout(input)).idempotent_replay, true);
   await assert.rejects(() => harness.checkout.createCheckout({ ...input, requestedReadyTime: "19:45" }),
     { code: "IDEMPOTENCY_KEY_REUSED" });
-  for (const changes of [{ requestedReadyTime: "24:00" }, { isTakeaway: false },
+  await harness.checkout.createCheckout({ ...input, clientOrderToken: "dine-in-ready-time", isTakeaway: false });
+  assert.strictEqual(harness.getState().orders[1].is_takeaway, 0);
+  assert.strictEqual(harness.getState().orders[1].requested_ready_time, "19:30");
+  for (const changes of [{ requestedReadyTime: "24:00" },
     { sessionSubject: "service_point", orderSource: "table_qr" }]) {
     await assert.rejects(() => harness.checkout.createCheckout({
       ...input, ...changes, clientOrderToken: "invalid-ready-time",

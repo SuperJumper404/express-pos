@@ -369,8 +369,8 @@ const validateCheckoutInput = (input = {}, { preview = false } = {}) => {
   const isTakeaway = normalizeBoolean(input.isTakeaway, "is_takeaway");
   const delivery = input.fulfillmentType === "delivery";
   const requestedReadyTime = input.requestedReadyTime;
-  const pickup = !delivery && (publicServicePointSession ? input.orderSource === "web" : isTakeaway);
-  if (requestedReadyTime != null && (!pickup || typeof requestedReadyTime !== "string"
+  const canRequestReadyTime = !publicServicePointSession || (!delivery && input.orderSource === "web");
+  if (requestedReadyTime != null && (!canRequestReadyTime || typeof requestedReadyTime !== "string"
     || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(requestedReadyTime))) {
     throw invalidRequest("requested_ready_time");
   }
