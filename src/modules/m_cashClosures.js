@@ -119,6 +119,7 @@ const getArchivedOrdersForPeriod = ({ shopId, openedAt, closedAt, connection = p
      LEFT JOIN cash_register_settlements settlements
        ON settlements.id = archives.cash_register_settlement_id AND settlements.shopid = archives.shopid
      WHERE archives.shopid = ?
+       AND COALESCE(archives.hidden_from_history, 0) = 0
        ${dateClause}
      ORDER BY archives.archived_at ASC`,
     params,
