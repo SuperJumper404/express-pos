@@ -63,6 +63,7 @@ function readResolutionField(value) {
 function createCatalogImportRouter({
   store = applicationStore,
   tempDirectory = path.join(os.tmpdir(), "smarteat-catalog-import"),
+  categoriesDirectory = path.join(defaultImageRoot, "categories"),
   productsDirectory = path.join(defaultImageRoot, "products"),
   choicesDirectory = path.join(defaultImageRoot, "customization-choices"),
   authenticate = authentication,
@@ -162,7 +163,7 @@ function createCatalogImportRouter({
       const images = optionalMap(req.body?.images);
       const revision = req.body?.revision;
       if (typeof revision !== "string" || !revision) throw badFile("Actualisez l’aperçu avant de confirmer l’import.");
-      const transfer = createImageTransfer({ productsDirectory, choicesDirectory, logger });
+      const transfer = createImageTransfer({ categoriesDirectory, productsDirectory, choicesDirectory, logger });
       let result;
       try {
         result = await store.apply({

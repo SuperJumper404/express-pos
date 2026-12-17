@@ -12,6 +12,7 @@ const database = process.env.CATALOG_IMPORT_TEST_DATABASE_URL;
 const fixture = process.env.CATALOG_IMPORT_TEST_JSON;
 const zipFixture = process.env.CATALOG_IMPORT_TEST_ZIP;
 const photoFixture = process.env.CATALOG_IMPORT_TEST_PHOTO;
+const regroupedFixture = process.env.CATALOG_IMPORT_TEST_REGROUPED_ZIP;
 
 const setupShop = async (pool, access = 0) => {
   const name = "catalogue-test-" + randomUUID();
@@ -48,6 +49,60 @@ const postFile = (name, buffer, field = "file", mime = "application/octet-stream
   body.append(field, new Blob([buffer], { type: mime }), name);
   return body;
 };
+
+test("reimporting the regrouped Antony ZIP preserves all product, photo and customization links", {
+  skip: !database || !zipFixture || !regroupedFixture,
+  timeout: 600000,
+}, async (t) => {
+  const db = new URL(database);
+  assert.ok(["localhost", "127.0.0.1"].includes(db.hostname));
+  assert.equal(db.pathname, "/catalogue_import_test");
+  process.env.ENV_FILE = ".env.catalogue-import-test-unused";
+  const { readCatalogUpload } = require("../src/helpers/catalogImportArchive");
+  const { selectImages } = require("../src/helpers/catalogImportMedia");
+  const { createTransactionRunner } = require("../src/helpers/withTransaction");
+  const { createCatalogImportStore } = require("../src/modules/m_catalogImport");
+  const pool = mysql.createPool(database);
+  t.after(() => pool.end());
+  const { shopId } = await setupShop(pool);
+  const store = createCatalogImportStore({ withTransaction: createTransactionRunner(pool) });
+  const read = async (file) => readCatalogUpload({ buffer: await fs.readFile(file), originalname: "catalogue.zip" });
+  const first = await read(zipFixture);
+  const second = await read(regroupedFixture);
+  const apply = async (draft, moves) => {
+    const input = { shopId, catalog: draft.catalog };
+    const preview = await store.preview(input);
+    assert.deepEqual(preview.issues, []);
+    assert.equal(preview.changes.filter(change => change.action === "move").length, moves);
+    return store.apply({
+      ...input, revision: preview.revision,
+      prepareImages: targets => Object.fromEntries(selectImages(draft, targets, {}).map(([target]) =>
+        [target.key, randomUUID() + ".jpg"])),
+    });
+  };
+  const links = async () => (await pool.query(`
+    SELECT p.id, p.catalog_ref, p.price, p.image, ps.id AS assignment, ps.step_id,
+      pc.id AS selection, pc.step_choice_id, pc.extra_price, cc.image AS photo
+    FROM products p
+    LEFT JOIN product_customization_steps ps ON ps.product_id = p.id
+    LEFT JOIN product_customization_step_choices pc ON pc.product_customization_step_id = ps.id
+    LEFT JOIN catalog_import_choices cc ON cc.product_id = p.id AND cc.choice_id = pc.step_choice_id
+    WHERE p.shopid = ? ORDER BY p.id, ps.id, pc.id
+  `, [shopId]))[0];
+  assert.equal((await apply(first, 0)).productsCreated, 146);
+  const before = await links();
+  assert.ok(before.some(row => row.photo && row.selection));
+  assert.deepEqual(await apply(second, 62), { categoriesCreated: 1, productsCreated: 0, productsMatched: 146 });
+  assert.deepEqual(await links(), before);
+  const [[{ count }]] = await pool.query(`
+    SELECT COUNT(*) AS count FROM products p JOIN category c ON c.id = p.categoryid
+    WHERE p.shopid = ? AND c.catalog_ref = 'pizza'
+  `, [shopId]);
+  assert.equal(count, 62);
+  const again = await store.preview({ shopId, catalog: second.catalog });
+  assert.deepEqual(again.issues, []);
+  assert.ok(again.changes.every(change => change.action === "match"));
+});
 
 test("pizza catalogue imports into MySQL with both real multipart photo workflows", {
   skip: !database || !fixture || !zipFixture || !photoFixture,

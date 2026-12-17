@@ -1,6 +1,8 @@
 const {
   addCategory,
   allCategory,
+  categoryProducts,
+  moveCategoryProducts,
   detailCategory,
   updateCategory,
   reorderCategories,
@@ -14,6 +16,8 @@ const routers = express.Router()
 routers
   .post('/category', authentication, authAdmin, singleUploadCategoryImg, addCategory)
   .get('/categories', authentication, authAdmin, allCategory)
+  .get('/categories/products', authentication, authAdmin, categoryProducts)
+  .patch('/categories/products', authentication, authAdmin, moveCategoryProducts)
   .patch('/categories/order', authentication, authAdmin, reorderCategories)
   .get('/category/:id', authentication, authAdmin, detailCategory)
   .patch('/category/:id', authentication, authAdmin, singleUploadCategoryImg, updateCategory)

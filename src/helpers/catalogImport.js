@@ -53,6 +53,7 @@ const normalizeCatalogImport = (input) => {
   const categories = normalizeList(input.categories ?? [], "Catégories", MAX_PRODUCTS, (item) => ({
     ref: reference(item.ref, "une catégorie"),
     name: string(item.name, "Nom de catégorie", 255),
+    image: imagePath(item.image, item.name),
   }));
   const products = normalizeList(input.products, "Produits", MAX_PRODUCTS, (item) => {
     const name = string(item.name, "Nom de produit", 255);
@@ -99,7 +100,9 @@ const normalizeCatalogImport = (input) => {
       image: imagePath(item.image, name),
     };
   });
-  if (!products.length) invalid("Le fichier ne contient aucun produit.");
+  if (!products.length && !categories.some(category => category.image)) {
+    invalid("Le fichier ne contient aucun produit ni aucune photo de catégorie.");
+  }
   const notes = Array.isArray(input.review) ? input.review.slice(0, 100)
     .filter((note) => isObject(note) && typeof note.section === "string" && typeof note.note === "string")
     .map(({ section, note }) => ({ section: section.slice(0, 255), note: note.slice(0, 2000) })) : [];
@@ -214,7 +217,11 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
   const byRef = new Map(catalog.categories.map((row) => [row.ref, row]));
   const knownCategories = new Map();
   const claimedCategories = new Set();
-  for (const ref of new Set(catalog.products.map((item) => item.categoryRef))) {
+  const categoryRefs = new Set(catalog.products.map((item) => item.categoryRef));
+  for (const category of catalog.categories) {
+    if (category.image) categoryRefs.add(category.ref);
+  }
+  for (const ref of categoryRefs) {
     const source = byRef.get(ref);
     const key = `category:${ref}`;
     const savedByRef = snapshot.categories.find((row) => row.ref === ref);
@@ -232,12 +239,43 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
       continue;
     }
     claimedCategories.add(claim);
-    knownCategories.set(ref, { ref, id: old?.id ?? null });
+    knownCategories.set(ref, { ref, id: old?.id ?? null, name: old?.name ?? name });
     operations.categories.push({ ref, name, id: old?.id ?? null, ...(old ? { currentRef: old.ref } : {}) });
+    imageTarget(key, `Catégorie · ${old?.name ?? name}`, "category", old, source?.image);
     if (!old) create(key, `Catégorie · ${name}`);
   }
-  const planned = new Map();
+  const categoryNames = new Map(snapshot.categories.map(({ id, name }) => [id, name]));
+  const categoryName = (id) => categoryNames.get(id) ?? "Sans catégorie";
   const claimedProducts = new Set();
+  const matchProduct = (item, key, category, savedByRef) => {
+    if (savedByRef) return resolve(key, item.name, [savedByRef]);
+    const namesakes = snapshot.products.filter((row) => !row.archived && exactName(item.name, row.name));
+    const legacy = namesakes.filter((row) => !row.ref);
+    const local = legacy.filter((row) => category.id !== null && row.categoryId === category.id);
+    if (local.length) return resolve(key, item.name, local);
+
+    // Unrelated products often have the same name across categories.
+    // Only the operator can identify an unreferenced product outside the destination.
+    if (!legacy.length) {
+      // Keep the existing conflict guard if the only local namesake has a different reference.
+      return resolve(key, item.name, namesakes.filter((row) => row.categoryId === category.id));
+    }
+    const selected = resolutions[key];
+    if (selected === 0 && item.variants.length) return null;
+    const eligible = legacy.filter(({ id }) => !claimedProducts.has(`id:${id}`));
+    const match = eligible.find(({ id }) => id === selected);
+    if (match) return match;
+    const options = eligible.map(({ id, name, categoryId }) => ({
+      id, label: `${name} · ${categoryName(categoryId)} (n°${id})`,
+    }));
+    if (item.variants.length) options.push({ id: 0, label: "Créer une fiche distincte" });
+    const message = eligible.length
+      ? `Quelle fiche associer à « ${item.name} » dans « ${category.name} » ?`
+      : `Les fiches « ${item.name} » sont déjà associées. Vérifiez vos choix pour « ${category.name} ».`;
+    issue(key, message, options);
+    return undefined;
+  };
+  const planned = new Map();
   for (const item of catalog.products) {
     const category = knownCategories.get(item.categoryRef);
     if (!category) continue;
@@ -247,9 +285,7 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
       issue(key, `Le produit « ${savedByRef.name} » est archivé dans le shop.`);
       continue;
     }
-    const candidates = savedByRef ? [savedByRef] : snapshot.products.filter((row) => !row.archived
-      && row.categoryId === category.id && exactName(item.name, row.name));
-    const old = resolve(key, item.name, candidates);
+    const old = matchProduct(item, key, category, savedByRef);
     if (old === undefined) continue;
     if (old?.ref && old.ref !== item.ref) {
       issue(key, `« ${old.name} » utilise déjà la référence « ${old.ref} ».`);
@@ -266,7 +302,12 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
       continue;
     }
     if (!old) create(key, `Produit · ${item.name}`);
-    else changes.push({ key, label: `Produit · ${old.name} (n°${old.id})`, action: "match" });
+    else {
+      const label = `Produit · ${old.name} (n°${old.id})`;
+      if (category.id === null || old.categoryId !== category.id) {
+        changes.push({ key, label, action: "move", before: categoryName(old.categoryId), after: category.name });
+      } else changes.push({ key, label, action: "match" });
+    }
     imageTarget(key, old?.name ?? item.name, "product", old, item.image);
     planned.set(item.ref, { item, old });
   }

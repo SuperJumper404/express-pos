@@ -3,12 +3,15 @@ const path = require("path");
 const {
   mAddCategory,
   mAllCategory,
+  mCategoryProducts,
+  mMoveCategoryProducts,
   mDetailCategory,
   mUpdateCategory,
   mReorderCategories,
   mDeleteCategory,
 } = require("../modules/m_category");
 const { envPUBLICIMAGEPATH } = require("../helpers/env");
+const DomainError = require("../helpers/domainError");
 const { custom, success, failed } = require("../helpers/response");
 
 const categoryImagePath = (filename) => {
@@ -58,6 +61,25 @@ module.exports = {
       .catch((error) => {
         failed(res, "Erreur serveur.", error.message);
       });
+  },
+  categoryProducts: async (req, res) => {
+    try {
+      const products = await mCategoryProducts(req.shopid);
+      return success(res, "Produits récupérés.", null, products);
+    } catch (error) {
+      return failed(res, "Impossible de charger les produits.");
+    }
+  },
+  moveCategoryProducts: async (req, res) => {
+    try {
+      const result = await mMoveCategoryProducts(req.shopid, req.body);
+      return success(res, "Produits déplacés.", null, result);
+    } catch (error) {
+      if (error instanceof DomainError) {
+        return failed(res, error.message, error.code, error.status);
+      }
+      return failed(res, "Impossible de déplacer les produits.");
+    }
   },
   detailCategory: (req, res) => {
     const id = req.params.id;

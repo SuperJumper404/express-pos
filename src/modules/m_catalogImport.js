@@ -16,7 +16,7 @@ const readCatalog = async (connection, shopId, { lock = false } = {}) => {
   const shops = await queryRows(connection, `SELECT id FROM shop WHERE id = ?${forUpdate}`, [shopId]);
   if (shops.length !== 1) throw new DomainError(404, "CATALOG_IMPORT_SHOP_NOT_FOUND", "Shop introuvable.");
   const categories = await queryRows(connection, `
-    SELECT id, catalog_ref, name, sort_order FROM category WHERE shopid = ? ORDER BY id${forUpdate}
+    SELECT id, catalog_ref, name, image, sort_order FROM category WHERE shopid = ? ORDER BY id${forUpdate}
   `, [shopId]);
   const products = await queryRows(connection, `
     SELECT p.id, p.catalog_ref, p.name, p.categoryid, p.price, p.image, p.archived, p.sort_order, p.customization_order_mode
@@ -72,7 +72,9 @@ const readCatalog = async (connection, shopId, { lock = false } = {}) => {
       choices: sharedSizes.filter((row) => row.choice_id !== null)
         .map((row) => ({ id: row.choice_id, name: row.name, active: asBoolean(row.choice_active) })),
     } : null,
-    categories: categories.map((row) => ({ id: row.id, ref: row.catalog_ref, name: row.name, sortOrder: row.sort_order })),
+    categories: categories.map((row) => ({
+      id: row.id, ref: row.catalog_ref, name: row.name, image: row.image, sortOrder: row.sort_order,
+    })),
     products: products.map((row) => ({
       id: row.id, ref: row.catalog_ref, name: row.name, categoryId: row.categoryid,
       basePriceCents: toCents(row.price), image: row.image, archived: asBoolean(row.archived), sortOrder: row.sort_order,
@@ -130,17 +132,22 @@ const writeCatalog = async ({ connection, shopId, snapshot, plan, images }) => {
   let productOrder = maxOrder(snapshot.products);
 
   for (const category of plan.operations.categories) {
+    const image = imageFor(images, `category:${category.ref}`);
     let categoryId = category.id;
     if (categoryId === null) {
       categoryOrder += 10;
       const result = await insert(connection, "category", {
         shopid: shopId, name: category.name, catalog_ref: category.ref, sort_order: categoryOrder,
+        ...(image ? { image } : {}),
       });
       categoryId = result.insertId;
-    } else if (!category.currentRef) {
+    } else if (!category.currentRef || image) {
+      const updates = {};
+      if (!category.currentRef) updates.catalog_ref = category.ref;
+      if (image) updates.image = image;
       await queryRows(connection, `
-        UPDATE category SET catalog_ref = ?, updated = NOW() WHERE id = ? AND shopid = ?
-      `, [category.ref, categoryId, shopId]);
+        UPDATE category SET ?, updated = NOW() WHERE id = ? AND shopid = ?
+      `, [updates, categoryId, shopId]);
     }
     categoryIds.set(category.ref, categoryId);
   }
@@ -158,6 +165,8 @@ const writeCatalog = async ({ connection, shopId, snapshot, plan, images }) => {
     } else {
       const current = oldProducts.get(productId);
       const updates = {};
+      const categoryId = categoryIds.get(product.categoryRef);
+      if (current.categoryId !== categoryId) updates.categoryid = categoryId;
       if (!current.ref) updates.catalog_ref = product.ref;
       if (current.basePriceCents !== product.basePriceCents) updates.price = inEuros(product.basePriceCents);
       if (image && image !== current.image) updates.image = image;
