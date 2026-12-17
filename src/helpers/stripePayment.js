@@ -1,3 +1,4 @@
+const { buildSettlementParams } = require("./stripeSettlement");
 const DEFAULT_COMMISSION_PERCENT = 5;
 const MIN_WEB_APPLICATION_FEE_CENTS = 35;
 
@@ -61,6 +62,7 @@ const buildDestinationPaymentIntentParams = ({
   shopId,
   commissionPercent = DEFAULT_COMMISSION_PERCENT,
   paymentMethodConfigurationId,
+  realFees = false,
 }) => {
   if (!connectedAccountId) {
     throw new Error("Compte Stripe restaurateur manquant");
@@ -88,7 +90,7 @@ const buildDestinationPaymentIntentParams = ({
     params.payment_method_configuration = paymentMethodConfigurationId;
   }
 
-  return params;
+  return realFees ? buildSettlementParams(params, commissionPercent) : params;
 };
 
 module.exports = {

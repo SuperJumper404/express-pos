@@ -1,4 +1,5 @@
 const assert = require("assert");
+const { createHash } = require("node:crypto");
 const fs = require("fs");
 const http = require("http");
 const os = require("os");
@@ -1817,6 +1818,7 @@ const makeCheckoutHarness = ({
   const initial = {
     products: new Map([[10, product10Stock], [30, product30Stock]]),
     orders: existingOrder ? [existingOrder] : [],
+    archives: [],
     details: [],
     snapshots: [],
     reservations: [],
@@ -1830,6 +1832,7 @@ const makeCheckoutHarness = ({
   const cloneState = (source) => ({
     products: new Map(source.products),
     orders: source.orders.map((row) => ({ ...row })),
+    archives: source.archives.map((row) => ({ ...row })),
     details: source.details.map((row) => ({ ...row })),
     snapshots: source.snapshots.map((row) => ({ ...row })),
     reservations: source.reservations.map((row) => ({ ...row })),
@@ -1839,6 +1842,10 @@ const makeCheckoutHarness = ({
     nextReservationId: source.nextReservationId,
   });
   const repository = {
+    lockShopForCounterCheckout: async ({ shopId }) => events.push(["lock-checkout-shop", shopId]),
+    findArchivedCounterCheckoutByToken: async ({ shopId, token }) => state.archives.find(archive => (
+      archive.shopid === shopId && archive.counter_checkout_token_hash === createHash("sha256").update(token).digest("hex")
+    )) || null,
     findUserById: async ({ userId, shopId }) => (
       Number(userId) === Number(actor.id) && Number(shopId) === Number(actor.shopid)
         ? actor
@@ -2422,6 +2429,125 @@ const runTransactionalCheckoutContracts = async () => {
   );
 };
 
+const runRequestedReadyTimeContracts = async () => {
+  const harness = makeCheckoutHarness();
+  const input = { ...harness.input, isTakeaway: true, requestedReadyTime: "19:30" };
+  await harness.checkout.createCheckout(input);
+  assert.strictEqual(harness.getState().orders[0].requested_ready_time, "19:30");
+  assert.strictEqual((await harness.checkout.createCheckout(input)).idempotent_replay, true);
+  await assert.rejects(() => harness.checkout.createCheckout({ ...input, requestedReadyTime: "19:45" }),
+    { code: "IDEMPOTENCY_KEY_REUSED" });
+  await harness.checkout.createCheckout({ ...input, clientOrderToken: "dine-in-ready-time", isTakeaway: false });
+  assert.strictEqual(harness.getState().orders[1].is_takeaway, 0);
+  assert.strictEqual(harness.getState().orders[1].requested_ready_time, "19:30");
+  for (const changes of [{ requestedReadyTime: "24:00" },
+    { sessionSubject: "service_point", orderSource: "table_qr" }]) {
+    await assert.rejects(() => harness.checkout.createCheckout({
+      ...input, ...changes, clientOrderToken: "invalid-ready-time",
+    }), { code: "CHECKOUT_REQUEST_INVALID" });
+  }
+};
+
+const runHeldCounterCheckoutContracts = async () => {
+  for (const [paymentMode, hold] of [
+    ["counter_split_prepaid", "split"],
+    ["counter_terminal_prepaid", "terminal"],
+  ]) {
+    const actor = { id: 9, shopid: 7, username: "Amina", access: 1, status: 1, module_permissions: '["cashregister"]' };
+    const harness = makeCheckoutHarness({ actor, paymentMode });
+    const input = { ...harness.input, sessionSubject: "staff" };
+    const created = await harness.checkout.createCheckout(input);
+    assert.deepStrictEqual(created, {
+      orderId: 500,
+      orderNumber: "0000",
+      total: 23,
+      idempotent_replay: false,
+      payment_status: "unpaid",
+    });
+    const { orders, products, reservations, movements } = harness.getState();
+    assert.strictEqual(orders[0].status, 0);
+    assert.strictEqual(orders[0].counter_checkout_hold, hold);
+    assert.strictEqual(orders[0].payment_provider, "counter");
+    assert.deepStrictEqual([...products.entries()], [[10, 8], [30, 3]]);
+    assert.strictEqual(reservations.length, 2);
+    assert.ok(reservations.every((row) => row.status === "reserved" && row.expires_at === null));
+    assert.deepStrictEqual(movements, []);
+    assert.strictEqual(await harness.checkout.releaseExpiredReservations(), 0);
+
+    const replay = await harness.checkout.createCheckout(input);
+    assert.deepStrictEqual(replay, { ...created, idempotent_replay: true });
+    assert.strictEqual(harness.getState().orders.length, 1);
+    await assert.rejects(() => harness.checkout.createCheckout({ ...input, expectedTotal: 24 }), {
+      code: "IDEMPOTENCY_KEY_REUSED",
+    });
+    await assert.rejects(() => harness.checkout.createCheckout({ ...input, expectedTotal: 24, clientOrderToken: "wrong-total" }), {
+      code: "ORDER_REPRICE_REQUIRED",
+    });
+    for (const overrides of [
+      { sessionSubject: "service_point", servicePointId: 3, orderSource: "table_qr" },
+      { sessionSubject: "service_point", servicePointId: 2, orderSource: "web" },
+      { sessionSubject: "service_point", servicePointId: 4, orderSource: "borne" },
+      { sessionSubject: undefined },
+      { fulfillmentType: "delivery" },
+      { servicePointId: 2, clientOrderToken: "wrong-point" },
+      { actorId: 100 },
+      { shopId: 8 },
+    ]) {
+      await assert.rejects(() => harness.checkout.createCheckout({ ...input, ...overrides }), {
+        code: "CHECKOUT_PAYMENT_FORBIDDEN",
+      });
+    }
+    await assert.rejects(() => harness.checkout.createCheckout({
+      ...input, expectedTotal: 0, discountType: "percent", discountValue: 100, clientOrderToken: "zero-total",
+    }), { code: "COUNTER_PAYMENT_AMOUNT_REQUIRED" });
+    actor.status = 0;
+    await assert.rejects(() => harness.checkout.createCheckout(input), { code: "CHECKOUT_PAYMENT_FORBIDDEN" });
+    actor.status = 1;
+    actor.module_permissions = '["orders"]';
+    await assert.rejects(() => harness.checkout.createCheckout(input), { code: "CHECKOUT_PAYMENT_FORBIDDEN" });
+    assert.strictEqual(harness.getState().orders.length, 1);
+  }
+
+  const deferred = makeCheckoutHarness();
+  await deferred.checkout.createCheckout(deferred.input);
+  assert.strictEqual(deferred.getState().orders[0].status, 1);
+  assert.ok(deferred.getState().reservations.every(row => row.status === "committed"));
+};
+
+const runArchivedCounterCheckoutReplayContract = async () => {
+  const actor = { id: 9, shopid: 7, username: "Amina", access: 0, status: 1 };
+  const harness = makeCheckoutHarness({ actor, paymentMode: "counter_split_prepaid" });
+  const input = { ...harness.input, sessionSubject: "staff" };
+  const findUser = harness.repository.findUserById;
+  harness.repository.findUserById = async (options) => {
+    harness.events.push("find-actor");
+    return options.userId === 10 ? { ...actor, id: 10 } : findUser(options);
+  };
+  await harness.checkout.createCheckout(input);
+  assert.deepStrictEqual(harness.events.slice(0, 3), ["begin", ["lock-checkout-shop", 7], "find-actor"]);
+
+  await assert.rejects(() => harness.checkout.createCheckout({ ...input, actorId: 10 }), {
+    code: "IDEMPOTENCY_KEY_REUSED",
+  });
+  const [closedOrder] = harness.getState().orders.splice(0, 1);
+  harness.getState().archives.push({
+    shopid: closedOrder.shopid,
+    counter_checkout_payload_hash: closedOrder.client_order_payload_hash,
+    counter_checkout_token_hash: createHash("sha256").update(closedOrder.client_order_token).digest("hex"),
+  });
+  await assert.rejects(() => harness.checkout.createCheckout({ ...input, clientOrderToken: ` ${input.clientOrderToken} ` }), {
+    status: 409,
+    code: "COUNTER_CHECKOUT_CLOSED",
+  });
+  await assert.rejects(() => harness.checkout.createCheckout({ ...input, expectedTotal: 24 }), {
+    code: "IDEMPOTENCY_KEY_REUSED",
+  });
+  await assert.rejects(() => harness.checkout.createCheckout({ ...input, actorId: 10 }), {
+    code: "IDEMPOTENCY_KEY_REUSED",
+  });
+  assert.strictEqual(harness.getState().orders.length, 0);
+};
+
 const runRepeatedChoiceCheckoutContract = async () => {
   const items = [{ productId: 10, quantity: 2, selectedChoiceIds: [102, 102] }];
   const harness = makeCheckoutHarness({ allowRepeatedChoices: true });
@@ -2935,6 +3061,7 @@ const makeArchiveHarness = ({ failAfterActiveDeletion = false, loyalty = null } 
   };
   const repository = {
     lockShopForArchive: async () => ({ id: 7 }),
+    findTerminalAllocationForArchive: async () => ({ amount_cents: 2300 }),
     findOrderForArchive: async ({ orderId, shopId }) => state.orders.find(
       (row) => row.id === Number(orderId) && (shopId == null || row.shopid === Number(shopId)),
     ) || null,
@@ -3021,7 +3148,15 @@ const makeArchiveHarness = ({ failAfterActiveDeletion = false, loyalty = null } 
       const archive = state.archives.find((row) => row.token === token);
       if (!archive) return [];
       return state.archiveDetails.filter((row) => row.orderId === archive.id)
-        .map((row) => ({ ...row, id: archive.id, archiveDetailsId: row.id }));
+        .map((row) => ({
+          ...row,
+          id: archive.id,
+          archiveDetailsId: row.id,
+          ...(archive.counter_checkout_token_hash && {
+            counter_checkout_token_hash: archive.counter_checkout_token_hash,
+            counter_checkout_payload_hash: archive.counter_checkout_payload_hash,
+          }),
+        }));
     },
     findArchiveSnapshots: async ({ detailIds }) => state.archiveSnapshots
       .filter((row) => detailIds.includes(row.archivesdetail_id))
@@ -3196,6 +3331,32 @@ const runArchivePrimitiveContracts = async () => {
   assert.strictEqual(harness.getState().archives.length, 0);
   assert.strictEqual(harness.getState().archiveDetails.length, 0);
   assert.strictEqual(harness.getState().archiveSnapshots.length, 0);
+};
+
+const runPrepaidTerminalArchiveContract = async () => {
+  const harness = makeArchiveHarness();
+  const order = harness.getState().orders[0];
+  Object.assign(order, {
+    counter_checkout_hold: "terminal", payment_provider: "stripe_terminal",
+    stripe_payment_intent_id: null, stripe_terminal_payment_id: 8,
+  });
+  const settle = () => harness.orderModule.mArchiveOrder(42, "Espèces", 7, { discountType: "amount", discountValue: 2 });
+  await assert.rejects(settle, { code: "COUNTER_PREPAYMENT_NOT_FINISHED" });
+  harness.getState().orders[0].status = 3;
+  harness.getState().details[0].total = 18;
+  await settle();
+  const [archive] = harness.getState().archives;
+  assert.equal(archive.subtotal, 23);
+  assert.equal(archive.subtotal_before_discount, 28);
+  assert.equal(archive.discount_amount, 5);
+  assert.equal(archive.stripe_terminal_payment_id, 8);
+  assert.equal(archive.payment, "Carte bancaire - TPE Stripe");
+  assert.equal(archive.counter_checkout_token_hash, createHash("sha256").update(order.client_order_token).digest("hex"));
+  assert.equal(archive.counter_checkout_payload_hash, order.client_order_payload_hash);
+  assert.equal(archive.counter_checkout_token, undefined);
+  const [publicReceipt] = await harness.orderModule.mDetailArchivedOrderByToken(archive.token);
+  assert.equal(publicReceipt.counter_checkout_token_hash, undefined);
+  assert.equal(publicReceipt.counter_checkout_payload_hash, undefined);
 };
 
 const runSharedArchiveLoyaltyContracts = async () => {
@@ -3512,6 +3673,9 @@ runProductReadContracts()
   .then(runCustomizationApiContracts)
   .then(runSharedOrderQuoteContract)
   .then(runTransactionalCheckoutContracts)
+  .then(runRequestedReadyTimeContracts)
+  .then(runHeldCounterCheckoutContracts)
+  .then(runArchivedCounterCheckoutReplayContract)
   .then(runRepeatedChoiceCheckoutContract)
   .then(runNestedLinkedCheckoutContract)
   .then(runReservationContracts)
@@ -3519,6 +3683,7 @@ runProductReadContracts()
   .then(runArchiveConnectionPreconditionContract)
   .then(runLockedArchiveOrderBoundaryContracts)
   .then(runArchivePrimitiveContracts)
+  .then(runPrepaidTerminalArchiveContract)
   .then(runNestedArchiveSnapshotContract)
   .then(runSharedArchiveLoyaltyContracts)
   .then(runArchiveSnapshotContracts)

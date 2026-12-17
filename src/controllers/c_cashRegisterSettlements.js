@@ -32,6 +32,7 @@ const archivedOrderFields = [
   "discount_amount",
   "payment",
   "used_payment_method",
+  "payment_parts",
   "status",
   "paymentStatus",
   "refundStatus",
@@ -220,13 +221,15 @@ const buildCashRegisterSettlementsController = ({
     }
   };
 
-  const handleSplit = (action) => async (req, res) => {
+  const handleSplit = (action, requiresOrder = true) => async (req, res) => {
     try {
-      if (![req.shopid, req.id, req.params.id].every(isPositiveInteger)) throw invalidInput();
+      if (![req.shopid, req.id].every(isPositiveInteger) || (requiresOrder && !isPositiveInteger(req.params.id))) {
+        throw invalidInput();
+      }
       const data = await action({
         shopId: Number(req.shopid),
         cashierId: Number(req.id),
-        orderId: Number(req.params.id),
+        ...(requiresOrder && { orderId: Number(req.params.id) }),
       }, req);
       return custom(res, 200, "Encaissement en plusieurs parts.", null, data);
     } catch (error) {
@@ -237,9 +240,11 @@ const buildCashRegisterSettlementsController = ({
   return {
     createSettlement,
     getSettlement,
+    listSplitPrepayments: handleSplit((context) => split().list(context), false),
     getSplit: handleSplit((context) => split().get(context)),
     addSplitPart: handleSplit((context, req) => split().add(context, req.body || {})),
     cancelSplitPart: handleSplit((context, req) => split().cancel(context, req.params.requestId)),
+    discardSplit: handleSplit((context) => split().discard(context)),
     finishSplit: handleSplit(async ({ shopId, cashierId, orderId }) => sanitizeSettlement(
       await service().createSettlement({
         shopId, actorId: cashierId, orderIds: [orderId], selectionOnly: true,

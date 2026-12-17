@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { randomUUID } = require("node:crypto");
-const { buildCashRegisterSplit } = require("../src/modules/m_cashRegisterSplit");
+const { buildCashRegisterSplit, completeCashRegisterPrepaymentForTerminalKey } = require("../src/modules/m_cashRegisterSplit");
 const { buildCashRegisterSettlementService } = require("../src/services/cashRegisterSettlements");
 const { buildPaymentSummary } = require("../src/helpers/cashClosure");
 
@@ -118,4 +118,146 @@ test("keeps an exact balance through an interrupted Stripe request, a decline an
     { payment: "Espèces", orders_count: 1, total: 10 },
     { payment: "TPE Stripe", orders_count: 1, total: 50 },
   ]);
+});
+
+const heldCheckout = () => {
+  const context = { shopId: 7, cashierId: 22, orderId: 12 };
+  const order = { id: 12, shopid: 7, operator: 22, taken_by_user_id: 22, ordernumber: "POS-12", subtotal: "25.00",
+    status: 0, payment_status: "unpaid", counter_checkout_hold: "split" };
+  let archive;
+  let terminalAllocationStatus;
+  const parts = [];
+  const stock = [];
+  const loyalty = [];
+  const connection = { async query(sql, values) {
+    if (sql.startsWith("SELECT * FROM orders WHERE")) return [archive || order.shopid !== values[0] || order.id !== values[1] ? [] : [order]];
+    if (sql.includes("FROM archives WHERE")) return [archive && order.shopid === values[0] && order.id === values[1] ? [archive] : []];
+    if (sql.includes("FROM cash_register_settlements")) return [[]];
+    if (sql.includes("SELECT order_id FROM cash_register_split_parts")) {
+      return [parts.filter(row => row.terminal_key === values[1]).map(() => ({ order_id: order.id }))];
+    }
+    if (sql.includes("WHERE shopid = ? AND COALESCE(taken_by_user_id, operator) = ?")) {
+      if (order.shopid !== values[0] || order.taken_by_user_id !== values[1]) return [[]];
+      const terminalOrder = { ...order, id: 13, ordernumber: "POS-13", counter_checkout_hold: "terminal" };
+      return [order.status === 0 && order.payment_status === "unpaid" ? [order, terminalOrder] : [terminalOrder]];
+    }
+    if (sql.includes("p.status IN ('creating','processing','succeeded')")) {
+      return [[...(["creating", "processing", "succeeded"].includes(terminalAllocationStatus) ? [{ id: 12 }] : [])]];
+    }
+    if (sql.includes("FROM cash_register_split_parts p")) return [[...parts]];
+    if (sql.startsWith("INSERT INTO cash_register_split_parts")) {
+      const [, , cashier_id, request_id, amount_cents, payment_method, terminal_key] = values;
+      parts.push({ cashier_id, request_id, amount_cents, payment_method, terminal_key,
+        payment_status: terminal_key == null ? "succeeded" : "creating" });
+      return [{ affectedRows: 1 }];
+    }
+    if (sql.startsWith("UPDATE orders") && sql.includes("payment_parts")) {
+      const [payment, paymentParts] = values;
+      Object.assign(order, { status: 1, payment_status: "paid", payment, payment_parts: paymentParts });
+      return [{ affectedRows: 1 }];
+    }
+    if (sql.startsWith("UPDATE orders") && sql.includes("'canceled'")) {
+      order.payment_status = "canceled";
+      return [{ affectedRows: 1 }];
+    }
+    assert.match(sql, /FROM (shop|stripe_terminal_payment_orders)/);
+    return [[]];
+  } };
+  const dependencies = {
+    finalizeReservations: async input => stock.push(input.status),
+    loyalty: () => ({ settlePaidOrder: async input => loyalty.push(input.paymentKey), release: async () => loyalty.push("released") }),
+  };
+  const split = buildCashRegisterSplit({ connection, transaction: work => work(connection), ...dependencies,
+    terminal: () => ({ startStandalonePayment: async () => {} }),
+  });
+  const part = (amountCents, paymentMethod = "Carte bancaire") => ({ requestId: randomUUID(), amountCents, paymentMethod });
+  const setArchived = () => { archive = { ...order }; };
+  const setTerminalAllocationStatus = status => { terminalAllocationStatus = status; };
+  return { context, order, parts, stock, loyalty, split, part, connection, dependencies, setArchived, setTerminalAllocationStatus };
+};
+
+test("holds a checkout until both same-method parts are confirmed and retries do not recollect it", async () => {
+  const { context, order, stock, loyalty, split, part } = heldCheckout();
+  assert.equal((await split.get(context)).remainingCents, 2500);
+  await assert.rejects(split.get({ ...context, cashierId: 23 }), { code: "CASH_SPLIT_CASHIER" });
+  assert.equal((await split.add(context, part(2000))).remainingCents, 500);
+  assert.equal(order.status, 0);
+  await assert.rejects(split.discard(context), { code: "CASH_SPLIT_NOT_DISCARDABLE" });
+  const finalPart = part(500);
+  const paid = await split.add(context, finalPart);
+  assert.equal(paid.paid, true);
+  assert.equal(paid.remainingCents, 0);
+  assert.equal(paid.parts.length, 2);
+  assert.equal(order.status, 1);
+  assert.equal(order.payment_status, "paid");
+  assert.deepEqual(await split.add(context, finalPart), paid);
+  await assert.rejects(split.add(context, part(500)), { code: "CASH_SPLIT_INELIGIBLE" });
+  assert.deepEqual(stock, ["commit"]);
+  assert.deepEqual(loyalty, ["counter:split:12"]);
+});
+
+test("only discards a checkout when no part is confirmed or awaiting the terminal", async () => {
+  const { context, order, parts, stock, loyalty, split, part } = heldCheckout();
+  await split.add(context, part(500, "TPE Stripe"));
+  await assert.rejects(split.discard(context), { code: "CASH_SPLIT_NOT_DISCARDABLE" });
+  parts[0].payment_status = "failed";
+  assert.deepEqual(await split.discard(context), { discarded: true });
+  assert.deepEqual(await split.discard(context), { discarded: true });
+  assert.equal(order.status, 0);
+  assert.equal(order.payment_status, "canceled");
+  assert.deepEqual(stock, ["release"]);
+  assert.deepEqual(loyalty, ["released"]);
+});
+
+test("an express full-terminal checkout can be discarded only by its cashier after attempts end", async () => {
+  const { context, order, stock, split, setTerminalAllocationStatus } = heldCheckout();
+  order.counter_checkout_hold = "terminal";
+  await assert.rejects(split.discard({ ...context, cashierId: 23 }), { code: "CASH_SPLIT_CASHIER" });
+  for (const status of ["processing", "succeeded"]) {
+    setTerminalAllocationStatus(status);
+    await assert.rejects(split.discard(context), { code: "CASH_SPLIT_NOT_DISCARDABLE" });
+  }
+  setTerminalAllocationStatus("failed");
+  assert.deepEqual(await split.discard(context), { discarded: true });
+  assert.deepEqual(stock, ["release"]);
+});
+
+test("the terminal callback releases a fully paid checkout with distinct references even after the cashier leaves", async () => {
+  const { context, order, parts, stock, loyalty, split, part, connection, dependencies, setArchived } = heldCheckout();
+  await split.add(context, part(500, "Espèces"));
+  const card = part(2000, "TPE Stripe");
+  assert.equal((await split.add(context, card)).remainingCents, 2000);
+  const terminal = parts[1];
+  const notify = () => completeCashRegisterPrepaymentForTerminalKey({ connection, shopId: context.shopId,
+    terminalKey: terminal.terminal_key, ...dependencies });
+  assert.equal(await notify(), false);
+  assert.equal(order.status, 0);
+  Object.assign(terminal, { payment_status: "succeeded", terminal_payment_id: 46 });
+  assert.equal(await notify(), true);
+  assert.equal(order.status, 1);
+  assert.equal(await notify(), false);
+  assert.deepEqual(stock, ["commit"]);
+  assert.deepEqual(loyalty, ["counter:split:12"]);
+  assert.deepEqual(JSON.parse(order.payment_parts), [
+    { paymentMethod: "Espèces", amountCents: 500 },
+    { paymentMethod: "TPE Stripe", amountCents: 2000, terminalPaymentId: 46 },
+  ]);
+  const paid = await split.get(context);
+  order.operator = 23;
+  setArchived();
+  assert.deepEqual(await split.get(context), paid);
+  assert.deepEqual(await split.add(context, card), paid);
+  await assert.rejects(split.get({ ...context, cashierId: 23 }), { code: "CASH_SPLIT_CASHIER" });
+});
+
+test("lists split and terminal checkouts only for the cashier and shop that own them", async () => {
+  const { context, split, part } = heldCheckout();
+  await split.add(context, part(500, "Espèces"));
+  const list = await split.list(context);
+  assert.deepEqual(list.map(({ id, orderNumber, remainingCents, kind }) => ({ id, orderNumber, remainingCents, kind })), [
+    { id: 12, orderNumber: "POS-12", remainingCents: 2000, kind: "split" },
+    { id: 13, orderNumber: "POS-13", remainingCents: 2500, kind: "terminal" },
+  ]);
+  assert.deepEqual(await split.list({ ...context, cashierId: 23 }), []);
+  assert.deepEqual(await split.list({ ...context, shopId: 8 }), []);
 });

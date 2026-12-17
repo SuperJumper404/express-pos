@@ -276,6 +276,8 @@ function buildMollieTerminalPayments({ pool, transaction, buildStore, ensureProv
           throw error;
         }
         if (orders.some(o => o.delivery_id != null || o.fulfillment_type === "delivery")) fail("TERMINAL_INVALID_ORDERS");
+        if (orders.some(order => Number(order.status) === 0 && order.counter_checkout_hold === "terminal")
+          && Number(input.discountValue || 0) !== 0) fail("TERMINAL_INVALID_INPUT");
         if (existing) {
           const old = await locked.listPaymentAllocations(scope(existing));
           if (existing.payment_kind !== "order" || Number(existing.cashier_user_id) !== Number(cashierUserId) ||

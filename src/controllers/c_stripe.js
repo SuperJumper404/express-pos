@@ -18,6 +18,8 @@ const {
   buildDestinationPaymentIntentParams,
   toStripeAmount,
 } = require("../helpers/stripePayment");
+const { realFeesEnabled, readSettlementTerms, refundTransferParams } = require("../helpers/stripeSettlement");
+const { enqueueStripeSettlementEvent } = require("../services/stripeSettlements");
 const {
   mGetShopInfo,
   mUpdateStripeAccount,
@@ -269,6 +271,7 @@ const buildQrTablePaymentIntentController = ({
       connectedAccountId: shop.stripe_account_id,
       commissionPercent: shop.stripe_commission_percent,
       paymentMethodConfigurationId,
+      realFees: !previous && realFeesEnabled(),
     };
     let checkoutResult;
     if (previous) {
@@ -339,6 +342,7 @@ const buildQrTablePaymentIntentController = ({
       shopId: req.shopid,
       commissionPercent: stripeConfig.commissionPercent,
       paymentMethodConfigurationId: stripeConfig.defaultPaymentMethods ? undefined : stripeConfig.paymentMethodConfigurationId,
+      realFees: stripeConfig.realFees,
     });
 
     const stripe = getStripeClient();
@@ -371,7 +375,7 @@ const buildQrTablePaymentIntentController = ({
       stripe_payment_intent_id: paymentIntent.id,
       amount: payableTotal,
       amount_cents: toStripeAmount(payableTotal),
-      application_fee_amount: stripeParams.application_fee_amount,
+      application_fee_amount: stripeParams.application_fee_amount ?? 0,
       currency: stripeParams.currency,
       status: paymentIntent.status,
     });
@@ -543,6 +547,7 @@ const buildRegenerateOrderPaymentIntent = ({
     shopId: order.shopid,
     commissionPercent: shop.stripe_commission_percent,
     paymentMethodConfigurationId,
+    realFees: realFeesEnabled(),
   });
   const paymentIntent = await stripe.paymentIntents.create(params, {
     idempotencyKey: `order-edit:${order.shopid}:${order.id}:${contentRevision}`,
@@ -563,7 +568,7 @@ const buildRegenerateOrderPaymentIntent = ({
       stripe_payment_intent_id: paymentIntent.id,
       amount: order.subtotal,
       amount_cents: toStripeAmount(order.subtotal),
-      application_fee_amount: params.application_fee_amount,
+      application_fee_amount: params.application_fee_amount ?? 0,
       currency: params.currency,
       status: paymentIntent.status,
       replacement_attempt_token: order.stripe_replacement_attempt_token,
@@ -1094,6 +1099,7 @@ exports.handleWebhook = async (req, res) => {
       envSTRIPEWEBHOOKSECRET,
     );
 
+    await enqueueStripeSettlementEvent(event);
     await handleStripeWebhookEvent(event);
 
     res.json({ received: true });
@@ -1224,11 +1230,12 @@ const buildRefundPaidOrderController = ({
     }
     if (!refund) {
       let chargeId = payment.stripe_charge_id || null;
-      if (!chargeId) {
-        const paymentIntent = await stripe.paymentIntents.retrieve(
+      let paymentIntent;
+      if (!chargeId || Number(payment.application_fee_amount) === 0) {
+        paymentIntent = await stripe.paymentIntents.retrieve(
           payment.stripe_payment_intent_id,
         );
-        chargeId = stripeObjectId(paymentIntent && paymentIntent.latest_charge);
+        chargeId ||= stripeObjectId(paymentIntent && paymentIntent.latest_charge);
       }
       if (!chargeId) throw new Error("Stripe payment charge is unavailable");
 
@@ -1266,8 +1273,7 @@ const buildRefundPaidOrderController = ({
         refund = await stripe.refunds.create({
           payment_intent: payment.stripe_payment_intent_id,
           ...(payment.delivery_id != null && { amount: payment.amount_cents }),
-          reverse_transfer: true,
-          refund_application_fee: true,
+          ...refundTransferParams(paymentIntent),
           metadata: {
             order_id: String(orderId),
             shop_id: String(req.shopid),
@@ -1399,11 +1405,12 @@ const buildTerminalOrderRefundService = ({
     if (!intent || intent.id !== payment.stripe_payment_intent_id || intent.status !== "succeeded"
       || intent.amount !== payment.amount_cents || intent.currency !== payment.currency
       || stripeObjectId(intent.on_behalf_of) !== payment.stripe_connected_account_id
-      || stripeObjectId(intent.transfer_data && intent.transfer_data.destination) !== payment.stripe_connected_account_id
+      || (readSettlementTerms(intent)?.accountId ?? stripeObjectId(intent.transfer_data?.destination)) !== payment.stripe_connected_account_id
       || !intent.metadata || intent.metadata.shop_id !== String(scope.shopId)
       || intent.metadata.terminal_payment_id !== String(scope.paymentId)) {
       throw new Error("Terminal payment ownership mismatch");
     }
+    return intent;
   };
   const dto = (allocation) => ({ refundId: allocation.stripe_refund_id, refundStatus: allocation.refund_status });
   const persist = async ({ scope, store }, refund, generation, authoritative) => dto(await retryTerminalTransaction(
@@ -1449,7 +1456,7 @@ const buildTerminalOrderRefundService = ({
       const current = await context(shopId, orderId);
       const { store, payment, allocation, scope } = current;
       const { paymentId } = scope;
-      await validateOwnership(current);
+      const intent = await validateOwnership(current);
 
       // Wait for the owner before comparing the observed attempt. Row locks are
       // released before Stripe calls, so webhooks can still reconcile in flight.
@@ -1492,7 +1499,7 @@ const buildTerminalOrderRefundService = ({
         const authoritative = Boolean(refund);
         if (!refund) refund = await stripe.refunds.create({
           payment_intent: payment.stripe_payment_intent_id, amount: allocation.amount_cents,
-          reverse_transfer: true, refund_application_fee: true, metadata,
+          ...refundTransferParams(intent), metadata,
         }, { idempotencyKey: `terminal-refund:${shopId}:${paymentId}:${orderId}:g${generation}` });
         if (validateRefund(current, refund) !== generation) throw new Error("Terminal refund generation mismatch");
         return persist(locked, refund, generation, authoritative);

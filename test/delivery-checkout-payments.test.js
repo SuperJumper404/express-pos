@@ -20,6 +20,7 @@ function checkoutFixture() {
     if (sql.includes("SELECT id,stripe_account_id")) return [[shop]];
     if (sql.includes("SELECT id FROM users")) return [[{ id: actor.id }]];
     if (sql.includes("stripe_terminal_payment_orders")) return [connection.activeTerminal ? [{ id: 14 }] : []];
+    if (sql.includes("FROM cash_register_split_parts")) return [[]];
     if (sql.includes("SELECT * FROM delivery_checkout_sessions")) return [active ? [active] : []];
     if (sql.includes("INSERT INTO delivery_checkout_sessions")) active = values[0];
     else if (sql.includes("DELETE FROM delivery_checkout_sessions")) active = undefined;
@@ -88,6 +89,28 @@ test("a confirmed Apple Pay charge settles the linked order exactly once", async
   assert.equal(payments[0].payment_method, "Apple Pay");
   assert.equal(order.payment_status, "paid");
   assert.equal(order.stripe_payment_intent_id, "pi_fixture");
+});
+
+test("delivery Checkout snapshots the restaurant margin and accepts a paid charge with separate settlement", async (t) => {
+  const flag = "STRIPE_REAL_FEE_SETTLEMENT_ENABLED";
+  const previous = process.env[flag];
+  process.env[flag] = "true";
+  t.after(() => { if (previous === undefined) delete process.env[flag]; else process.env[flag] = previous; });
+  const { checkout, payments, savedRequests, sessions } = checkoutFixture();
+  const { attemptId } = await checkout.courier(request);
+  const params = savedRequests[0].payment_intent_data;
+  assert.equal(params.metadata.pos_margin_bps, "500");
+  assert.equal(params.application_fee_amount, undefined);
+  assert.equal(params.transfer_data, undefined);
+  Object.assign(sessions.get(attemptId), {
+    status: "complete", payment_status: "paid",
+    payment_intent: {
+      ...params, id: "pi_actual_fee", status: "succeeded", amount_received: 2400, currency: "eur",
+      latest_charge: { id: "ch_actual_fee", payment_method_details: { type: "card" } },
+    },
+  });
+  assert.equal((await checkout.courier({ ...request, action: "read" })).status, "paid");
+  assert.equal(payments[0].application_fee_amount, 0);
 });
 
 test("an old cancel cannot expire a new QR, and a confirmed expiration releases the order", async () => {

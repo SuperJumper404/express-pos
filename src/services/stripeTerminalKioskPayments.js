@@ -1,4 +1,5 @@
 const { toStripeAmount } = require("../helpers/stripePayment");
+const { snapshotStripeMargin } = require("../helpers/stripeSettlement");
 const {
   TERMINAL_PAYMENT_METHOD,
   calculateTerminalApplicationFee,
@@ -310,6 +311,7 @@ const buildStripeTerminalKioskPaymentService = ({
       const intent = await stripeCall(() => stripe.paymentIntents.create(buildTerminalPaymentIntentParams({
         totalCents: session.amount_cents,
         applicationFeeAmount: session.application_fee_amount,
+        marginBps: session.stripe_margin_bps,
         connectedAccountId: session.stripe_connected_account_id,
         terminalPaymentId: session.id,
         shopId: session.shopid,
@@ -379,7 +381,9 @@ const buildStripeTerminalKioskPaymentService = ({
         || Number(shop.stripe_charges_enabled) !== 1) fail("TERMINAL_CONNECT_NOT_READY");
       const amountCents = toStripeAmount(order.subtotal);
       if (amountCents < 50) fail("TERMINAL_INVALID_INPUT");
-      const applicationFeeAmount = calculateTerminalApplicationFee(amountCents, shop.stripe_commission_percent);
+      const marginBps = snapshotStripeMargin(shop.stripe_commission_percent);
+      const applicationFeeAmount = marginBps == null
+        ? calculateTerminalApplicationFee(amountCents, shop.stripe_commission_percent) : 0;
       const idempotencyToken = String(normalized.clientOrderToken || body.client_order_token || order.id);
       const activeReaderPayment = await store.findActivePaymentForReader({
         shopId,
@@ -397,6 +401,7 @@ const buildStripeTerminalKioskPaymentService = ({
           connectedAccountId: shop.stripe_account_id,
           amountCents,
           applicationFeeAmount,
+          marginBps,
           currency: "eur",
         });
       } catch (error) {

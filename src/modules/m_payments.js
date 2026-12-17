@@ -152,7 +152,7 @@ const sqlRepository = {
     let rows = await queryResult(connection, `SELECT orders.*, CAST(orders.delivery_id AS CHAR) AS delivery_id,
       CAST(orders.customer_account_id AS CHAR) AS customer_account_id,
       payments.stripe_charge_id, payments.stripe_refund_id, payments.refund_status,
-      payments.refund_failure_reason, payments.amount_cents, payments.status AS payment_record_status
+      payments.refund_failure_reason, payments.amount_cents, payments.application_fee_amount, payments.status AS payment_record_status
       FROM orders JOIN payments ON payments.order_id = orders.id
         AND payments.stripe_payment_intent_id = orders.stripe_payment_intent_id
         AND payments.status IN ('succeeded', 'refunded')
@@ -163,7 +163,7 @@ const sqlRepository = {
       const order = await resolveCommercialOrder({ orderId, shopId, connection });
       if (!order || order.archive_id == null || !["paid", "refunded"].includes(order.payment_status)) return [];
       const [payment] = await queryResult(connection, `SELECT stripe_charge_id, stripe_refund_id, refund_status,
-        refund_failure_reason, amount_cents, status AS payment_record_status FROM payments
+        refund_failure_reason, amount_cents, application_fee_amount, status AS payment_record_status FROM payments
         WHERE order_id = ? AND shop_id = ? AND stripe_payment_intent_id = ? AND status = ? LIMIT 1`,
       [orderId, shopId, order.stripe_payment_intent_id, order.payment_status === "paid" ? "succeeded" : "refunded"]);
       rows = payment ? [{ ...order, ...payment }] : [];
