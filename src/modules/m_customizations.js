@@ -1,5 +1,6 @@
 const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
+const { customizationError } = require("../helpers/weightedProducts");
 const { copyName } = require("../helpers/catalogDuplication");
 const {
   MAX_DELIVERY_CHOICE_IDS, minimumRepeatableExtraPrice, repeatableStockLimit,
@@ -21,7 +22,7 @@ const linkedStockLimit = (row, stockCredit) => {
   return Math.max(0, (Number(row.linked_stock) || 0) + credit);
 };
 const isLinkedProductAvailable = (row, stockCredit) => row.choice_type !== "linked_product"
-  || (row.resolved_linked_product_id !== null && !isEnabled(row.linked_archived)
+  || (row.resolved_linked_product_id !== null && row.linked_sale_unit !== "kg" && !isEnabled(row.linked_archived)
     && linkedStockLimit(row, stockCredit) !== 0);
 const hasEnoughChoices = (choices, minimum, allowRepeatedChoices) => allowRepeatedChoices
   ? minimumRepeatableExtraPrice(choices, minimum) !== null
@@ -191,6 +192,7 @@ const RESOLVED_PRODUCT_CONFIGURATIONS_SQL = `
     imported_choice.image AS override_image,
     step_choice.linked_product_id,
     linked_product.id AS resolved_linked_product_id,
+    linked_product.sale_unit AS linked_sale_unit,
     linked_product.name AS linked_name,
     linked_product.image AS linked_image,
     linked_product.stock AS linked_stock,
@@ -311,6 +313,7 @@ const LIST_CUSTOMIZATION_STEPS_SQL = `
     choice.name AS simple_name,
     choice.image AS simple_image,
     choice.linked_product_id,
+    linked_product.sale_unit AS linked_sale_unit,
     linked_product.name AS linked_name,
     linked_product.image AS linked_image,
     linked_product.stock AS linked_stock,
@@ -465,13 +468,14 @@ const normalizeStepProductIds = (productIds) => {
   return [...new Set(productIds.map(Number))];
 };
 
-const requireOwnedStepProducts = async ({ shopId, productIds, connection }) => {
+const requireOwnedStepProducts = async ({ shopId, productIds, connection, attaching = false }) => {
   const products = await queryRows(connection, `
     SELECT id, archived FROM products WHERE shopid = ? AND id IN (?)
+    ${attaching ? "AND sale_unit = 'unit'" : ""}
     ORDER BY id FOR UPDATE
   `, [shopId, productIds]);
   if (products.length !== productIds.length) {
-    throw configurationError("CUSTOMIZATION_PRODUCTS_NOT_OWNED", "Un produit est introuvable.");
+    throw configurationError("CUSTOMIZATION_PRODUCTS_NOT_OWNED", "Un produit est introuvable ou vendu au poids.");
   }
   return products;
 };
@@ -484,7 +488,7 @@ const attachCustomizationStepToProducts = ({ shopId, stepId, productIds, connect
     if (!step.active) {
       throw configurationError("CUSTOMIZATION_STEP_INACTIVE", "Activez l’étape avant de l’ajouter.");
     }
-    const products = await requireOwnedStepProducts({ shopId, productIds: ids, connection });
+    const products = await requireOwnedStepProducts({ shopId, productIds: ids, connection, attaching: true });
     const current = await queryRows(connection, `
       SELECT product_id, step_id, position FROM product_customization_steps
       WHERE product_id IN (?) ORDER BY product_id, position FOR UPDATE
@@ -507,6 +511,7 @@ const attachCustomizationStepToProducts = ({ shopId, stepId, productIds, connect
     if (linkedProducts.size) {
       const ownedLinkedProducts = await queryRows(connection, `
         SELECT id FROM products WHERE shopid = ? AND id IN (?)
+        AND sale_unit = 'unit'
         ORDER BY id FOR UPDATE
       `, [shopId, [...linkedProducts]]);
       if (ownedLinkedProducts.length !== linkedProducts.size) {
@@ -961,8 +966,9 @@ const normalizeChoiceData = async ({ shopId, data, connection }) => {
     };
   }
   const products = await queryRows(connection, `
-    SELECT id FROM products WHERE id = ? AND shopid = ?
+    SELECT id, sale_unit FROM products WHERE id = ? AND shopid = ? FOR UPDATE
   `, [data.linked_product_id, shopId]);
+  if (products[0]?.sale_unit === "kg") throw customizationError(data.linked_product_id);
   if (products.length !== 1) {
     throw configurationError(
       "CUSTOMIZATION_LINKED_PRODUCT_NOT_OWNED",
@@ -1308,7 +1314,7 @@ const validateConfigurationShape = (steps) => {
 
 const requireOwnedConfigurationProduct = async ({ shopId, productId, connection }) => {
   const products = await queryRows(connection, `
-    SELECT p.id
+    SELECT p.id, p.sale_unit
     FROM products p
     WHERE p.id = ? AND p.shopid = ?
     FOR UPDATE
@@ -1321,6 +1327,7 @@ const requireOwnedConfigurationProduct = async ({ shopId, productId, connection 
       { product_id: productId },
     );
   }
+  return products[0];
 };
 
 const validateConfigurationOwnership = async ({
@@ -1343,7 +1350,8 @@ const validateConfigurationOwnership = async ({
     `, [shopId, stepIds]);
   }
   // Use the same catalog-before-product lock order as shared step attachment.
-  await requireOwnedConfigurationProduct({ shopId, productId, connection });
+  const product = await requireOwnedConfigurationProduct({ shopId, productId, connection });
+  if (product.sale_unit === "kg" && steps.length) throw customizationError(productId);
   const stepsById = new Map(ownedSteps.map((step) => [idKey(step.id), step]));
   const missingStepId = stepIds.find((stepId) => !stepsById.has(idKey(stepId)));
   if (missingStepId != null) {
@@ -1364,6 +1372,7 @@ const validateConfigurationOwnership = async ({
         choice.linked_product_id,
         choice.active AS choice_active,
         linked_product.shopid AS linked_shop_id,
+        linked_product.sale_unit AS linked_sale_unit,
         linked_product.archived AS linked_archived,
         linked_product.stock AS linked_stock,
         linked_product.track_stock AS linked_product_track_stock,
@@ -1393,6 +1402,7 @@ const validateConfigurationOwnership = async ({
         );
       }
       if (choice.choice_type === "linked_product") {
+        if (choice.linked_sale_unit === "kg") throw customizationError(choice.linked_product_id);
         if (idKey(choice.linked_product_id) === idKey(productId)) {
           throw configurationError(
             "CUSTOMIZATION_PARENT_SELF_LINK",

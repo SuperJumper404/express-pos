@@ -287,6 +287,10 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
     }
     const old = matchProduct(item, key, category, savedByRef);
     if (old === undefined) continue;
+    if (old?.saleUnit === "kg") {
+      issue(key, `Modifiez le produit au poids « ${old.name} » depuis sa fiche produit.`);
+      continue;
+    }
     if (old?.ref && old.ref !== item.ref) {
       issue(key, `« ${old.name} » utilise déjà la référence « ${old.ref} ».`);
       continue;
@@ -454,6 +458,10 @@ const planCatalogImport = ({ catalog: rawCatalog, snapshot, resolutions = {} }) 
         const choiceKey = `choice:${item.ref}:${step.ref}:${choice.ref}`;
         const choiceLabel = `${label} · ${choice.name}`;
         const linked = choice.productRef ? linkedProducts.get(choice.productRef) : null;
+        if (linked?.saleUnit === "kg") {
+          issue(choiceKey, `Le produit au poids « ${linked.name} » ne peut pas servir de choix.`);
+          continue;
+        }
         if (choice.productRef && (!linked || sameTarget(productWrite, linked))) {
           issue(choiceKey, `Produit lié manquant ou identique pour « ${choiceLabel} ».`);
           continue;

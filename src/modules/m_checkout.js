@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
 const { parseMoney } = require("../helpers/money");
+const { readWeight, weightForbidden, weightSnapshot } = require("../helpers/weightedProducts");
 const { custom } = require("../helpers/response");
 const { withTransaction } = require("../helpers/withTransaction");
 const { validateConfiguredItem } = require("../helpers/customizationRules");
@@ -24,7 +25,7 @@ const { calculateDiscount } = require("../helpers/discount");
 const { LOYALTY_PAYMENT_METHOD, normalizePaymentMethod } = require("../helpers/paymentMethod");
 const { parseModulePermissions } = require("../helpers/staffPermissions");
 const {
-  assertCheckoutPaymentAuthority, counterPaymentForbidden, getCounterCheckoutHold,
+  assertCheckoutPaymentAuthority, counterPaymentForbidden, getCounterCheckoutHold, isCheckoutCashier,
 } = require("../helpers/checkoutPaymentAuthority");
 const { registerMethod, recordRegisterSettlement } = require("./m_deliveryRegisterPayments");
 const { findQrCheckout, qrCheckoutView, recordQrCheckout } = require("./m_qrCheckoutRecovery");
@@ -60,12 +61,14 @@ const canonicalPayload = (input) => {
     return {
       product_id: Number(item.productId),
       quantity: Number(item.quantity),
+      ...(item.weightGrams !== undefined && { weight_grams: item.weightGrams }),
       selected_choice_ids: (item.selectedChoiceIds || []).map(Number).sort((a, b) => a - b),
       ...(linked.length && { linked_choice_configurations: linked }),
     };
   }).sort((left, right) => (
     left.product_id - right.product_id
     || left.quantity - right.quantity
+    || (left.weight_grams || 0) - (right.weight_grams || 0)
     || JSON.stringify(left.selected_choice_ids).localeCompare(JSON.stringify(right.selected_choice_ids))
     || JSON.stringify(left.linked_choice_configurations || []).localeCompare(JSON.stringify(right.linked_choice_configurations || []))
   ));
@@ -248,6 +251,7 @@ const normalizeCheckoutRequestBody = (body = {}, { paymentModeOverride } = {}) =
     return {
       productId: item && item.product_id,
       quantity: item && item.quantity,
+      ...readWeight(item),
       selectedChoiceIds: publicChoiceIds !== undefined
         ? publicChoiceIds
         : compatibilityChoiceIds,
@@ -335,6 +339,7 @@ const validateCheckoutInput = (input = {}, { preview = false } = {}) => {
     return {
       productId: Number(item.productId),
       quantity: Number(item.quantity),
+      ...readWeight(item),
       selectedChoiceIds: choiceIds.map(Number),
       ...(linked.length && { linkedChoiceConfigurations: linked }),
     };
@@ -518,7 +523,7 @@ const sqlRepository = {
   getProducts: ({ shopId, productIds, connection }) => queryResult(
     connection,
     `SELECT id, shopid, name, price, vat_rate, vat_rate_dine_in, vat_rate_takeaway,
-            stock, track_stock, archived, is_hidden
+            stock, track_stock, archived, is_hidden, sale_unit
      FROM products
      WHERE shopid = ? AND id IN (?)
      ORDER BY id`,
@@ -1058,6 +1063,11 @@ const buildCheckoutModule = ({
 
   const createCheckout = async (input) => {
     const checkout = validateCheckoutInput(input);
+    const hasWeight = checkout.items.some(item => item.weightGrams !== undefined);
+    if (hasWeight && (input.sessionSubject !== "staff" || checkout.fulfillmentType === "delivery"
+      || ["stripe", "mollie", "stripe_terminal_kiosk", "mollie_terminal_kiosk"].includes(checkout.paymentMode))) {
+      throw weightForbidden();
+    }
     if (checkout.paymentMode.toLowerCase() === "mollie_terminal_kiosk" && (input.mollieTerminalCheckout !== true ||
       checkout.sessionSubject !== "service_point" || checkout.orderSource !== "borne" || checkout.fulfillmentType === "delivery")) {
       throw invalidRequest("payment_mode");
@@ -1076,7 +1086,10 @@ const buildCheckoutModule = ({
     const transactionWork = async (connection) => {
       // Archiving takes the same shop lock before moving the token out of orders.
       if (hold) await repository.lockShopForCounterCheckout({ shopId: checkout.shopId, connection });
-      const heldActor = hold ? await findCheckoutActor(checkout, connection) : null;
+      const heldActor = hold || hasWeight ? await findCheckoutActor(checkout, connection) : null;
+      const weightPoint = hasWeight ? await findCheckoutPoint(checkout, connection) : null;
+      if (hasWeight && (!isCheckoutCashier({ ...checkout, actor: heldActor })
+        || !["counter", "table"].includes(weightPoint.type))) throw weightForbidden();
       if (hold) assertCheckoutPaymentAuthority({ ...checkout, actor: heldActor });
       const qrOnline = !isDelivery && checkout.sessionSubject === 'service_point' && checkout.orderSource === 'table_qr'
         && ['stripe', 'mollie'].includes(checkout.paymentMode.toLowerCase()) && repository === sqlRepository;
@@ -1154,6 +1167,7 @@ const buildCheckoutModule = ({
       } = deliveryPricing ? { ...deliveryPricing, total: deliveryPricing.deliveryQuote.itemsTotalCents / 100 } : await quoteOrderItems({
         shopId: checkout.shopId,
         items: checkout.items,
+        allowWeight: checkout.sessionSubject === "staff",
         isTakeaway: checkout.isTakeaway,
         connection,
       });
@@ -1169,7 +1183,7 @@ const buildCheckoutModule = ({
       const takenBy = actor && isOrderTakerAccess(actor.access)
         ? { id: Number(actor.id), name: actor.username }
         : { id: null, name: null };
-      const servicePoint = await findCheckoutPoint(checkout, connection);
+      const servicePoint = weightPoint || await findCheckoutPoint(checkout, connection);
       if (hold && !["counter", "table"].includes(servicePoint.type)) throw counterPaymentForbidden();
       if (checkout.loyaltyGiftRewardId && checkout.sessionSubject === 'service_point'
         && !(checkout.orderSource === 'table_qr' || checkout.orderSource === 'web' || (checkout.orderSource === 'borne' && servicePoint.type === 'kiosk'))) {
@@ -1294,6 +1308,7 @@ const buildCheckoutModule = ({
             orderid: orderId,
             productid: item.productId,
             price: item.unitPrice,
+            ...weightSnapshot(item),
             qty: item.quantity,
             total: item.discountedTotal,
             vat_rate: item.vatRate,
@@ -1448,7 +1463,9 @@ const buildCheckoutModule = ({
           const profile = await customerPhone?.findExisting({ shopId: checkout.shopId, phone: checkout.customer.phone, connection });
           assertProfileLoyaltyMember(profile, checkout.loyaltyMemberId);
         }
-        const { total: subtotalBeforeDiscount, resolvedItems, serverQuote: quote } = await quoteOrderItems({ ...checkout, connection });
+        const { total: subtotalBeforeDiscount, resolvedItems, serverQuote: quote } = await quoteOrderItems({
+          ...checkout, connection, allowWeight: channel === 'cashier' && ['counter', 'table'].includes(servicePoint.type),
+        });
         const { discount, discountedItems } = priceCheckoutItems({ checkout, quote, resolvedItems, subtotalBeforeDiscount });
         const grossCents = cents(discount.total);
         const lines = discountedItems.map(item => ({

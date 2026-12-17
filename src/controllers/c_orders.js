@@ -495,6 +495,9 @@ const buildDeleteOrderController = ({
 exports.buildDeleteOrderController = buildDeleteOrderController;
 exports.deleteOrder = buildDeleteOrderController();
 exports.addDetailOrder = (req, res) => {
+  if (req.body.weight_grams !== undefined || req.body.weightGrams !== undefined) {
+    return custom(res, 409, "Utilisez la caisse pour une pesée.", null, { code: "DETAIL_CHECKOUT_REQUIRED" });
+  }
   const orderid = req.body.orderid;
   const productid = req.body.productid;
   const price = parseMoney(req.body.price);
@@ -559,6 +562,7 @@ exports.addDetailOrder = (req, res) => {
               });
           })
           .catch((error) => {
+            if (error instanceof DomainError) return custom(res, error.status, error.message, null, { code: error.code });
             failed(res, "Erreur serveur.", error.message);
           });
       })

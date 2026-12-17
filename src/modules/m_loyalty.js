@@ -38,7 +38,8 @@ const buildSqlLoyaltyRepository = ({ pool = require('../config/dbPool') } = {}) 
   },
   async activeGiftProducts({ shopId, productIds, connection, lock = false }) {
     const [rows] = await connection.query(`SELECT id FROM products
-      WHERE shopid=? AND id IN (?) AND archived=0 AND is_hidden=0 ORDER BY id${lock ? ' FOR SHARE' : ''}`, [shopId, productIds]);
+      WHERE shopid=? AND id IN (?) AND archived=0 AND is_hidden=0 AND sale_unit='unit'
+      ORDER BY id${lock ? ' FOR SHARE' : ''}`, [shopId, productIds]);
     return rows.map(({ id }) => Number(id));
   },
   async giftRequest({ shopId, orderId, connection, lock = false }) {

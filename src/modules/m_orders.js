@@ -130,6 +130,8 @@ const archiveSqlRepository = {
   findActiveOrderDetails: ({ orderId, shopId, connection }) => queryResult(
     connection,
     `SELECT *, orders.id AS id, orders.shopid AS shopid, orderdetail.id AS orderDetailsId,
+            IF(orderdetail.weight_grams IS NULL, 'unit', 'kg') AS sale_unit,
+            IF(orderdetail.weight_grams IS NULL, products.price, orderdetail.price) AS price,
             orderdetail.vat_rate AS vat_rate,
             orderdetail.unit_price_ht AS unit_price_ht,
             orderdetail.unit_vat AS unit_vat,
@@ -169,6 +171,8 @@ const archiveSqlRepository = {
   findArchivedOrderDetailsById: ({ archiveId, shopId, connection }) => queryResult(
     connection,
     `SELECT *, archives.id AS id, archives.shopid AS shopid, archivesdetail.id AS archiveDetailsId,
+            IF(archivesdetail.weight_grams IS NULL, 'unit', 'kg') AS sale_unit,
+            IF(archivesdetail.weight_grams IS NULL, products.price, archivesdetail.price) AS price,
             archivesdetail.vat_rate AS vat_rate,
             archivesdetail.unit_price_ht AS unit_price_ht,
             archivesdetail.unit_vat AS unit_vat,
@@ -192,6 +196,8 @@ const archiveSqlRepository = {
   findArchivedOrderDetailsByToken: ({ token, connection }) => queryResult(
     connection,
     `SELECT *, archives.id AS id, archivesdetail.id AS archiveDetailsId,
+            IF(archivesdetail.weight_grams IS NULL, 'unit', 'kg') AS sale_unit,
+            IF(archivesdetail.weight_grams IS NULL, products.price, archivesdetail.price) AS price,
             archivesdetail.vat_rate AS vat_rate,
             archivesdetail.unit_price_ht AS unit_price_ht,
             archivesdetail.unit_vat AS unit_vat,
@@ -651,6 +657,10 @@ const buildOrderArchiveModule = ({
         qty: detail.qty,
         total: detail.total,
         price: detail.price,
+        ...(detail.weight_grams != null && {
+          weight_grams: detail.weight_grams,
+          price_per_kg: detail.price_per_kg,
+        }),
         vat_rate: detail.vat_rate,
         unit_price_ht: detail.unit_price_ht,
         unit_vat: detail.unit_vat,
@@ -968,8 +978,16 @@ module.exports = {
   },
   mAddDetailOrder: (data, customizationList) => {
     return new Promise((resolve, reject) => {
-      conn.query("INSERT INTO orderdetail SET ? ", data, (err, result) => {
-        console.log("ADD DETAIL ORDER", err, result);
+      // The legacy split writer has no server quote and cannot accept a weighing.
+      conn.query(`INSERT INTO orderdetail (orderid, productid, price, qty, total)
+          SELECT o.id, p.id, ?, ?, ?
+          FROM orders o JOIN products p ON p.shopid = o.shopid
+          LEFT JOIN orderdetail d ON d.orderid = o.id AND d.weight_grams IS NOT NULL
+          WHERE o.id = ? AND p.id = ? AND p.sale_unit = 'unit' AND d.id IS NULL`,
+        [data.price, data.qty, data.total, data.orderid, data.productid], (err, result) => {
+        if (!err && !result.affectedRows) {
+          return reject(new DomainError(409, "DETAIL_CHECKOUT_REQUIRED", "Ajoutez les produits depuis la caisse."));
+        }
         if (!err) {
           let insertPromises = [];
           console.log("FLAG", customizationList);

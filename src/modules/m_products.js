@@ -9,6 +9,7 @@ const {
   replaceProductConfiguration,
 } = require("./m_customizations");
 const { isStockTrackedProduct } = require("../helpers/stockInventory");
+const { assertProductSaleUnit, customizationError } = require("../helpers/weightedProducts");
 
 const queryRows = async (connection, sql, params) => {
   const [rows] = await connection.query(sql, params);
@@ -66,6 +67,21 @@ const upsertProductStockItem = async (connection, productId, data) => {
   `, [productId]);
   const product = products[0];
   if (!product) return;
+  // Validate the effective record after a partial update, still inside the write transaction.
+  assertProductSaleUnit(product);
+  if (product.sale_unit === "kg") {
+    if (data.customization_config?.length || data.product_customization?.length) throw customizationError(productId);
+    const linked = await queryRows(connection, `
+      SELECT id FROM customization_step_choices WHERE linked_product_id = ? LIMIT 1 FOR UPDATE
+    `, [productId]);
+    if (linked.length) throw customizationError(productId);
+    if (data.customization_config === undefined && data.product_customization === undefined) {
+      const steps = await queryRows(connection, `
+        SELECT id FROM product_customization_steps WHERE product_id = ? LIMIT 1 FOR UPDATE
+      `, [productId]);
+      if (steps.length) throw customizationError(productId);
+    }
+  }
 
   const minimumStock = Number(data.minimum_stock ?? product.minimum_stock ?? 1);
   const targetStock = Number(data.target_stock ?? product.target_stock ?? product.stock ?? 0);
@@ -232,6 +248,7 @@ const buildProductModule = ({
       FROM products
       LEFT JOIN category ON products.categoryId = category.id
       WHERE products.shopid = ?
+        AND products.sale_unit = 'unit'
         AND COALESCE(products.archived, 0) = 0
         AND COALESCE(products.is_hidden, 0) = 0
       ORDER BY products.sort_order ASC, products.created ASC, products.id ASC
@@ -244,7 +261,7 @@ const buildProductModule = ({
     });
   };
 
-  const mDetailProduct = async (id) => {
+  const mDetailProduct = async (id, shopId) => {
     const products = await queryRows(connection, `
       SELECT products.*, category.name AS category, category.id AS categoryid,
         category.image AS category_image,
@@ -252,8 +269,8 @@ const buildProductModule = ({
       FROM products
       LEFT JOIN category ON products.categoryId = category.id
       LEFT JOIN stock_items si ON si.id = products.stock_item_id
-      WHERE products.id = ?
-    `, [id]);
+      WHERE products.id = ?${shopId == null ? "" : " AND products.shopid = ?"}
+    `, shopId == null ? [id] : [id, shopId]);
     if (products.length === 0) return [];
     return formatProducts(products, products[0].shopid);
   };
@@ -291,7 +308,7 @@ const buildProductModule = ({
 
   const mDuplicateProduct = ({ shopId, productId, copyImage }) => runInTransaction(async (connection) => {
     const [source] = await queryRows(connection, `
-      SELECT p.name, p.description, p.categoryid, p.price, p.image, p.track_stock,
+      SELECT p.name, p.description, p.categoryid, p.price, p.image, p.track_stock, p.sale_unit,
         p.stock_zero_behavior, p.vat_rate, p.vat_rate_dine_in, p.vat_rate_takeaway,
         p.customization_order_mode,
         si.unit AS stock_unit, COALESCE(si.minimum_stock, 1) AS minimum_stock,
@@ -324,6 +341,7 @@ const buildProductModule = ({
       FROM product_customization_steps WHERE product_id = ?
       ORDER BY position, id FOR UPDATE
     `, [productId]);
+    if (source.sale_unit === "kg" && steps.length) throw customizationError(productId);
     for (const step of steps) {
       const copy = await queryRows(connection, `
         INSERT INTO product_customization_steps (
@@ -341,8 +359,10 @@ const buildProductModule = ({
     return result;
   });
 
-  const mUpdateProduct = (data, id) => runInTransaction(async (transactionConnection) => {
+  const mUpdateProduct = (data, id, shopId) => runInTransaction(async (transactionConnection) => {
     const productData = { ...data };
+    delete productData.shopid;
+    delete productData.id;
     delete productData.customization_order_mode;
     delete productData.customization_config;
     delete productData.product_customization;
@@ -351,9 +371,10 @@ const buildProductModule = ({
     delete productData.target_stock;
     const result = await queryRows(
       transactionConnection,
-      "UPDATE products SET ? WHERE id = ?",
-      [productData, id],
+      `UPDATE products SET ? WHERE id = ?${shopId == null ? "" : " AND shopid = ?"}`,
+      shopId == null ? [productData, id] : [productData, id, shopId],
     );
+    if (shopId != null && !result.affectedRows) throw new DomainError(404, "PRODUCT_NOT_FOUND", "Produit introuvable.");
     await upsertProductStockItem(transactionConnection, id, data);
     if (Object.prototype.hasOwnProperty.call(data, "customization_config")) {
       const products = await queryRows(
