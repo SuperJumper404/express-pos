@@ -53,6 +53,7 @@ const normalizeAmendBody = (body) => {
     "delivery_idempotency_key",
     "delivery_edit_scope",
     "additions_only",
+    "preparing_edit",
     "discount_type",
     "discount_value",
   ]);
@@ -91,6 +92,7 @@ const normalizeAmendBody = (body) => {
     contentRevision: body.content_revision,
     expectedTotal: body.expected_total,
     ...(body.additions_only !== undefined && { additionsOnly: body.additions_only }),
+    ...(body.preparing_edit !== undefined && { preparingEdit: body.preparing_edit }),
     ...(isTakeaway !== undefined && {
       isTakeaway: [true, 1, "1"].includes(isTakeaway),
     }),

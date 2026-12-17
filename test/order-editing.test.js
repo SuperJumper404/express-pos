@@ -783,6 +783,46 @@ const runPreparingAdditionsContract = async () => {
   await assert.rejects(harness.amend({ ...addition, allowPreparingAdditions: true }), { code: "ORDER_EDIT_CONFLICT" });
 };
 
+const runPreparingReplacementContract = async () => {
+  const harness = makeAmendHarness();
+  const { order } = harness.getState();
+  Object.assign(order, {
+    status: 2, discount_type: "percent", discount_value: 10,
+    is_takeaway: 1, requested_ready_time: "19:30:00",
+  });
+  const replacement = {
+    preparingEdit: true, expectedTotal: 7, isTakeaway: false,
+    contentRevision: harness.revision(),
+    items: [{ productId: 30, quantity: 1 }],
+  };
+  await assert.rejects(harness.amend(replacement), { code: "ORDER_NOT_EDITABLE" });
+  const input = { ...replacement, allowPreparingAdditions: true };
+  await assert.rejects(harness.amend({ ...input, items: [] }), { code: "ORDER_EDIT_REQUEST_INVALID" });
+  const read = await harness.editing.getEditableOrder({ orderId: 42, shopId: 7, allowPreparingAdditions: true });
+  assert.strictEqual(read.preparing_edit, true);
+  const unchanged = await harness.amend({
+    ...input,
+    items: read.items.map(item => ({
+      productId: item.product_id,
+      quantity: item.quantity,
+      selectedChoiceIds: item.selections.map(choice => choice.product_customization_step_choice_id),
+    })),
+  });
+  assert.strictEqual(unchanged.content_revision, input.contentRevision);
+  assert.strictEqual(harness.getState().order.content_modified_at, undefined);
+  const result = await harness.amend(input);
+  const modified = harness.getState();
+  assert.strictEqual(result.total, 6.3);
+  assert.strictEqual(modified.order.status, 2);
+  assert.strictEqual(modified.order.ordernumber, order.ordernumber);
+  assert.strictEqual(modified.order.is_takeaway, 1);
+  assert.strictEqual(modified.order.requested_ready_time, "19:30:00");
+  assert.ok(modified.order.content_modified_at);
+  assert.deepStrictEqual(modified.details.map(({ productid }) => productid), [30]);
+  assert.strictEqual(modified.products.get(30), 4);
+  await assert.rejects(harness.amend(input), { code: "ORDER_EDIT_CONFLICT" });
+};
+
 const runStripeAmendControllerContracts = async () => {
   const events = [];
   const pendingOrder = {
@@ -1524,6 +1564,7 @@ runEditableReadContracts()
   .then(runControllerContracts)
   .then(runAmendOrderContracts)
   .then(runPreparingAdditionsContract)
+  .then(runPreparingReplacementContract)
   .then(runRepeatedChoiceAmendmentContract)
   .then(runNestedChoiceAmendmentContract)
   .then(runDeliveryEditScopeContracts)

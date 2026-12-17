@@ -17,6 +17,7 @@ const { isDeliveryOperator } = require("../helpers/deliveryAuthorization");
 const { adjustProductStock } = require("../helpers/productStockMutation");
 const { assertNoActiveTerminalPayment } = require("../helpers/terminalOrderPayment");
 const { ORDER_STATUSES } = require("../helpers/orderStatus");
+const { calculateDiscount } = require("../helpers/discount");
 
 const EDITABLE_PAYMENT_STATUSES = new Set(["unpaid", "requires_payment"]);
 const isOrderEditable = (order = {}) =>
@@ -358,6 +359,7 @@ const validateAmendInput = (input = {}) => {
     contentRevision: input.contentRevision.trim(),
     expectedTotal,
     additionsOnly: normalizeOptionalBoolean(input.additionsOnly, "additions_only") === true,
+    preparingEdit: normalizeOptionalBoolean(input.preparingEdit, "preparing_edit") === true,
     isTakeaway: normalizeOptionalBoolean(input.isTakeaway, "is_takeaway"),
     items: normalizeEditItems(input.items),
     deliveryQuoteToken: input.deliveryQuoteToken,
@@ -580,7 +582,7 @@ const buildOrderEditingModule = ({
       },
       items,
       content_revision: buildContentRevision(order, items),
-      ...(additionsOnly && { additions_only: true }),
+      ...(additionsOnly && { additions_only: true, preparing_edit: true }),
     };
   };
 
@@ -614,12 +616,14 @@ const buildOrderEditingModule = ({
       if (repository.assertNoActiveTerminalPayment) {
         await repository.assertNoActiveTerminalPayment({ connection, shopId: amendment.shopId, orderId: order.id });
       }
-      const { additionsOnly } = amendment;
-      if (additionsOnly) {
+      const { additionsOnly, preparingEdit } = amendment;
+      const editingDuringPreparation = additionsOnly || preparingEdit;
+      if (editingDuringPreparation) {
         if (input.allowPreparingAdditions !== true || !allowsPreparingAdditions(order)) {
-          throw new DomainError(422, "ORDER_NOT_EDITABLE", "Les ajouts sont réservés aux commandes en préparation à encaisser.");
+          throw new DomainError(422, "ORDER_NOT_EDITABLE", "Cette commande en préparation doit être à encaisser pour être modifiée.");
         }
         if (!amendment.items.length || amendment.deliveryEditScope) throw invalidEditRequest("items");
+        if (additionsOnly && preparingEdit) throw invalidEditRequest("preparing_edit");
       }
       let deliveryContext;
       let deliveryCheckout;
@@ -654,7 +658,7 @@ const buildOrderEditingModule = ({
           discountType: amendment.deliveryEditScope || amendment.discountType === undefined ? order.discount_type || "none" : amendment.discountType,
           discountValue: amendment.deliveryEditScope || amendment.discountValue === undefined ? Number(order.discount_value || 0) : amendment.discountValue,
         };
-      } else if (!additionsOnly && !isOrderEditable(order)) {
+      } else if (!editingDuringPreparation && !isOrderEditable(order)) {
         throw new DomainError(
           422,
           "ORDER_NOT_EDITABLE",
@@ -700,16 +704,25 @@ const buildOrderEditingModule = ({
       }
 
       let storedFlatLinkedLines;
-      if (addressOnly) {
+      if (addressOnly || preparingEdit) {
         const canonical = items => JSON.stringify(items.map(item => JSON.stringify(item)).sort());
         const stored = currentItems.map(item => [String(item.productid), String(item.qty), sortedChoiceIds(item),
           canonicalLinkedChoiceConfigurations(item.linked_choice_configurations)]);
         const submitted = amendment.items.map(item => [String(item.productId), String(item.quantity),
           item.selectedChoiceIds.map(String).sort((a, b) => a.localeCompare(b)),
           canonicalLinkedChoiceConfigurations(item.linkedChoiceConfigurations)]);
-        if (canonical(stored) !== canonical(submitted)) {
+        const sameItems = canonical(stored) === canonical(submitted);
+        if (preparingEdit && sameItems) {
+          return {
+            order_id: Number(order.id), total: parseMoney(order.subtotal), canceled: false,
+            content_revision: currentRevision,
+          };
+        }
+        if (addressOnly && !sameItems) {
           throw new DomainError(409, "DELIVERY_EDIT_CONTENT_CHANGED", "Rechargez la livraison. Les articles se modifient dans Commandes.");
         }
+      }
+      if (addressOnly) {
         const addressItems = storedAddressQuoteItems(details, snapshots);
         deliveryCheckout.items = addressItems.items;
         storedFlatLinkedLines = addressItems.storedFlatLinkedLines;
@@ -723,7 +736,7 @@ const buildOrderEditingModule = ({
         serverQuote: { total: 0, items: [] },
         requirements: new Map(),
       };
-      const nextIsTakeaway = deliveryContext ? true : additionsOnly || amendment.isTakeaway === undefined
+      const nextIsTakeaway = deliveryContext ? true : editingDuringPreparation || amendment.isTakeaway === undefined
         ? [true, 1, "1"].includes(order.is_takeaway)
         : amendment.isTakeaway;
       if (amendment.items.length) {
@@ -870,9 +883,17 @@ const buildOrderEditingModule = ({
         }
       }
 
+      const preparationDiscount = preparingEdit && calculateDiscount({
+        subtotal: quote.total, type: order.discount_type, value: order.discount_value,
+      });
       const orderChanges = additionsOnly ? {
         subtotal: (cents(order.subtotal) + cents(quote.total)) / 100,
         subtotal_before_discount: (cents(order.subtotal_before_discount ?? order.subtotal) + cents(quote.total)) / 100,
+        content_modified_at: timestamp,
+      } : preparingEdit ? {
+        subtotal: preparationDiscount.total,
+        subtotal_before_discount: quote.total,
+        discount_amount: preparationDiscount.amount,
         content_modified_at: timestamp,
       } : {
         subtotal: quote.total,
