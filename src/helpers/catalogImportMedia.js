@@ -174,13 +174,14 @@ function selectImages(draft, targets, selections) {
   });
 }
 
-function createImageTransfer({ productsDirectory, choicesDirectory, logger }) {
+function createImageTransfer({ categoriesDirectory, productsDirectory, choicesDirectory, logger }) {
+  const directories = { category: categoriesDirectory, product: productsDirectory, choice: choicesDirectory };
   const copied = [];
   return {
     async persist(selectedImages) {
       const filenames = Object.create(null);
       for (const [target, asset] of selectedImages) {
-        const directory = target.kind === "choice" ? choicesDirectory : productsDirectory;
+        const directory = directories[target.kind];
         await fs.mkdir(directory, { recursive: true });
         const filename = randomUUID() + asset.extension;
         const destination = path.join(directory, filename);

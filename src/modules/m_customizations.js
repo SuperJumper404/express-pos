@@ -327,6 +327,7 @@ const LIST_CUSTOMIZATION_STEPS_SQL = `
   LEFT JOIN customization_step_choices choice ON choice.step_id = step.id
   LEFT JOIN products linked_product ON linked_product.id = choice.linked_product_id
   WHERE step.shop_id = ?
+  AND step.catalog_import_replaced_by IS NULL
   ORDER BY step.id, choice.default_position, choice.id
 `;
 
@@ -900,6 +901,7 @@ const requireOwnedStep = async ({ shopId, stepId, connection }) => {
   const rows = await queryRows(connection, `
     SELECT step.id FROM customization_steps step
     WHERE step.id = ? AND step.shop_id = ?
+    AND step.catalog_import_replaced_by IS NULL
     FOR UPDATE
   `, [stepId, shopId]);
   if (rows.length !== 1) {
@@ -1193,6 +1195,7 @@ const updateDefaultCustomizationOrder = ({ shopId, stepIds, connection }) => {
     const ids = normalizeStepOrderIds(stepIds);
     const steps = await queryRows(connection, `
       SELECT id FROM customization_steps WHERE shop_id = ?
+      AND catalog_import_replaced_by IS NULL
       ORDER BY id FOR UPDATE
     `, [shopId]);
     requireMatchingStepOrder(steps.map(({ id }) => id), ids);
@@ -1334,6 +1337,7 @@ const validateConfigurationOwnership = async ({
       SELECT step.id, step.default_minimum_choices, step.default_maximum_choices, step.allow_repeated_choices
       FROM customization_steps step
       WHERE step.shop_id = ? AND step.id IN (?)
+      AND step.catalog_import_replaced_by IS NULL
       ORDER BY step.id
       FOR UPDATE
     `, [shopId, stepIds]);

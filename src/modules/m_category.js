@@ -1,4 +1,9 @@
 const conn = require("../config/db");
+const DomainError = require("../helpers/domainError");
+const { withTransaction } = require("../helpers/withTransaction");
+
+const MAX_MOVE_SIZE = 1000;
+const isValidId = (id) => Number.isSafeInteger(id) && id > 0;
 
 const normalizeOrderedIds = (ids) => {
   if (!Array.isArray(ids)) throw new Error("Invalid category order");
@@ -22,7 +27,10 @@ const query = (connection, sql, values) =>
     });
   });
 
-const buildCategoryModule = ({ connection = conn } = {}) => ({
+const buildCategoryModule = ({
+  connection = conn,
+  withTransaction: runInTransaction = withTransaction,
+} = {}) => ({
   mAddCategory: (data) => {
     return query(connection, "INSERT INTO category SET ?", data);
   },
@@ -34,6 +42,41 @@ const buildCategoryModule = ({ connection = conn } = {}) => ({
       values = [shopid];
     }
     return query(connection, sql, values);
+  },
+  mCategoryProducts: (shopid) => query(connection, `
+    SELECT id, name, categoryid AS categoryId
+    FROM products WHERE shopid = ? AND archived = 0
+    ORDER BY sort_order, created, id
+  `, [shopid]),
+  mMoveCategoryProducts: async (shopid, body) => {
+    const { sourceCategoryId, destinationCategoryId, productIds } = body || {};
+    if (!isValidId(sourceCategoryId) || !isValidId(destinationCategoryId)
+      || sourceCategoryId === destinationCategoryId) {
+      throw new DomainError(422, "INVALID_CATEGORIES", "Choisissez deux catégories différentes.");
+    }
+    if (!Array.isArray(productIds) || !productIds.length || productIds.length > MAX_MOVE_SIZE
+      || !productIds.every(isValidId) || new Set(productIds).size !== productIds.length) {
+      throw new DomainError(422, "INVALID_PRODUCTS", `Sélectionnez entre 1 et ${MAX_MOVE_SIZE} produits distincts.`);
+    }
+
+    return runInTransaction(async (tx) => {
+      const [categories] = await tx.query(`
+        SELECT id FROM category WHERE shopid = ? AND id IN (?) ORDER BY id FOR UPDATE
+      `, [shopid, [sourceCategoryId, destinationCategoryId]]);
+      if (categories.length !== 2) {
+        throw new DomainError(409, "CATEGORY_UNAVAILABLE", "Une catégorie est introuvable. Actualisez la liste.");
+      }
+
+      // The update locks matching rows. Throwing on a short count rolls back the full batch.
+      const [result] = await tx.query(`
+        UPDATE products SET categoryid = ?, updated = NOW()
+        WHERE shopid = ? AND categoryid = ? AND archived = 0 AND id IN (?)
+      `, [destinationCategoryId, shopid, sourceCategoryId, productIds]);
+      if (result.affectedRows !== productIds.length) {
+        throw new DomainError(409, "PRODUCT_SELECTION_STALE", "La sélection a changé. Aucun produit déplacé. Actualisez la liste.");
+      }
+      return { moved: result.affectedRows };
+    });
   },
   mTotalCategory: () => {
     return query(connection, "SELECT COUNT (*) as total FROM category");

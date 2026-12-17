@@ -6,6 +6,7 @@ const path = require("node:path");
 const express = require("express");
 const { PNG } = require("pngjs");
 const { createCatalogImportRouter } = require("../src/routers/r_catalogImport");
+const { createCatalogImportStore } = require("../src/modules/m_catalogImport");
 
 const png = (color) => PNG.sync.write({
   width: 1,
@@ -74,13 +75,14 @@ const json = (body) => ({
   body: JSON.stringify(body),
 });
 
-async function fixture(t, { targets = [], apply } = {}) {
+async function fixture(t, { targets = [], apply, connection } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "smarteat-catalog-test-"));
   const tempDirectory = path.join(root, "preview");
   const productsDirectory = path.join(root, "products");
   const choicesDirectory = path.join(root, "choices");
+  const categoriesDirectory = path.join(root, "categories");
   const result = {};
-  const store = {
+  const store = connection ? createCatalogImportStore({ withTransaction: work => work(connection) }) : {
     async preview({ shopId, catalog: parsed }) {
       assert.equal(shopId, 17);
       assert.deepEqual(parsed, catalog);
@@ -102,7 +104,9 @@ async function fixture(t, { targets = [], apply } = {}) {
   };
   const app = express();
   app.use(express.json());
-  app.use(createCatalogImportRouter({ store, tempDirectory, productsDirectory, choicesDirectory, authenticate, logger: { error() {} } }));
+  app.use(createCatalogImportRouter({
+    store, tempDirectory, productsDirectory, choicesDirectory, categoriesDirectory, authenticate, logger: { error() {} },
+  }));
   const server = await new Promise(resolve => {
     const server = app.listen(0, "127.0.0.1", () => resolve(server));
   });
@@ -112,7 +116,7 @@ async function fixture(t, { targets = [], apply } = {}) {
     await fs.rm(root, { force: true, recursive: true });
   });
   const request = (url, options) => fetch("http://127.0.0.1:" + server.address().port + "/catalog-import" + url, options);
-  return { request, result, tempDirectory, productsDirectory, choicesDirectory };
+  return { request, result, tempDirectory, productsDirectory, choicesDirectory, categoriesDirectory };
 }
 
 async function start(request, file = multipart("file", JSON.stringify(catalog), "catalogue.json")) {
@@ -120,6 +124,98 @@ async function start(request, file = multipart("file", JSON.stringify(catalog), 
   assert.equal(response.status, 201);
   return response.json();
 }
+
+test("imports a category photo from a ZIP even without products and ignores unused categories without photos", async t => {
+  const inserted = [];
+  const connection = {
+    async query(sql, params) {
+      if (/FROM shop/.test(sql)) return [[{ id: 17 }]];
+      if (/SELECT/.test(sql)) return [[]];
+      if (/INSERT/.test(sql)) {
+        inserted.push(params);
+        return [{ insertId: 31 }];
+      }
+      assert.fail(sql);
+    },
+  };
+  const { request, categoriesDirectory } = await fixture(t, { connection });
+  const source = { ...catalog, categories: [
+    { ref: "pizza", name: "Pizza", image: "photos/pizza.png" },
+    { ref: "drinks", name: "Boissons" },
+  ] };
+  const archive = zip([
+    ["catalogue.json", Buffer.from(JSON.stringify(source))],
+    ["photos/pizza.png", red],
+  ]);
+  const draft = await start(request, multipart("file", archive, "catalogue.zip"));
+  const [target] = draft.preview.imageTargets;
+  assert.equal(target.kind, "category");
+  assert.equal(target.key, "category:pizza");
+  assert.equal(target.sourcePath, "photos/pizza.png");
+  assert.equal(target.suggestedAssetId, draft.assets[0].id);
+  const response = await request("/" + draft.draftId + "/apply", json({ revision: draft.preview.revision }));
+  assert.equal(response.status, 200);
+  assert.equal(inserted.length, 1);
+  const [[table, category]] = inserted;
+  assert.equal(table, "category");
+  assert.equal(category.catalog_ref, "pizza");
+  assert.equal(category.shopid, 17);
+  assert.deepEqual(await fs.readFile(path.join(categoriesDirectory, category.image)), red);
+});
+
+test("manual category photo replacement requires confirmation and rolls back only new files on failure", async t => {
+  const updates = [];
+  let fail = false;
+  const connection = {
+    async query(sql, params) {
+      if (/FROM shop/.test(sql)) return [[{ id: 17 }]];
+      if (/FROM category/.test(sql)) return [[{
+        id: 42, catalog_ref: "pizza", name: "Pizza", sort_order: 10, image: "old.png",
+      }]];
+      if (/FROM products p\s+WHERE/.test(sql)) return [[{
+        id: 9, catalog_ref: "reine", name: "Reine", categoryid: 42, price: 9, sort_order: 10,
+      }]];
+      if (/SELECT/.test(sql)) return [[]];
+      if (/UPDATE category SET/.test(sql)) {
+        if (fail) throw new Error("simulate rollback");
+        updates.push(params);
+        return [{ affectedRows: 1 }];
+      }
+      assert.fail(sql);
+    },
+  };
+  const { request, categoriesDirectory } = await fixture(t, { connection });
+  await fs.mkdir(categoriesDirectory);
+  await fs.writeFile(path.join(categoriesDirectory, "old.png"), red);
+  const source = { ...catalog, categories: [{ ref: "pizza", name: "Pizza" }],
+    products: [{ ref: "reine", name: "Reine", categoryRef: "pizza" }] };
+  for (const [replace, rollback] of [[false, false], [true, true], [true, false]]) {
+    fail = rollback;
+    const { draftId } = await start(request, multipart("file", JSON.stringify(source), "menu.json"));
+    const added = await request("/" + draftId + "/images", {
+      method: "POST", body: multipart("images", blue, "new.png"),
+    });
+    const { preview, assets } = await added.json();
+    const target = preview.imageTargets.find(row => row.key === "category:pizza");
+    assert.equal(target.targetId, 42);
+    assert.equal(target.existingImage, "old.png");
+    assert.equal(target.existingImageKind, "category");
+    const response = await request("/" + draftId + "/apply", json({
+      revision: preview.revision, images: { [target.key]: { assetId: assets[0].id, replace } },
+    }));
+    assert.equal(response.status, rollback ? 500 : 200);
+    if (!replace || rollback) {
+      assert.deepEqual(updates, []);
+      assert.deepEqual(await fs.readdir(categoriesDirectory), ["old.png"]);
+    }
+  }
+  assert.equal(updates.length, 1);
+  const [[fields, id, shopId]] = updates;
+  assert.deepEqual([id, shopId], [42, 17]);
+  assert.deepEqual(Object.keys(fields), ["image"]);
+  assert.deepEqual(await fs.readFile(path.join(categoriesDirectory, fields.image)), blue);
+  assert.deepEqual(await fs.readFile(path.join(categoriesDirectory, "old.png")), red);
+});
 
 test("imports a ZIP image and a photo uploaded directly in the preview", async (t) => {
   const targets = [

@@ -89,6 +89,73 @@ test("associates a single legacy product, previews its price and offers explicit
   assert.ok(planCatalogImport({ catalog: input, snapshot: doubled, resolutions: { [key]: 55 } }).issues.length);
 });
 
+test("moves a referenced product to a new category and keeps its identity and photo", () => {
+  const saved = existing({ ref: "reine", categoryId: 7 });
+  const plan = planCatalogImport({
+    catalog: catalog(product([])),
+    snapshot: { categories: [{ id: 7, name: "Tomate" }], products: [saved] },
+  });
+  assert.deepEqual(plan.issues, []);
+  assert.deepEqual(plan.changes.find(({ key }) => key === "product:reine"), {
+    key: "product:reine", label: "Produit · Reine (n°8)", action: "move", before: "Tomate", after: "Pizzas",
+  });
+  assert.equal(plan.operations.products[0].id, 8);
+  assert.equal(plan.imageTargets.find(({ key }) => key === "product:reine").existingImage, "ancienne.png");
+});
+
+test("asks before using an unreferenced namesake from another category and allows a distinct product", () => {
+  const input = {
+    catalog: catalog(product([size("standard", 900)])),
+    snapshot: snapshot(existing({ categoryId: 7 }), existing({ id: 9, categoryId: 7, archived: true }),
+      existing({ id: 10, categoryId: 7, ref: "other" })),
+  };
+  input.snapshot.categories.push({ id: 7, name: "Tomate" });
+  const [issue] = planCatalogImport(input).issues;
+  assert.deepEqual(issue.candidates.map(({ id }) => id), [8, 0]);
+  assert.match(issue.candidates[0].label, /Tomate/);
+  const select = (id) => planCatalogImport({ ...input, resolutions: { [issue.key]: id } });
+  assert.equal(select(8).operations.products[0].id, 8);
+  assert.equal(select(8).changes[0].action, "move");
+  assert.equal(select(0).operations.products[0].id, null);
+  assert.ok(select(10).issues.length);
+  input.snapshot.products.push(existing({ id: 11 }));
+  assert.equal(planCatalogImport(input).operations.products[0].id, 11);
+});
+
+test("a referenced namesake at destination does not hide a valid legacy product elsewhere", () => {
+  const input = {
+    catalog: catalog(product([size("standard", 900)])),
+    snapshot: snapshot(existing({ categoryId: 7 }), existing({ id: 9, ref: "other" })),
+  };
+  const [issue] = planCatalogImport(input).issues;
+  assert.deepEqual(issue.candidates.map(({ id }) => id), [8, 0]);
+  const plan = planCatalogImport({ ...input, resolutions: { [issue.key]: 8 } });
+  assert.deepEqual(plan.issues, []);
+  assert.equal(plan.operations.products[0].id, 8);
+});
+
+test("a legacy product can only be claimed once and the operator can correct the second selection", () => {
+  const input = {
+    catalog: catalog(product([size("standard", 900)]), product([size("standard", 900)], { ref: "second" })),
+    snapshot: snapshot(existing({ categoryId: 7 })),
+    resolutions: { "product:reine": 8, "product:second": 8 },
+  };
+  const [issue] = planCatalogImport(input).issues;
+  assert.equal(issue.key, "product:second");
+  assert.ok(issue.candidates.some(({ id }) => id === 0));
+  input.resolutions["product:second"] = 0;
+  assert.deepEqual(planCatalogImport(input).issues, []);
+});
+
+test("does not automatically merge different product references with the same name", () => {
+  const plan = planCatalogImport({
+    catalog: catalog(product([size("standard", 900)])),
+    snapshot: snapshot(existing({ categoryId: 7, ref: "other" })),
+  });
+  assert.deepEqual(plan.issues, []);
+  assert.equal(plan.operations.products[0].id, null);
+});
+
 test("preserves absolute prices of omitted sizes and keeps existing choices across a merge", () => {
   const productSteps = [{
     id: 9,
@@ -124,7 +191,7 @@ test("preserves absolute prices of omitted sizes and keeps existing choices acro
   assert.equal(write.steps[1].choices.find((entry) => entry.ref === "olive").extraPriceCents, 0);
   assert.equal(write.steps[1].choices.find((entry) => entry.ref === "oeuf").extraPriceCents, 80);
   assert.ok(!write.steps[1].choices.some((entry) => entry.ref === "ail"));
-  assert.deepEqual(result.imageTargets[0], {
+  assert.deepEqual(result.imageTargets.find(({ key }) => key === "product:reine"), {
     key: "product:reine", label: "Reine", kind: "product", targetId: 8,
     existingImage: "ancienne.png", existingImageKind: "product", sourcePath: "images/new.png",
   });
@@ -201,4 +268,30 @@ test("attaches an existing unassigned choice from a shared step instead of recre
   assert.equal(step.choices[0].templateId, 25);
   assert.equal(step.choices[0].extraPriceCents, 150);
   assert.deepEqual(result.issues, []);
+});
+
+test("shares an option only for the same name and the same choice identities", () => {
+  const stage = (ref, name, productRef) => ({
+    ref, name, choices: [{ ref: "frites", name: "Frites", ...(productRef && { productRef }) }],
+  });
+  const configured = (ref, options) => product([size("standard", 900)], { ref, name: ref, options });
+  const plan = planCatalogImport({
+    catalog: catalog(
+      configured("one", [stage("side", "Accompagnement", "frites"), stage("side-2", "Accompagnement", "frites")]),
+      configured("two", [stage("garnish", "Accompagnement", "frites")]),
+      configured("three", [stage("side", "Garniture", "frites")]),
+      configured("four", [stage("side", "Accompagnement", "other-fries")]),
+      configured("five", [stage("side", "Accompagnement")]),
+      product([size("standard", 400)], { ref: "frites", name: "Frites" }),
+      product([size("standard", 400)], { ref: "other-fries", name: "Autres frites" }),
+    ),
+    snapshot: snapshot(),
+  });
+  assert.deepEqual(plan.issues, []);
+  const [one, two, three, four, five] = plan.operations.products;
+  assert.equal(one.steps[0].sharedOption, two.steps[0].sharedOption);
+  assert.notEqual(one.steps[0].sharedOption, one.steps[1].sharedOption);
+  assert.notEqual(one.steps[0].sharedOption, three.steps[0].sharedOption);
+  assert.notEqual(one.steps[0].sharedOption, four.steps[0].sharedOption);
+  assert.notEqual(one.steps[0].sharedOption, five.steps[0].sharedOption);
 });
