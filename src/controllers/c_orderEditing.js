@@ -16,6 +16,8 @@ const regenerateOrderPaymentIntent = (...args) => (
   require("./c_stripe").regenerateOrderPaymentIntent(...args)
 );
 
+const canAddDuringPreparation = (req) => req.sessionSubject === "staff" && Number(req.access) === 0;
+
 const domainResponse = (res, error) => custom(
   res,
   error.status,
@@ -50,6 +52,7 @@ const normalizeAmendBody = (body) => {
     "delivery_expected_version",
     "delivery_idempotency_key",
     "delivery_edit_scope",
+    "additions_only",
     "discount_type",
     "discount_value",
   ]);
@@ -87,6 +90,7 @@ const normalizeAmendBody = (body) => {
   return {
     contentRevision: body.content_revision,
     expectedTotal: body.expected_total,
+    ...(body.additions_only !== undefined && { additionsOnly: body.additions_only }),
     ...(isTakeaway !== undefined && {
       isTakeaway: [true, 1, "1"].includes(isTakeaway),
     }),
@@ -114,6 +118,7 @@ const buildOrderEditingController = ({
     const order = await getOrder({
       orderId: req.params.id,
       shopId: req.shopid,
+      ...(canAddDuringPreparation(req) && { allowPreparingAdditions: true }),
     });
     if (!order) {
       return custom(res, 404, "Commande introuvable.", null, null);
@@ -151,6 +156,7 @@ const buildAmendOrderController = ({
       shopId,
       operatorId: Number(req.id),
       ...normalized,
+      ...(canAddDuringPreparation(req) && { allowPreparingAdditions: true }),
       prepareStripeReplacement: async ({ order, connection }) => {
         deliveryEdit = Boolean(order.delivery_id);
         if (order.payment_status === "unpaid" && !order.stripe_payment_intent_id) {

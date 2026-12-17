@@ -208,6 +208,8 @@ const runEditableReadContracts = async () => {
     () => editing.getEditableOrder({ orderId: 45, shopId: 7 }),
     (error) => error.status === 422 && error.code === "ORDER_NOT_EDITABLE",
   );
+  const preparing = await editing.getEditableOrder({ orderId: 45, shopId: 7, allowPreparingAdditions: true });
+  assert.strictEqual(preparing.additions_only, true);
   assert.strictEqual(await editing.getEditableOrder({ orderId: 46, shopId: 7 }), null);
   assert.deepStrictEqual(calls.find(([name, id]) => name === "findOrder" && id === 46), [
     "findOrder",
@@ -750,6 +752,35 @@ const runAmendOrderContracts = async () => {
       < harness.events.findIndex((event) => Array.isArray(event) && event[0] === "stock"),
     "Stripe is settled before the first order-content write",
   );
+};
+
+const runPreparingAdditionsContract = async () => {
+  const harness = makeAmendHarness();
+  const state = harness.getState();
+  state.order.status = 2;
+  state.order.subtotal_before_discount = 28;
+  state.order.discount_amount = 1;
+  const originalDetails = state.details.map(detail => ({ ...detail }));
+  const originalSnapshots = state.snapshots.map(snapshot => ({ ...snapshot }));
+  const originalSubtotal = Number(state.order.subtotal);
+  const contentRevision = harness.revision();
+  const addition = {
+    additionsOnly: true, expectedTotal: 7, contentRevision,
+    items: [{ productId: 30, quantity: 1 }],
+  };
+  await assert.rejects(harness.amend(addition), { code: "ORDER_NOT_EDITABLE" });
+  await assert.rejects(harness.amend({ ...addition, allowPreparingAdditions: true, items: [] }), { code: "ORDER_EDIT_REQUEST_INVALID" });
+  const result = await harness.amend({ ...addition, allowPreparingAdditions: true });
+  assert.strictEqual(result.total, originalSubtotal + 7);
+  assert.strictEqual(harness.getState().order.status, 2);
+  assert.strictEqual(harness.getState().order.content_modified_at, "2026-07-25 10:00:00");
+  assert.strictEqual(harness.getState().order.subtotal_before_discount, 35);
+  assert.strictEqual(harness.getState().order.discount_amount, 1);
+  assert.deepStrictEqual(harness.getState().details.slice(0, originalDetails.length), originalDetails);
+  assert.deepStrictEqual(harness.getState().snapshots, originalSnapshots);
+  assert.strictEqual(harness.getState().details.at(-1).productid, 30);
+  assert.strictEqual(harness.getState().products.get(30), 4);
+  await assert.rejects(harness.amend({ ...addition, allowPreparingAdditions: true }), { code: "ORDER_EDIT_CONFLICT" });
 };
 
 const runStripeAmendControllerContracts = async () => {
@@ -1492,6 +1523,7 @@ runEditableReadContracts()
   .then(runNestedEditableReadContract)
   .then(runControllerContracts)
   .then(runAmendOrderContracts)
+  .then(runPreparingAdditionsContract)
   .then(runRepeatedChoiceAmendmentContract)
   .then(runNestedChoiceAmendmentContract)
   .then(runDeliveryEditScopeContracts)
