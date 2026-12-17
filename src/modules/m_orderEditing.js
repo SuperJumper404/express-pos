@@ -16,11 +16,21 @@ const { isOrderTakerAccess } = require("../helpers/staffAccess");
 const { isDeliveryOperator } = require("../helpers/deliveryAuthorization");
 const { adjustProductStock } = require("../helpers/productStockMutation");
 const { assertNoActiveTerminalPayment } = require("../helpers/terminalOrderPayment");
+const { ORDER_STATUSES } = require("../helpers/orderStatus");
+const { calculateDiscount } = require("../helpers/discount");
 
 const EDITABLE_PAYMENT_STATUSES = new Set(["unpaid", "requires_payment"]);
 const isOrderEditable = (order = {}) =>
-  Number(order.status) === 1
+  Number(order.status) === ORDER_STATUSES.PENDING
   && EDITABLE_PAYMENT_STATUSES.has(String(order.payment_status));
+
+const allowsPreparingAdditions = (order) =>
+  Number(order.status) === ORDER_STATUSES.PREPARING
+  && order.payment_status === "unpaid"
+  && order.delivery_id == null && order.fulfillment_type !== "delivery"
+  && [null, "", "cash", "counter"].includes(order.payment_provider ?? null)
+  && !order.counter_checkout_hold && !order.payment_parts
+  && !order.stripe_payment_intent_id && !order.stripe_terminal_payment_id;
 
 const queryResult = async (connection, sql, params = []) => {
   const [result] = await (connection || pool).query(sql, params);
@@ -348,6 +358,8 @@ const validateAmendInput = (input = {}) => {
     operatorId: Number(input.operatorId),
     contentRevision: input.contentRevision.trim(),
     expectedTotal,
+    additionsOnly: normalizeOptionalBoolean(input.additionsOnly, "additions_only") === true,
+    preparingEdit: normalizeOptionalBoolean(input.preparingEdit, "preparing_edit") === true,
     isTakeaway: normalizeOptionalBoolean(input.isTakeaway, "is_takeaway"),
     items: normalizeEditItems(input.items),
     deliveryQuoteToken: input.deliveryQuoteToken,
@@ -495,15 +507,16 @@ const buildOrderEditingModule = ({
     })
   );
 
-  const getEditableOrder = async ({ orderId, shopId, connection }) => {
+  const getEditableOrder = async ({ orderId, shopId, connection, allowPreparingAdditions = false }) => {
     const order = await repository.findOrder({ orderId, shopId, connection });
     if (!order) return null;
+    const additionsOnly = allowPreparingAdditions && allowsPreparingAdditions(order);
     if (order.delivery_id) {
       const resolved = await deliveryOrders.resolveDeliveryOrder({ shopId, deliveryId: order.delivery_id, connection });
       deliveryOrders.assertEditable(resolved);
       order.delivery_version = resolved.delivery.version;
       order.delivery_fee_cents = resolved.delivery.charge.feeCents;
-    } else if (!isOrderEditable(order)) {
+    } else if (!additionsOnly && !isOrderEditable(order)) {
       throw new DomainError(
         422,
         "ORDER_NOT_EDITABLE",
@@ -569,6 +582,7 @@ const buildOrderEditingModule = ({
       },
       items,
       content_revision: buildContentRevision(order, items),
+      ...(additionsOnly && { additions_only: true, preparing_edit: true }),
     };
   };
 
@@ -601,6 +615,15 @@ const buildOrderEditingModule = ({
       }
       if (repository.assertNoActiveTerminalPayment) {
         await repository.assertNoActiveTerminalPayment({ connection, shopId: amendment.shopId, orderId: order.id });
+      }
+      const { additionsOnly, preparingEdit } = amendment;
+      const editingDuringPreparation = additionsOnly || preparingEdit;
+      if (editingDuringPreparation) {
+        if (input.allowPreparingAdditions !== true || !allowsPreparingAdditions(order)) {
+          throw new DomainError(422, "ORDER_NOT_EDITABLE", "Cette commande en préparation doit être à encaisser pour être modifiée.");
+        }
+        if (!amendment.items.length || amendment.deliveryEditScope) throw invalidEditRequest("items");
+        if (additionsOnly && preparingEdit) throw invalidEditRequest("preparing_edit");
       }
       let deliveryContext;
       let deliveryCheckout;
@@ -635,7 +658,7 @@ const buildOrderEditingModule = ({
           discountType: amendment.deliveryEditScope || amendment.discountType === undefined ? order.discount_type || "none" : amendment.discountType,
           discountValue: amendment.deliveryEditScope || amendment.discountValue === undefined ? Number(order.discount_value || 0) : amendment.discountValue,
         };
-      } else if (!isOrderEditable(order)) {
+      } else if (!editingDuringPreparation && !isOrderEditable(order)) {
         throw new DomainError(
           422,
           "ORDER_NOT_EDITABLE",
@@ -681,16 +704,25 @@ const buildOrderEditingModule = ({
       }
 
       let storedFlatLinkedLines;
-      if (addressOnly) {
+      if (addressOnly || preparingEdit) {
         const canonical = items => JSON.stringify(items.map(item => JSON.stringify(item)).sort());
         const stored = currentItems.map(item => [String(item.productid), String(item.qty), sortedChoiceIds(item),
           canonicalLinkedChoiceConfigurations(item.linked_choice_configurations)]);
         const submitted = amendment.items.map(item => [String(item.productId), String(item.quantity),
           item.selectedChoiceIds.map(String).sort((a, b) => a.localeCompare(b)),
           canonicalLinkedChoiceConfigurations(item.linkedChoiceConfigurations)]);
-        if (canonical(stored) !== canonical(submitted)) {
+        const sameItems = canonical(stored) === canonical(submitted);
+        if (preparingEdit && sameItems) {
+          return {
+            order_id: Number(order.id), total: parseMoney(order.subtotal), canceled: false,
+            content_revision: currentRevision,
+          };
+        }
+        if (addressOnly && !sameItems) {
           throw new DomainError(409, "DELIVERY_EDIT_CONTENT_CHANGED", "Rechargez la livraison. Les articles se modifient dans Commandes.");
         }
+      }
+      if (addressOnly) {
         const addressItems = storedAddressQuoteItems(details, snapshots);
         deliveryCheckout.items = addressItems.items;
         storedFlatLinkedLines = addressItems.storedFlatLinkedLines;
@@ -704,7 +736,7 @@ const buildOrderEditingModule = ({
         serverQuote: { total: 0, items: [] },
         requirements: new Map(),
       };
-      const nextIsTakeaway = deliveryContext ? true : amendment.isTakeaway === undefined
+      const nextIsTakeaway = deliveryContext ? true : editingDuringPreparation || amendment.isTakeaway === undefined
         ? [true, 1, "1"].includes(order.is_takeaway)
         : amendment.isTakeaway;
       if (amendment.items.length) {
@@ -720,7 +752,7 @@ const buildOrderEditingModule = ({
               items: amendment.items,
               isTakeaway: nextIsTakeaway,
               connection,
-              stockCredit,
+              ...(additionsOnly ? {} : { stockCredit }),
             });
           }
         } catch (error) {
@@ -753,11 +785,11 @@ const buildOrderEditingModule = ({
         });
       }
 
-      const deltas = requirementDeltas(before, quote.requirements);
+      const deltas = additionsOnly ? quote.requirements : requirementDeltas(before, quote.requirements);
       const canceled = amendment.items.length === 0;
       const productIds = [...new Set([
         ...deltas.keys(),
-        ...reservations.map((reservation) => Number(reservation.product_id)),
+        ...(!additionsOnly ? reservations.map((reservation) => Number(reservation.product_id)) : []),
       ])].sort((left, right) => left - right);
       const products = await repository.lockProducts({
         shopId: amendment.shopId,
@@ -813,17 +845,19 @@ const buildOrderEditingModule = ({
 
       const timestampDate = now();
       const timestamp = formatDate(timestampDate);
-      await repository.deleteSnapshots({ detailIds, connection });
-      await repository.deleteLegacyCustomizations({
-        orderId: order.id,
-        shopId: amendment.shopId,
-        connection,
-      });
-      await repository.deleteDetails({
-        orderId: order.id,
-        shopId: amendment.shopId,
-        connection,
-      });
+      if (!additionsOnly) {
+        await repository.deleteSnapshots({ detailIds, connection });
+        await repository.deleteLegacyCustomizations({
+          orderId: order.id,
+          shopId: amendment.shopId,
+          connection,
+        });
+        await repository.deleteDetails({
+          orderId: order.id,
+          shopId: amendment.shopId,
+          connection,
+        });
+      }
 
       const insertedDetails = [];
       const insertedSnapshots = [];
@@ -849,7 +883,19 @@ const buildOrderEditingModule = ({
         }
       }
 
-      const orderChanges = {
+      const preparationDiscount = preparingEdit && calculateDiscount({
+        subtotal: quote.total, type: order.discount_type, value: order.discount_value,
+      });
+      const orderChanges = additionsOnly ? {
+        subtotal: (cents(order.subtotal) + cents(quote.total)) / 100,
+        subtotal_before_discount: (cents(order.subtotal_before_discount ?? order.subtotal) + cents(quote.total)) / 100,
+        content_modified_at: timestamp,
+      } : preparingEdit ? {
+        subtotal: preparationDiscount.total,
+        subtotal_before_discount: quote.total,
+        discount_amount: preparationDiscount.amount,
+        content_modified_at: timestamp,
+      } : {
         subtotal: quote.total,
         subtotal_before_discount: deliveryContext ? quote.deliveryQuote.itemsTotalCents / 100 : quote.total,
         discount_type: deliveryContext ? quote.discount.type : "none",
@@ -880,7 +926,7 @@ const buildOrderEditingModule = ({
           reservation: {
             order_id: order.id,
             product_id: productId,
-            quantity: quote.requirements.get(productId) || 0,
+            quantity: (additionsOnly ? before.get(productId) || 0 : 0) + (quote.requirements.get(productId) || 0),
             status: reservationStatus,
             expires_at: expiresAt,
             created: timestamp,
@@ -907,11 +953,11 @@ const buildOrderEditingModule = ({
 
       const result = {
         order_id: Number(order.id),
-        total: quote.total,
+        total: orderChanges.subtotal,
         canceled,
         content_revision: buildContentRevision(
           { ...order, ...orderChanges, ...(deliveryContext && { delivery_version: order.delivery_version + 1 }) },
-          revisionItems(insertedDetails, insertedSnapshots),
+          [...(additionsOnly ? currentItems : []), ...revisionItems(insertedDetails, insertedSnapshots)],
         ),
       };
       if (deliveryContext) return deliveryOrders.reviseDeliveryForOrder({
