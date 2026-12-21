@@ -1,5 +1,3 @@
-const { mGetShopInfo } = require("../modules/m_shop");
-const { mDetailArchivedOrder } = require("../modules/m_orders");
 const { success, failed } = require("../helpers/response");
 const NodeCache = require("node-cache");
 
@@ -22,14 +20,6 @@ function setMultiple(key, value) {
 }
 function getAndPopPrintingJob(key, ticketType, oldestFirst = false) {
   const values = printingCache.get(key);
-  // console.log(
-  //   " JOB TO POP key =",
-  //   key,
-  //   " ticketType =",
-  //   ticketType,
-  //   " values =",
-  //   values,
-  // );
   if (!Array.isArray(values) || values.length === 0) return undefined;
 
   if (ticketType === "all" || oldestFirst) {
@@ -56,17 +46,7 @@ exports.addPrintingJob = async (req, res) => {
   try {
     const shopId = req.shopid;
     const xml = req.body?.requete;
-    const shopInfo = await mGetShopInfo(shopId);
-    console.log("ShopInfo =", shopInfo);
-    const orderId = req.body?.orderId;
     const ticketType = req.body?.ticketType;
-    console.log("TicketType =", ticketType);
-    console.log("OrderId =", orderId);
-    // if (orderId) {
-    //   const orderDetails = await mDetailArchivedOrder(orderId);
-    //   console.log("OrderDetails =", orderDetails);
-    // }
-    console.log("AddPrintingJob for shopId =", shopId, " XML =", xml);
     if (typeof xml !== "string" || !xml.trim()) {
       return failed(res, "Données d'impression manquantes.", "Missing XML in request.", 400);
     }
@@ -82,7 +62,6 @@ exports.getPrintingJob = async (req, res) => {
   try {
     // Printer sent data?
     const params = new URLSearchParams(req.body);
-    console.log("Params =", params.toString());
     const shopId = params.get("ID");
     const ticketType = params.get("Name");
 

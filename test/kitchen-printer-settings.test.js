@@ -122,6 +122,18 @@ test("only matching staff and service point sessions receive the shared IP", asy
   }
 });
 
+test("delivery contacts reach both cloud printers without being copied to logs", async (t) => {
+  const log = t.mock.method(console, "log", () => {});
+  const xml = "<PrintRequestInfo><text>0612345678 - 18 rue des Lilas</text></PrintRequestInfo>";
+  for (const ticketType of ["commande", "caisse"]) {
+    await addPrintingJob({ shopid: shopId, body: { requete: xml, ticketType } }, response());
+    const printed = response();
+    await getPrintingJob({ body: { ID: String(shopId), Name: ticketType } }, printed);
+    assert.equal(printed.payload, xml);
+  }
+  assert.doesNotMatch(JSON.stringify(log.mock.calls.map(call => call.arguments)), /0612345678|rue des Lilas/);
+});
+
 test("Epson polls for kitchen XML and acknowledgements leave the queue intact", async () => {
   const xml = "<PrintRequestInfo><ePOSPrint/></PrintRequestInfo>";
   for (const ticketType of ["caisse", "commande"]) {
