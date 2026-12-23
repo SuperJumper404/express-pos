@@ -187,7 +187,7 @@ const applicableFormulas = (stored, steps) => {
   return rules.filter(rule => rule.conditions.every(condition => {
     const ids = choices.get(condition.step_id);
     return ids?.size && (condition.step_choice_id == null || ids.has(condition.step_choice_id));
-  })).map(({ price, mode, conditions }) => ({ price, mode, conditions }));
+  })).map(({ name, price, mode, conditions }) => ({ name, price, mode, conditions }));
 };
 
 const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoiceConfigurations, useStoredFlatConfiguration }) => {

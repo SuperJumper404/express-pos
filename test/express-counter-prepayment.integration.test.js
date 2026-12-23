@@ -106,6 +106,22 @@ test("express checkout withholds partial orders and publishes once when Stripe c
       assert.equal((await split.get(context)).paid, true);
     }
 
+    const held = await createOrder("counter_terminal_prepaid");
+    const heldContext = { shopId, cashierId, orderId: held.orderId };
+    const snapshot = await split.get(heldContext);
+    assert.equal(snapshot.terminalHold, true);
+    assert.equal(snapshot.activeTerminal, null);
+    assert.equal(snapshot.remainingCents, 2500);
+    assert.deepEqual(await split.discard(heldContext), { discarded: true });
+    assert.equal((await getOrder(held.orderId)).payment_status, "canceled");
+    assert.equal(await stockState(held.orderId), "released");
+
+    const cash = await createOrder("counter_terminal_prepaid");
+    const cashContext = { shopId, cashierId, orderId: cash.orderId };
+    const cashPart = { paymentMethod: "Espèces", amountCents: 2500, requestId: randomUUID() };
+    assert.equal((await split.add(cashContext, cashPart)).paid, true);
+    assert.equal(await stockState(cash.orderId), "committed");
+
     const checkoutToken = randomUUID();
     const { orderId } = await createOrder("counter_terminal_prepaid", checkoutToken);
     const paymentId = await withTerminalTransaction(async locked => {
@@ -116,6 +132,10 @@ test("express checkout withholds partial orders and publishes once when Stripe c
       return insertId;
     });
     assert.equal((await getOrder(orderId)).status, 0);
+    const active = { shopId, cashierId, orderId };
+    assert.equal((await split.get(active)).activeTerminal.id, paymentId);
+    await assert.rejects(split.discard(active), { code: "CASH_SPLIT_NOT_DISCARDABLE" });
+    await assert.rejects(split.add(active, { ...cashPart, requestId: randomUUID() }), { code: "CASH_SPLIT_PENDING" });
     assert.equal((await confirm(paymentId, "pi_express_order", 2500)).finalized, true);
     assert.equal((await getOrder(orderId)).status, 1);
     assert.equal((await getOrder(orderId)).payment_status, "paid");

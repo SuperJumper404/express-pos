@@ -821,7 +821,7 @@ module.exports = {
            GROUP BY order_id
          ) stock_reservations ON stock_reservations.order_id = orders.id
          WHERE orders.shopid = ? AND (orders.status <> 0
-           ${includePendingSplits ? "OR (orders.status = 0 AND orders.counter_checkout_hold = 'split' AND orders.payment_status = 'unpaid')" : ""})
+           ${includePendingSplits ? "OR (orders.status = 0 AND orders.counter_checkout_hold IN ('split', 'terminal') AND orders.payment_status = 'unpaid')" : ""})
            ${omitNewDeliveries ? "AND orders.delivery_id IS NULL AND COALESCE(orders.fulfillment_type,'') <> 'delivery'" : ""}
          ORDER BY orders.created DESC`,
         [shopid],
