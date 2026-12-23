@@ -7,9 +7,19 @@ const validPrice = (value) => ['number', 'string'].includes(typeof value) &&
 const positiveInt = (value) => ['number', 'string'].includes(typeof value) &&
   /^\d+$/.test(String(value)) && Number.isSafeInteger(Number(value)) && Number(value) > 0
 
-const validateRules = (rules, steps) => {
-  if (!Array.isArray(rules) || !rules.length) throw new Error('Ajoutez une règle de prix.')
-  for (const step of steps.filter(active)) {
+// Shared rules refer to library IDs. Each product can override its step limits.
+const formulaSteps = (library) => library.map((step) => ({
+  ...step,
+  step_id: Number(step.id),
+  maximum_choices: 2147483647,
+  choices: (step.choices || []).map((choice) => ({
+    ...choice, step_choice_id: Number(choice.id),
+  })),
+}))
+
+const validateRules = (rules, steps, shared = false) => {
+  if (!Array.isArray(rules) || (!shared && !rules.length)) throw new Error('Ajoutez une règle de prix.')
+  for (const step of shared ? [] : steps.filter(active)) {
     if (step.choices.some((choice) => active(choice) && !validPrice(choice.extra_price))) {
       throw new Error('Vérifiez les prix unitaires des choix. Chaque prix doit être positif ou nul.')
     }
@@ -32,7 +42,7 @@ const validateRules = (rules, steps) => {
       if (!positiveInt(row?.step_id)) fail('Sélectionnez une étape.')
       const stepId = Number(row.step_id)
       const step = steps.find((s) => Number(s.step_id) === stepId && active(s))
-      if (!step) fail('Sélectionnez une étape active du produit.')
+      if (!step) fail('Sélectionnez une étape active.')
       const choiceId = row.step_choice_id == null ? null : Number(row.step_choice_id)
       const choices = step.choices.filter(active)
       if (choiceId != null && (!positiveInt(row.step_choice_id) || !choices.some((c) => Number(c.step_choice_id) === choiceId))) {
@@ -74,21 +84,26 @@ const matches = (item, condition) =>
   Number(item.step_id) === condition.step_id &&
   (condition.step_choice_id == null || Number(item.step_choice_id) === condition.step_choice_id)
 
-// Reserve precise choices first. For an entire step, include the most
-// expensive units first, independent of the order in which they were tapped.
-const takeBundle = (items, conditions) => {
-  const rest = items.slice()
+// A step can have both exact and wildcard requirements. Count all complete
+// bundles before allowing a wildcard to consume another bundle's exact choice.
+const completeBundles = (items, conditions) => {
+  let count = items.length
+  const needed = new Map()
   for (const condition of conditions) {
-    for (let i = 0; i < condition.quantity; i++) {
-      const index = rest.findIndex((item) => matches(item, condition))
-      if (index < 0) return null
-      rest.splice(index, 1)
+    needed.set(condition.step_id, (needed.get(condition.step_id) || 0) + condition.quantity)
+    if (condition.step_choice_id != null) {
+      const available = items.filter(item => matches(item, condition)).length
+      count = Math.min(count, Math.floor(available / condition.quantity))
     }
   }
-  return rest
+  for (const [stepId, quantity] of needed) {
+    const available = items.filter(item => Number(item.step_id) === stepId).length
+    count = Math.min(count, Math.floor(available / quantity))
+  }
+  return count
 }
 
-const compositionPrice = (rules, items) => {
+const compositionBreakdown = (rules, items) => {
   let remaining = [...items].sort((a, b) =>
     cents(b.extra_price) - cents(a.extra_price) || Number(a.step_choice_id) - Number(b.step_choice_id)
   )
@@ -105,17 +120,28 @@ const compositionPrice = (rules, items) => {
       }
       continue
     }
+    const bundles = completeBundles(remaining, rule.conditions)
+    if (!bundles) continue
     const conditions = [...rule.conditions].sort((a, b) =>
       Number(a.step_choice_id == null) - Number(b.step_choice_id == null)
     )
-    while (remaining.length >= total) {
-      const rest = takeBundle(remaining, conditions)
-      if (!rest) break
-      remaining = rest
-      amount += cents(rule.price)
+    for (const condition of conditions) {
+      let required = condition.quantity * bundles
+      remaining = remaining.filter((item) => {
+        if (!required || !matches(item, condition)) return true
+        required--
+        return false
+      })
     }
+    amount += bundles * cents(rule.price)
   }
-  return remaining.reduce((sum, item) => sum + cents(item.extra_price), amount) / 100
+  return {
+    total: remaining.reduce((sum, item) => sum + cents(item.extra_price), amount) / 100,
+    groupedPrice: amount / 100,
+    ungrouped: new Set(remaining),
+  }
 }
 
-module.exports = { compositionPrice, validateRules }
+const compositionPrice = (rules, items) => compositionBreakdown(rules, items).total
+
+module.exports = { compositionPrice, compositionBreakdown, formulaSteps, validateRules }

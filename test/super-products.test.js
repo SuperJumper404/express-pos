@@ -4,6 +4,8 @@ const { compositionPrice, validateRules } = require('../src/helpers/superProduct
 const { buildOrderQuoteModule } = require('../src/modules/m_orderQuote')
 const { buildProductModule } = require('../src/modules/m_products')
 const { buildProductController } = require('../src/controllers/c_products')
+const { getStepFormulas, replaceStepFormulas } = require('../src/modules/m_customizations')
+const { buildCustomizationController } = require('../src/controllers/c_customizations')
 // The legacy order module opens a database connection on import.
 const db = require.resolve('../src/config/db')
 require.cache[db] = { loaded: true, exports: {} }
@@ -23,6 +25,123 @@ const resolved = {
   choices: donuts(2).map((item, index) => ({ ...item, product_step_choice_id: 101 + index })),
 }
 const configs = async () => new Map([[42, [resolved]]])
+const xyz = rule(5, condition(1, 10), condition(2, 20), condition(3, 30))
+test('réserve chaque choix précis avant de compléter les lots avec les choix libres', async () => {
+  const pair = rule(5, condition(5, 50), condition(5))
+  const repeat = { ...resolved, choices: resolved.choices.map((c, i) => ({ ...c, extra_price: i ? 3 : 4 })) }
+  const { quoteOrderItems } = buildOrderQuoteModule({
+    repository: { getProducts: async () => [{ id: 42, price: 8, vat_rate: 10, choice_formulas: [pair] }] },
+    getResolvedProductConfigurations: async () => new Map([[42, [repeat]]]),
+  })
+  const quote = selectedChoiceIds => quoteOrderItems({ shopId: 1, items: [{ productId: 42, quantity: 1, selectedChoiceIds }] })
+  assert.equal((await quote([101, 102, 101, 102])).total, 18)
+  assert.equal((await quote([101, 102, 102, 102])).total, 19)
+  assert.equal((await quote([101, 101, 101, 102, 102])).total, 21)
+})
+test('la boutique de la session décide des formules accessibles', async () => {
+  const calls = []
+  const controller = buildCustomizationController({ catalog: {
+    getStepFormulas(params) { calls.push(params); return [xyz] },
+    replaceStepFormulas(params) { calls.push(params); return params.rules },
+  } })
+  const res = { status(code) { this.code = code; return this }, json(body) { this.body = body } }
+  const req = { shopid: 7, body: { shopid: 99, rules: [xyz] } }
+  await controller.getStepFormulas(req, res)
+  assert.equal(res.code, 200)
+  assert.deepEqual(res.body.data, [xyz])
+  await controller.replaceStepFormulas(req, res)
+  assert.equal(res.code, 200)
+  assert.deepEqual(calls, [{ shopId: 7 }, { shopId: 7, rules: [xyz] }])
+})
+
+test('trois choix de la même étape, un choix hors formule et une option imbriquée', async () => {
+  const sameStep = { ...xyz, conditions: xyz.conditions.map(row => ({ ...row, step_id: 1 })) }
+  const parent = { step_id: 1, product_step_id: 40, minimum_choices: 0, maximum_choices: 4,
+    choices: [2, 4, 10, 0.75].map((extra, i) => ({
+      step_choice_id: (i + 1) * 10, product_step_choice_id: 100 + i, extra_price: extra,
+    })) }
+  Object.assign(parent.choices[0], {
+    choice_type: 'linked_product', linked_product_id: 77,
+    linked_product_customization_steps: [{
+      product_step_id: 70, minimum_choices: 0, maximum_choices: 1,
+      choices: [{ product_step_choice_id: 201, extra_price: 0.5 }],
+    }],
+  })
+  const { quoteOrderItems } = buildOrderQuoteModule({
+    repository: { getProducts: async () => [{ id: 42, price: 8, vat_rate: 10, choice_formulas: [sameStep] }] },
+    getResolvedProductConfigurations: async () => new Map([[42, [parent]]]),
+  })
+  const { total, resolvedItems } = await quoteOrderItems({ shopId: 1, items: [{
+    productId: 42, quantity: 1, selectedChoiceIds: [100, 103, 101, 102],
+    linkedChoiceConfigurations: [{ choice_id: 100, selected_product_step_choice_ids: [201] }],
+  }] })
+  assert.equal(total, 14.25)
+  assert.deepEqual(resolvedItems[0].selectedChoices.map(c => c.extra_price), [0, 0.5, 0.75, 0, 0])
+})
+const menuSteps = [2, 4, 10, 1.25].map((price, i) => ({
+  step_id: i + 1, product_step_id: 50 + i, minimum_choices: 0, maximum_choices: 1,
+  choices: [{ step_choice_id: 10 * (i + 1), product_step_choice_id: 100 + i, extra_price: price }],
+}))
+
+test('formules partagées, base conservée, aucun cumul entre produits ou compositions', async () => {
+  const saved = [42, 43].map(id => ({
+    id, price: '8.00', vat_rate: 10, shopid: 1, choice_formulas: JSON.stringify([xyz]),
+  }))
+  const connection = { query: async (sql, params) => {
+    assert.match(sql, /shop_customization_formulas/)
+    return [saved.filter(p => !params[1] || params[1].includes(p.id))]
+  } }
+  const configurations = async () => new Map(saved.map(p => [p.id, menuSteps]))
+  const { quoteOrderItems } = buildOrderQuoteModule({ getResolvedProductConfigurations: configurations })
+  const line = (productId, ...selectedChoiceIds) => ({ productId, selectedChoiceIds, quantity: 1, price: 99 })
+  const quote = (...items) => quoteOrderItems({ shopId: 1, connection, items })
+  const full = line(42, 100, 101, 102)
+  assert.equal((await quote(line(42))).total, 8)
+  assert.equal((await quote(line(42, 100, 101))).total, 14)
+  assert.equal((await quote(full)).total, 13)
+  assert.equal((await quote(line(43, 102, 101, 100, 103))).total, 14.25)
+  assert.equal((await quote({ ...full, quantity: 2 })).total, 26)
+  for (const id of [42, 43]) {
+    assert.equal((await quote(line(42, 100, 101), line(id, 102))).total, 32)
+  }
+  const model = buildProductModule({ connection, getResolvedProductConfigurations: configurations })
+  const products = await model.mAllProduct(1)
+  assert.equal(products[0].choice_formulas[0].name, undefined)
+  assert.equal(products[1].choice_formulas[0].price, 5)
+  assert.equal(products[0].price, '8.00')
+})
+
+test('étapes et choix du commerce uniquement, sauvegarde et suppression de la dernière formule', async () => {
+  const saved = new Map()
+  const connection = { query: async (sql, params) => {
+    if (sql.includes('FROM customization_steps step')) {
+      assert.deepEqual(params, [7])
+      return [menuSteps.map(step => ({
+        step_id: step.step_id, step_active: 1, choice_id: step.choices[0].step_choice_id,
+        choice_active: 1, choice_type: 'simple', default_extra_price: 0,
+      }))]
+    }
+    if (sql.includes('INSERT INTO shop_customization_formulas')) {
+      saved.set(params[0], JSON.parse(params[1]))
+      return [{ affectedRows: 1 }]
+    }
+    if (sql.includes('FROM shop_customization_formulas')) {
+      return [saved.has(params[0]) ? [{ rules: saved.get(params[0]) }] : []]
+    }
+    throw new Error(sql)
+  } }
+  const save = rules => replaceStepFormulas({ shopId: 7, rules, connection })
+  const read = shopId => getStepFormulas({ shopId, connection })
+  await save([xyz])
+  assert.deepEqual(await read(7), [xyz])
+  assert.deepEqual(await read(8), [])
+  await assert.rejects(save([rule(1, condition(1, 99))]), { code: 'STEP_FORMULAS_INVALID' })
+  await assert.rejects(save([rule(1, condition(1, 20))]), { code: 'STEP_FORMULAS_INVALID' })
+  await assert.rejects(save(null), { code: 'STEP_FORMULAS_INVALID' })
+  assert.deepEqual(await read(7), [xyz])
+  await save([])
+  assert.deepEqual(await read(7), [])
+})
 test('noms des tarifs réservés aux commerçants, y compris sur le détail', async () => {
   const saved = [{ id: 42, super_rules: [box] }]
   const controller = buildProductController({ products: {

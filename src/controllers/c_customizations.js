@@ -347,7 +347,27 @@ const buildCustomizationController = ({
     }
   };
 
+  const getStepFormulas = async (req, res) => {
+    try {
+      const rules = await catalog.getStepFormulas({ shopId: req.shopid });
+      return custom(res, 200, "Formules chargées.", null, rules);
+    } catch (error) {
+      return sendError(res, error);
+    }
+  };
+
+  const replaceStepFormulas = async (req, res) => {
+    try {
+      const rules = await catalog.replaceStepFormulas({ shopId: req.shopid, rules: req.body?.rules });
+      return custom(res, 200, "Formules enregistrées.", null, rules);
+    } catch (error) {
+      return sendError(res, error);
+    }
+  };
+
   return {
+    getStepFormulas,
+    replaceStepFormulas,
     applyDefaultCustomizationOrder,
     attachCustomizationStepToProducts,
     createCustomizationChoice,

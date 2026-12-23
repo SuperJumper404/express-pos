@@ -523,7 +523,8 @@ const sqlRepository = {
   getProducts: ({ shopId, productIds, connection }) => queryResult(
     connection,
     `SELECT id, shopid, name, price, vat_rate, vat_rate_dine_in, vat_rate_takeaway,
-            stock, track_stock, archived, is_hidden, sale_unit, super_rules
+            stock, track_stock, archived, is_hidden, sale_unit, super_rules,
+            (SELECT rules FROM shop_customization_formulas WHERE shop_id = products.shopid) AS choice_formulas
      FROM products
      WHERE shopid = ? AND id IN (?)
      ORDER BY id`,

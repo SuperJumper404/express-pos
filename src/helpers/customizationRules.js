@@ -1,6 +1,6 @@
 const DomainError = require("./domainError");
 const { parseMoney } = require("./money");
-const { compositionPrice, validateRules } = require("./superProducts");
+const { compositionBreakdown, validateRules } = require("./superProducts");
 const { compareConfigurations, normalizeLinkedChoiceConfigurations } = require("./linkedChoiceConfigurations");
 
 const isDisabled = (value) => value === false || value === 0;
@@ -176,18 +176,34 @@ const readSuperRules = (product, steps) => {
   }
 };
 
+// A formula can span several steps, but only within this product. Keep internal
+// names out of the catalogue and ignore rules belonging to other products.
+const applicableFormulas = (stored, steps) => {
+  if (!stored || !steps.length) return [];
+  const rules = typeof stored === "string" ? JSON.parse(stored) : stored;
+  const choices = new Map(steps.filter(step => !isDisabled(step.active)).map(step => [
+    Number(step.step_id), new Set(step.choices.filter(c => !isDisabled(c.active)).map(c => Number(c.step_choice_id))),
+  ]));
+  return rules.filter(rule => rule.conditions.every(condition => {
+    const ids = choices.get(condition.step_id);
+    return ids?.size && (condition.step_choice_id == null || ids.has(condition.step_choice_id));
+  })).map(({ price, mode, conditions }) => ({ price, mode, conditions }));
+};
+
 const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoiceConfigurations, useStoredFlatConfiguration }) => {
   const linked = normalizeLinkedChoiceConfigurations(linkedChoiceConfigurations);
   const storedFlat = useStoredFlatConfiguration && !linked.length;
   const validationSteps = storedFlat ? steps[flatCustomizationSteps] || steps : steps;
   const configured = validateLevel(validationSteps, selectedChoiceIds, linked, [], storedFlat);
-  const rules = readSuperRules(product, validationSteps);
-  if (rules && !configured.selectedChoices.length) {
+  const legacy = readSuperRules(product, validationSteps);
+  if (legacy && !configured.selectedChoices.length) {
     throw new DomainError(422, "SUPER_PRODUCT_EMPTY", "Sélectionnez au moins un choix.");
   }
-  const basePrice = rules ? compositionPrice(rules, configured.selectedChoices
-    .filter(({ path }) => path.length === 1)
-    .map(({ step, choice }) => ({ ...choice, step_id: step.step_id }))) : parseMoney(product.price);
+  const rules = [...applicableFormulas(product.choice_formulas, validationSteps), ...(legacy || [])];
+  const roots = configured.selectedChoices.filter(({ path }) => path.length === 1)
+    .map(({ step, choice }) => ({ ...choice, step_id: step.step_id }));
+  const pricing = compositionBreakdown(rules, roots);
+  const basePrice = parseMoney(product.price) + (legacy ? pricing.total : pricing.groupedPrice);
   const nested = configured.linkedConfigurations.length > 0;
   const selectedChoices = configured.selectedChoices.map(({ step, choice, path }) => ({
     product_step_choice_id: choice.product_step_choice_id,
@@ -195,7 +211,8 @@ const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoic
     step_name: step.name,
     choice_type: choice.choice_type,
     choice_name: choice.choice_name,
-    extra_price: rules && path.length === 1 ? 0 : parseMoney(choice.extra_price),
+    extra_price: path.length === 1 && (legacy || !pricing.ungrouped.has(roots[path[0]]))
+      ? 0 : parseMoney(choice.extra_price),
     linked_product_id: choice.linked_product_id,
     ...(choice.linked_product_track_stock !== undefined && {
       linked_product_track_stock: choice.linked_product_track_stock,
@@ -212,6 +229,7 @@ const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoic
 };
 
 module.exports = {
+  applicableFormulas,
   readSuperRules,
   MAX_DELIVERY_CHOICE_IDS,
   flatCustomizationSteps,

@@ -9,6 +9,7 @@ const {
 } = require("../helpers/customizationRules");
 const { MAX_LINKED_DEPTH } = require("../helpers/linkedChoiceConfigurations");
 const { withTransaction } = require("../helpers/withTransaction");
+const { formulaSteps, validateRules } = require("../helpers/superProducts");
 
 const isDisabled = (value) => value === false
   || value === 0
@@ -391,6 +392,30 @@ const groupCustomizationStepRows = (rows, ignoreStepActivity = false) => {
 const listCustomizationSteps = async (shopId, connection) => groupCustomizationStepRows(
   await queryRows(connection, LIST_CUSTOMIZATION_STEPS_SQL, [shopId]),
 );
+
+const getStepFormulas = async ({ shopId, connection }) => {
+  const [row] = await queryRows(connection,
+    "SELECT rules FROM shop_customization_formulas WHERE shop_id = ?", [shopId]);
+  return typeof row?.rules === "string" ? JSON.parse(row.rules) : row?.rules || [];
+};
+
+const replaceStepFormulas = async ({ shopId, rules, connection }) => {
+  const save = async (db) => {
+    const steps = await listCustomizationSteps(shopId, db);
+    let normalized;
+    try {
+      normalized = validateRules(rules, formulaSteps(steps), true);
+    } catch (error) {
+      throw new DomainError(422, "STEP_FORMULAS_INVALID", error.message);
+    }
+    await queryRows(db, `
+      INSERT INTO shop_customization_formulas (shop_id, rules) VALUES (?, ?)
+      ON DUPLICATE KEY UPDATE rules = VALUES(rules)
+    `, [shopId, JSON.stringify(normalized)]);
+    return normalized;
+  };
+  return connection ? save(connection) : withTransaction(save);
+};
 
 const GET_CUSTOMIZATION_STEP_SQL = LIST_CUSTOMIZATION_STEPS_SQL.replace(
   "WHERE step.shop_id = ?",
@@ -1644,6 +1669,8 @@ const replaceProductConfiguration = async ({
 };
 
 module.exports = {
+  getStepFormulas,
+  replaceStepFormulas,
   applyDefaultCustomizationOrder,
   attachCustomizationStepToProducts,
   createCustomizationChoice,

@@ -1,7 +1,7 @@
 const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
 const { copyName } = require("../helpers/catalogDuplication");
-const { minimumConfigurationExtras, readSuperRules } = require("../helpers/customizationRules");
+const { minimumConfigurationExtras, readSuperRules, applicableFormulas } = require("../helpers/customizationRules");
 const { validateRules } = require("../helpers/superProducts");
 const { withTransaction } = require("../helpers/withTransaction");
 const {
@@ -224,8 +224,9 @@ const buildProductModule = ({
       productIds: products.map(({ id }) => id),
       connection,
     });
-    return products.map((product) => {
+    return products.map(({ choice_formulas, ...product }) => {
       const steps = productConfiguration(configurations, product.id);
+      const formulas = applicableFormulas(choice_formulas, steps);
       const state = resolveCustomizationState(steps);
       if (product.super_rules) {
         try {
@@ -238,6 +239,7 @@ const buildProductModule = ({
       }
       return {
         ...product,
+        ...(formulas.length && { choice_formulas: formulas }),
         ...(product.super_rules && { super_rules: decodeRules(product.super_rules) }),
         customization_steps: steps,
         product_customization: projectLegacyCustomizations(steps),
@@ -248,7 +250,7 @@ const buildProductModule = ({
         },
         blocking_product_step_id: state.product_step_id,
         customization_unavailable_reason: state.reason,
-        minimum_commandable_price: product.super_rules ? null : minimumCommandablePrice(
+        minimum_commandable_price: product.super_rules || formulas.length ? null : minimumCommandablePrice(
           product.price,
           steps,
           state.customization_available,
@@ -260,6 +262,7 @@ const buildProductModule = ({
   const mAllProduct = async (shopId) => {
     const products = await queryRows(connection, `
       SELECT products.*, category.name AS category, category.id AS categoryid,
+        (SELECT rules FROM shop_customization_formulas WHERE shop_id = products.shopid) AS choice_formulas,
         category.image AS category_image,
         si.unit AS stock_unit, si.minimum_stock, si.target_stock
       FROM products
@@ -299,6 +302,7 @@ const buildProductModule = ({
   const mDetailProduct = async (id, shopId) => {
     const products = await queryRows(connection, `
       SELECT products.*, category.name AS category, category.id AS categoryid,
+        (SELECT rules FROM shop_customization_formulas WHERE shop_id = products.shopid) AS choice_formulas,
         category.image AS category_image,
         si.unit AS stock_unit, si.minimum_stock, si.target_stock
       FROM products
