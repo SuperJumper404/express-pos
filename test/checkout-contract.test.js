@@ -3382,6 +3382,22 @@ const runSharedArchiveLoyaltyContracts = async () => {
   assert.strictEqual(calls[0][1].orderId, 42);
 };
 
+const runWeightedArchiveContract = async () => {
+  const { getState, orderModule } = makeArchiveHarness();
+  const state = getState();
+  state.details = [{ ...state.details[0], price: 23, qty: 1, weight_grams: 500, price_per_kg: "46.00" }];
+  state.activeSnapshots = [];
+  const [active] = await orderModule.mDetailOrder(42);
+  await orderModule.mArchiveOrder(42, "Carte", 7);
+  const [receipt] = await orderModule.mDetailArchivedOrderByToken("archive-token-42");
+  const [archived] = await orderModule.mDetailArchivedOrder(state.archives[0].id, 7);
+  for (const item of [active, receipt, archived]) {
+    assert.strictEqual(item.weight_grams, 500);
+    assert.strictEqual(item.price_per_kg, "46.00");
+    assert.strictEqual(Number(item.price), 23);
+  }
+};
+
 const runArchiveSnapshotContracts = async () => {
   let harness = makeArchiveHarness();
   const active = await harness.orderModule.mDetailOrder(42);
@@ -3686,6 +3702,7 @@ runProductReadContracts()
   .then(runPrepaidTerminalArchiveContract)
   .then(runNestedArchiveSnapshotContract)
   .then(runSharedArchiveLoyaltyContracts)
+  .then(runWeightedArchiveContract)
   .then(runArchiveSnapshotContracts)
   .then(() => console.log("customization and checkout contracts passed"))
   .catch((error) => {

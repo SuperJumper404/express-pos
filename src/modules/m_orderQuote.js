@@ -1,6 +1,7 @@
 const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
 const { parseMoney } = require("../helpers/money");
+const { weighLine, weightSnapshot } = require("../helpers/weightedProducts");
 const { buildVatSnapshot, resolveProductVatRate } = require("../helpers/vat");
 const { validateConfiguredItem } = require("../helpers/customizationRules");
 const { deliveryQuoteItemsHash } = require("../helpers/deliveryQuoteItems");
@@ -26,7 +27,8 @@ const sqlRepository = {
   getProducts: ({ shopId, productIds, connection }) => queryResult(
     connection,
     `SELECT id, shopid, name, price, vat_rate, vat_rate_dine_in, vat_rate_takeaway,
-            stock, track_stock, stock_zero_behavior, archived, is_hidden
+            stock, track_stock, stock_zero_behavior, archived, is_hidden, sale_unit, super_rules,
+            (SELECT rules FROM shop_customization_formulas WHERE shop_id = products.shopid) AS choice_formulas
      FROM products
      WHERE shopid = ? AND id IN (?)
      ORDER BY id`,
@@ -44,6 +46,7 @@ const buildOrderQuoteModule = ({
     shopId,
     items,
     isTakeaway = false,
+    allowWeight = false,
     connection,
     stockCredit,
     storedFlatLinkedLines,
@@ -79,6 +82,7 @@ const buildOrderQuoteModule = ({
       const { linkedChoiceConfigurations, ...line } = item;
       const product = findById(products, item.productId);
       const steps = findConfiguration(configurations, item.productId);
+      const weighing = weighLine({ product, item, steps, allowWeight });
       let validated;
       try {
         validated = validateItem({
@@ -92,7 +96,7 @@ const buildOrderQuoteModule = ({
         if (error instanceof DomainError) error.product_id = item.productId;
         throw error;
       }
-      const unitPrice = parseMoney(validated.unitPrice);
+      const unitPrice = weighing ? weighing.unitPrice : parseMoney(validated.unitPrice);
       const lineTotal = parseMoney(unitPrice * item.quantity);
       const vatSnapshot = buildVatSnapshot({
         unitPrice,
@@ -101,6 +105,7 @@ const buildOrderQuoteModule = ({
       });
       return {
         ...line,
+        ...weighing,
         product,
         steps,
         unitPrice,
@@ -118,6 +123,7 @@ const buildOrderQuoteModule = ({
       items: resolvedItems.map((item) => ({
         product_id: item.productId,
         quantity: item.quantity,
+        ...weightSnapshot(item),
         selected_choice_ids: [...item.selectedChoiceIds].sort((a, b) => a - b),
         ...(item.linkedChoiceConfigurations && {
           linked_choice_configurations: item.linkedChoiceConfigurations,

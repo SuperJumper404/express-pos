@@ -19,7 +19,7 @@ const readCatalog = async (connection, shopId, { lock = false } = {}) => {
     SELECT id, catalog_ref, name, image, sort_order FROM category WHERE shopid = ? ORDER BY id${forUpdate}
   `, [shopId]);
   const products = await queryRows(connection, `
-    SELECT p.id, p.catalog_ref, p.name, p.categoryid, p.price, p.image, p.archived, p.sort_order, p.customization_order_mode
+    SELECT p.id, p.catalog_ref, p.name, p.categoryid, p.price, p.image, p.archived, p.sort_order, p.customization_order_mode, p.sale_unit
     FROM products p
     WHERE p.shopid = ?
     ORDER BY p.id${forUpdate}
@@ -77,6 +77,7 @@ const readCatalog = async (connection, shopId, { lock = false } = {}) => {
     })),
     products: products.map((row) => ({
       id: row.id, ref: row.catalog_ref, name: row.name, categoryId: row.categoryid,
+      saleUnit: row.sale_unit,
       basePriceCents: toCents(row.price), image: row.image, archived: asBoolean(row.archived), sortOrder: row.sort_order,
       customizationOrderMode: row.customization_order_mode, steps: [],
     })),

@@ -10,6 +10,8 @@ const {
   detailCustomizationStep,
   duplicateCustomizationStep,
   listCustomizationSteps,
+  getStepFormulas,
+  replaceStepFormulas,
   removeCustomizationStepFromProducts,
   updateCustomizationChoice,
   updateCustomizationStep,
@@ -22,6 +24,8 @@ const routers = express.Router();
 
 routers
   .get("/customization-steps", authentication, listCustomizationSteps)
+  .get("/customization-steps/formulas", authentication, authAdmin, getStepFormulas)
+  .put("/customization-steps/formulas", authentication, authAdmin, replaceStepFormulas)
   .post("/customization-steps", authentication, authAdmin, createCustomizationStep)
   .patch("/customization-steps/default-order", authentication, authAdmin, updateDefaultCustomizationOrder)
   .post("/customization-steps/apply-default-order", authentication, authAdmin, applyDefaultCustomizationOrder)

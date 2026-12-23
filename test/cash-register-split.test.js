@@ -13,6 +13,7 @@ test("keeps an exact balance through an interrupted Stripe request, a decline an
   const payments = new Map();
   const connection = {
     async query(sql, values) {
+      if (sql.includes("FROM orderdetail")) return [[]];
       if (sql.includes("FROM cash_register_split_parts p")) {
         return [parts.filter(row => row.shopid === values[0] && row.order_id === values[1]).map(row => {
           const payment = payments.get(row.terminal_key);
@@ -120,7 +121,7 @@ test("keeps an exact balance through an interrupted Stripe request, a decline an
   ]);
 });
 
-const heldCheckout = () => {
+const heldCheckout = (details = []) => {
   const context = { shopId: 7, cashierId: 22, orderId: 12 };
   const order = { id: 12, shopid: 7, operator: 22, taken_by_user_id: 22, ordernumber: "POS-12", subtotal: "25.00",
     status: 0, payment_status: "unpaid", counter_checkout_hold: "split" };
@@ -130,6 +131,11 @@ const heldCheckout = () => {
   const stock = [];
   const loyalty = [];
   const connection = { async query(sql, values) {
+    if (sql.includes("FROM orderdetail")) {
+      assert.match(sql, /\bp\.image\b/);
+      assert.deepEqual(values, [7, 12]);
+      return [details];
+    }
     if (sql.startsWith("SELECT * FROM orders WHERE")) return [archive || order.shopid !== values[0] || order.id !== values[1] ? [] : [order]];
     if (sql.includes("FROM archives WHERE")) return [archive && order.shopid === values[0] && order.id === values[1] ? [archive] : []];
     if (sql.includes("FROM cash_register_settlements")) return [[]];
@@ -146,8 +152,8 @@ const heldCheckout = () => {
     }
     if (sql.includes("FROM cash_register_split_parts p")) return [[...parts]];
     if (sql.startsWith("INSERT INTO cash_register_split_parts")) {
-      const [, , cashier_id, request_id, amount_cents, payment_method, terminal_key] = values;
-      parts.push({ cashier_id, request_id, amount_cents, payment_method, terminal_key,
+      const [, , cashier_id, request_id, amount_cents, payment_method, terminal_key, item_selection] = values;
+      parts.push({ cashier_id, request_id, amount_cents, payment_method, terminal_key, item_selection,
         payment_status: terminal_key == null ? "succeeded" : "creating" });
       return [{ affectedRows: 1 }];
     }
@@ -175,6 +181,58 @@ const heldCheckout = () => {
   const setTerminalAllocationStatus = status => { terminalAllocationStatus = status; };
   return { context, order, parts, stock, loyalty, split, part, connection, dependencies, setArchived, setTerminalAllocationStatus };
 };
+
+const meal = [
+  { id: 1, name: "Burger", image: "burger.jpg", qty: 1, total: "8.00", choice_name: "Sauce" },
+  { id: 1, name: "Burger", image: "burger.jpg", qty: 1, total: "8.00", choice_name: "Fromage" },
+  { id: 2, name: "Pizza", qty: 1, total: "5.00" },
+  { id: 3, name: "Dessert", qty: 3, total: "12.00" },
+];
+const pick = (id, quantity = 1) => ({ id, quantity });
+
+test("records only selected units, resumes the same order and caps the final selection after a free amount", async () => {
+  const { split, context, part, order } = heldCheckout(meal);
+  Object.assign(order, { customer: "Alex", remark: "Sans sel", is_takeaway: 1 });
+  const initial = await split.get(context);
+  assert.equal(initial.customer, "Alex");
+  assert.equal(initial.remark, "Sans sel");
+  assert.equal(initial.takeaway, true);
+  assert.equal(initial.items.length, 3);
+  assert.equal(initial.items[0].image, "burger.jpg");
+  assert.equal(initial.items[1].image, null);
+  assert.deepEqual(initial.items[0].choices, ["Sauce", "Fromage"]);
+  const first = { ...part(1200), items: [pick(3), pick(1)] };
+  await split.add(context, first);
+  const again = await split.add(context, { ...first, items: first.items.slice().reverse() });
+  assert.equal(again.parts.length, 1);
+  assert.deepEqual(again.parts[0].items, [pick(1), pick(3)]);
+  assert.deepEqual((await split.get(context)).items.map(item => item.remainingQuantity), [0, 1, 2]);
+  await assert.rejects(split.add(context, { ...first, items: [pick(3, 3)] }), { code: "CASH_SPLIT_CONFLICT" });
+  for (const items of [[pick(1)], [pick(4)], [pick(3, 3)], [pick(2)]]) {
+    await assert.rejects(split.add(context, { ...part(800), items }), { code: "CASH_SPLIT_ITEMS_CHANGED" });
+  }
+  for (const items of [[], [pick(3, 0)], [pick(3, 1.5)], [pick(3), pick(3)]]) {
+    await assert.rejects(split.add(context, { ...part(800), items }), { code: "CASH_SPLIT_INVALID" });
+  }
+  const manual = await split.add(context, part(300));
+  assert.equal(manual.remainingCents, 1000);
+  assert.equal(manual.items[2].remainingQuantity, 2);
+  assert.equal((await split.add(context, { ...part(1000), items: [pick(2), pick(3, 2)] })).paid, true);
+});
+
+test("declined or cancelled TPE parts release the selection, with exact cents across three discounted units", async () => {
+  const { split, context, part, parts } = heldCheckout([{ id: 1, name: "Dessert", qty: 3, total: "25.00" }]);
+  for (const status of ["failed", "canceled"]) {
+    const pending = await split.add(context, { ...part(834, "TPE Stripe"), items: [pick(1)] });
+    assert.equal(pending.items[0].remainingQuantity, 3);
+    await assert.rejects(split.add(context, part(834)), { code: "CASH_SPLIT_PENDING" });
+    parts.at(-1).payment_status = status;
+  }
+  const paid = await split.add(context, { ...part(834), items: [pick(1)] });
+  assert.equal(paid.items[0].remainingCents, 1666);
+  await assert.rejects(split.add(context, { ...part(834), items: [pick(1)] }), { code: "CASH_SPLIT_ITEMS_CHANGED" });
+  assert.equal((await split.add(context, { ...part(1666), items: [pick(1, 2)] })).paid, true);
+});
 
 test("holds a checkout until both same-method parts are confirmed and retries do not recollect it", async () => {
   const { context, order, stock, loyalty, split, part } = heldCheckout();

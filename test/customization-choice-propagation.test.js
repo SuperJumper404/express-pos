@@ -41,6 +41,7 @@ const testStepPriceUpdate = async () => {
       if (/UPDATE product_customization_step_choices/.test(sql)) {
         assert.match(sql, /ON product_step\.id = product_choice\.product_customization_step_id/);
         assert.match(sql, /ON product\.id = product_step\.product_id/);
+        assert.match(sql, /product\.super_rules IS NULL/, "Les suppléments partagés ne remplacent pas les prix unitaires");
         assert.match(sql, /SET product_choice\.extra_price = \?\s+WHERE product_step\.step_id = \? AND product_choice\.step_choice_id = \?\s+AND product\.shopid = \?/);
         productPriceWrites.push(params);
         return [{ affectedRows: 2 }];

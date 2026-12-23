@@ -130,6 +130,9 @@ const archiveSqlRepository = {
   findActiveOrderDetails: ({ orderId, shopId, connection }) => queryResult(
     connection,
     `SELECT *, orders.id AS id, orders.shopid AS shopid, orderdetail.id AS orderDetailsId,
+            IF(orderdetail.weight_grams IS NULL, 'unit', 'kg') AS sale_unit,
+            IF(orderdetail.weight_grams IS NULL, products.price, orderdetail.price) AS price,
+            orderdetail.price AS sold_unit_price,
             orderdetail.vat_rate AS vat_rate,
             orderdetail.unit_price_ht AS unit_price_ht,
             orderdetail.unit_vat AS unit_vat,
@@ -169,6 +172,9 @@ const archiveSqlRepository = {
   findArchivedOrderDetailsById: ({ archiveId, shopId, connection }) => queryResult(
     connection,
     `SELECT *, archives.id AS id, archives.shopid AS shopid, archivesdetail.id AS archiveDetailsId,
+            IF(archivesdetail.weight_grams IS NULL, 'unit', 'kg') AS sale_unit,
+            IF(archivesdetail.weight_grams IS NULL, products.price, archivesdetail.price) AS price,
+            archivesdetail.price AS sold_unit_price,
             archivesdetail.vat_rate AS vat_rate,
             archivesdetail.unit_price_ht AS unit_price_ht,
             archivesdetail.unit_vat AS unit_vat,
@@ -192,6 +198,9 @@ const archiveSqlRepository = {
   findArchivedOrderDetailsByToken: ({ token, connection }) => queryResult(
     connection,
     `SELECT *, archives.id AS id, archivesdetail.id AS archiveDetailsId,
+            IF(archivesdetail.weight_grams IS NULL, 'unit', 'kg') AS sale_unit,
+            IF(archivesdetail.weight_grams IS NULL, products.price, archivesdetail.price) AS price,
+            archivesdetail.price AS sold_unit_price,
             archivesdetail.vat_rate AS vat_rate,
             archivesdetail.unit_price_ht AS unit_price_ht,
             archivesdetail.unit_vat AS unit_vat,
@@ -411,6 +420,17 @@ const mapLegacyCustomization = (row) => ({
   price: parseMoney(row.price),
 });
 
+const detailWithSnapshots = ({ super_rules, sold_unit_price, ...detail }, snapshots) => {
+  if (!snapshots?.length) return detail;
+  detail.customizationList = orderedCustomizationSnapshots(snapshots).map(mapSnapshotCustomization);
+  if (sold_unit_price != null) {
+    // History displays the base and the option supplements separately.
+    const extras = detail.customizationList.reduce((sum, choice) => sum + cents(choice.price), 0);
+    detail.price = (cents(sold_unit_price) - extras) / 100;
+  }
+  return detail;
+};
+
 const buildOrderArchiveModule = ({
   repository = archiveSqlRepository,
   withTransaction: runInTransaction = withTransaction,
@@ -432,11 +452,8 @@ const buildOrderArchiveModule = ({
     const legacyByDetail = groupBy(legacyRows, "order_details_id");
 
     return rows.map((row) => {
-      const result = { ...row };
-      if (snapshotsByDetail.has(row.orderDetailsId)) {
-        result.customizationList = orderedCustomizationSnapshots(snapshotsByDetail.get(row.orderDetailsId))
-          .map(mapSnapshotCustomization);
-      } else if (legacyByDetail.has(row.orderDetailsId)) {
+      const result = detailWithSnapshots(row, snapshotsByDetail.get(row.orderDetailsId));
+      if (!result.customizationList && legacyByDetail.has(row.orderDetailsId)) {
         result.customizationList = legacyByDetail
           .get(row.orderDetailsId)
           .map(mapLegacyCustomization);
@@ -451,11 +468,7 @@ const buildOrderArchiveModule = ({
     const snapshotsByDetail = groupBy(snapshots, "archivesdetail_id");
     return rows.map((row) => {
       const { counter_checkout_token_hash, counter_checkout_payload_hash, ...result } = row;
-      if (snapshotsByDetail.has(row.archiveDetailsId)) {
-        result.customizationList = orderedCustomizationSnapshots(snapshotsByDetail.get(row.archiveDetailsId))
-          .map(mapSnapshotCustomization);
-      }
-      return result;
+      return detailWithSnapshots(result, snapshotsByDetail.get(row.archiveDetailsId));
     });
   };
 
@@ -651,6 +664,10 @@ const buildOrderArchiveModule = ({
         qty: detail.qty,
         total: detail.total,
         price: detail.price,
+        ...(detail.weight_grams != null && {
+          weight_grams: detail.weight_grams,
+          price_per_kg: detail.price_per_kg,
+        }),
         vat_rate: detail.vat_rate,
         unit_price_ht: detail.unit_price_ht,
         unit_vat: detail.unit_vat,
@@ -763,7 +780,7 @@ const buildOrderArchiveModule = ({
 const orderArchiveModule = buildOrderArchiveModule();
 
 module.exports = {
-  mAllOrder: (shopid, { omitNewDeliveries = false } = {}) => {
+  mAllOrder: (shopid, { omitNewDeliveries = false, includePendingSplits = false } = {}) => {
     return new Promise((resolve, reject) => {
       conn.query(
         `SELECT orders.*, CAST(orders.delivery_id AS CHAR) AS delivery_id,
@@ -771,6 +788,13 @@ module.exports = {
                 service_points.name AS service_point_name,
                 stock_reservations.stock_reservation_status,
                 ${openCashSplitSql("orders")} AS has_cash_split,
+                ${includePendingSplits ? `COALESCE((
+                  SELECT SUM(part.amount_cents) FROM cash_register_split_parts part
+                  LEFT JOIN stripe_terminal_payments split_payment ON split_payment.shopid = part.shopid
+                    AND split_payment.idempotency_key = part.terminal_key
+                  WHERE part.shopid = orders.shopid AND part.order_id = orders.id
+                    AND (part.terminal_key IS NULL OR split_payment.status = 'succeeded')
+                ), 0) AS split_paid_cents,` : ""}
                 pending_terminal.id AS pending_terminal_payment_id, pending_terminal.provider AS terminal_provider,
                 CASE WHEN orders.payment_status = 'paid'
                   AND (orders.payment_provider = 'stripe_terminal' OR orders.payment_provider = 'mollie_terminal')
@@ -796,7 +820,8 @@ module.exports = {
            FROM order_stock_reservations
            GROUP BY order_id
          ) stock_reservations ON stock_reservations.order_id = orders.id
-         WHERE orders.shopid = ? AND orders.status <> 0
+         WHERE orders.shopid = ? AND (orders.status <> 0
+           ${includePendingSplits ? "OR (orders.status = 0 AND orders.counter_checkout_hold = 'split' AND orders.payment_status = 'unpaid')" : ""})
            ${omitNewDeliveries ? "AND orders.delivery_id IS NULL AND COALESCE(orders.fulfillment_type,'') <> 'delivery'" : ""}
          ORDER BY orders.created DESC`,
         [shopid],
@@ -968,8 +993,16 @@ module.exports = {
   },
   mAddDetailOrder: (data, customizationList) => {
     return new Promise((resolve, reject) => {
-      conn.query("INSERT INTO orderdetail SET ? ", data, (err, result) => {
-        console.log("ADD DETAIL ORDER", err, result);
+      // The legacy split writer has no server quote and cannot accept a weighing.
+      conn.query(`INSERT INTO orderdetail (orderid, productid, price, qty, total)
+          SELECT o.id, p.id, ?, ?, ?
+          FROM orders o JOIN products p ON p.shopid = o.shopid
+          LEFT JOIN orderdetail d ON d.orderid = o.id AND d.weight_grams IS NOT NULL
+          WHERE o.id = ? AND p.id = ? AND p.sale_unit = 'unit' AND d.id IS NULL`,
+        [data.price, data.qty, data.total, data.orderid, data.productid], (err, result) => {
+        if (!err && !result.affectedRows) {
+          return reject(new DomainError(409, "DETAIL_CHECKOUT_REQUIRED", "Ajoutez les produits depuis la caisse."));
+        }
         if (!err) {
           let insertPromises = [];
           console.log("FLAG", customizationList);

@@ -20,6 +20,12 @@ const { ORDER_STATUSES } = require("../helpers/orderStatus");
 const { calculateDiscount } = require("../helpers/discount");
 
 const EDITABLE_PAYMENT_STATUSES = new Set(["unpaid", "requires_payment"]);
+const assertNoWeighedDetails = (details) => {
+  // This editor replaces lines from current catalog prices and cannot preserve a weighing.
+  if (details.some(detail => detail.weight_grams != null)) {
+    throw new DomainError(409, "WEIGHTED_ORDER_NOT_EDITABLE", "Une commande contenant une pesée ne peut pas être modifiée.");
+  }
+};
 const isOrderEditable = (order = {}) =>
   Number(order.status) === ORDER_STATUSES.PENDING
   && EDITABLE_PAYMENT_STATUSES.has(String(order.payment_status));
@@ -58,7 +64,7 @@ const sqlRepository = {
   findOrderDetails: ({ orderId, shopId, connection }) => queryResult(
     connection,
     `SELECT orderdetail.id, orderdetail.orderid, orderdetail.productid,
-            orderdetail.qty, orderdetail.price, orderdetail.total
+            orderdetail.qty, orderdetail.price, orderdetail.total, orderdetail.weight_grams
      FROM orderdetail
      JOIN orders ON orders.id = orderdetail.orderid
      WHERE orderdetail.orderid = ? AND orders.shopid = ?
@@ -525,6 +531,7 @@ const buildOrderEditingModule = ({
     }
 
     const details = await repository.findOrderDetails({ orderId, shopId, connection });
+    assertNoWeighedDetails(details);
     const detailIds = details.map((detail) => detail.id);
     const snapshots = await repository.findSnapshots({ detailIds, shopId, connection });
     const snapshotsByDetail = groupBy(snapshots, "orderdetail_id");
@@ -672,6 +679,7 @@ const buildOrderEditingModule = ({
         shopId: amendment.shopId,
         connection,
       });
+      assertNoWeighedDetails(details);
       const detailIds = details.map((detail) => Number(detail.id));
       const reservations = await repository.lockReservations({
         orderId: order.id,

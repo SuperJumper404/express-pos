@@ -28,9 +28,14 @@ test("prepaid express split archives the original ledger and is recoverable by c
     await assert.rejects(archive(), { code: "COUNTER_PREPAYMENT_PENDING" });
 
     const split = buildCashRegisterSplit({ connection: pool, transaction });
+    const [item] = (await split.get(context)).items;
+    assert.equal(item.name, "Fixture product");
     const add = (amountCents, paymentMethod) => split.add(context, { requestId: randomUUID(), amountCents, paymentMethod });
     assert.equal((await add(500, "Espèces")).remainingCents, 750);
-    assert.equal((await add(750, "Carte bancaire")).paid, true);
+    const last = await split.add(context, { requestId: randomUUID(), amountCents: 750,
+      paymentMethod: "Carte bancaire", items: [{ id: item.id, quantity: 1 }] });
+    assert.equal(last.paid, true);
+    assert.deepEqual(last.parts[1].items, [{ id: item.id, quantity: 1 }]);
     await pool.query(`UPDATE orders SET status=3, operator=11 WHERE id=31`);
     const closed = await archive();
     assert.equal(closed.archive.payment, "Mixte");

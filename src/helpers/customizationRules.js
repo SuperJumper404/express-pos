@@ -1,5 +1,6 @@
 const DomainError = require("./domainError");
 const { parseMoney } = require("./money");
+const { compositionBreakdown, validateRules } = require("./superProducts");
 const { compareConfigurations, normalizeLinkedChoiceConfigurations } = require("./linkedChoiceConfigurations");
 
 const isDisabled = (value) => value === false || value === 0;
@@ -163,14 +164,46 @@ const validateLevel = (steps, selectedChoiceIds, linkedConfigurations, parentPat
   return { selectedChoices, linkedConfigurations: normalizedConfigurations.sort(compareConfigurations) };
 };
 
+// A shared step may have been modified after the pricing was saved. Never
+// silently sell at a different price if a rule has become impossible.
+const readSuperRules = (product, steps) => {
+  if (product.super_rules == null) return null;
+  try {
+    const rules = typeof product.super_rules === "string" ? JSON.parse(product.super_rules) : product.super_rules;
+    return validateRules(rules, steps);
+  } catch {
+    throw new DomainError(422, "SUPER_RULES_INVALID", "Les tarifs de ce produit doivent être vérifiés.");
+  }
+};
+
+// A formula can span several steps, but only within this product. Keep internal
+// names out of the catalogue and ignore rules belonging to other products.
+const applicableFormulas = (stored, steps) => {
+  if (!stored || !steps.length) return [];
+  const rules = typeof stored === "string" ? JSON.parse(stored) : stored;
+  const choices = new Map(steps.filter(step => !isDisabled(step.active)).map(step => [
+    Number(step.step_id), new Set(step.choices.filter(c => !isDisabled(c.active)).map(c => Number(c.step_choice_id))),
+  ]));
+  return rules.filter(rule => rule.conditions.every(condition => {
+    const ids = choices.get(condition.step_id);
+    return ids?.size && (condition.step_choice_id == null || ids.has(condition.step_choice_id));
+  })).map(({ price, mode, conditions }) => ({ price, mode, conditions }));
+};
+
 const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoiceConfigurations, useStoredFlatConfiguration }) => {
   const linked = normalizeLinkedChoiceConfigurations(linkedChoiceConfigurations);
   const storedFlat = useStoredFlatConfiguration && !linked.length;
   const validationSteps = storedFlat ? steps[flatCustomizationSteps] || steps : steps;
   const configured = validateLevel(validationSteps, selectedChoiceIds, linked, [], storedFlat);
-  const basePrice = parseMoney(product.price);
-  const extraPrice = configured.selectedChoices.reduce((total, { choice }) => total + parseMoney(choice.extra_price), 0);
-  const unitPrice = parseMoney(basePrice + extraPrice);
+  const legacy = readSuperRules(product, validationSteps);
+  if (legacy && !configured.selectedChoices.length) {
+    throw new DomainError(422, "SUPER_PRODUCT_EMPTY", "Sélectionnez au moins un choix.");
+  }
+  const rules = [...applicableFormulas(product.choice_formulas, validationSteps), ...(legacy || [])];
+  const roots = configured.selectedChoices.filter(({ path }) => path.length === 1)
+    .map(({ step, choice }) => ({ ...choice, step_id: step.step_id }));
+  const pricing = compositionBreakdown(rules, roots);
+  const basePrice = parseMoney(product.price) + (legacy ? pricing.total : pricing.groupedPrice);
   const nested = configured.linkedConfigurations.length > 0;
   const selectedChoices = configured.selectedChoices.map(({ step, choice, path }) => ({
     product_step_choice_id: choice.product_step_choice_id,
@@ -178,7 +211,8 @@ const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoic
     step_name: step.name,
     choice_type: choice.choice_type,
     choice_name: choice.choice_name,
-    extra_price: parseMoney(choice.extra_price),
+    extra_price: path.length === 1 && (legacy || !pricing.ungrouped.has(roots[path[0]]))
+      ? 0 : parseMoney(choice.extra_price),
     linked_product_id: choice.linked_product_id,
     ...(choice.linked_product_track_stock !== undefined && {
       linked_product_track_stock: choice.linked_product_track_stock,
@@ -189,10 +223,14 @@ const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoic
     ...(nested && { selection_path: path, step_position: step.position, choice_position: choice.position }),
   }));
 
+  const extraPrice = selectedChoices.reduce((total, choice) => total + choice.extra_price, 0);
+  const unitPrice = parseMoney(basePrice + extraPrice);
   return { selectedChoices, unitPrice, ...(nested && { linkedChoiceConfigurations: configured.linkedConfigurations }) };
 };
 
 module.exports = {
+  applicableFormulas,
+  readSuperRules,
   MAX_DELIVERY_CHOICE_IDS,
   flatCustomizationSteps,
   minimumConfigurationExtras,

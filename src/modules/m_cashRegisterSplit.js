@@ -3,6 +3,7 @@ const { withTransaction } = require("../helpers/withTransaction");
 const DomainError = require("../helpers/domainError");
 const { assertNoActiveTerminalPayment } = require("../helpers/terminalOrderPayment");
 const { isCashRegisterOrderDueAndArchivable } = require("../helpers/cashRegisterPayment");
+const { selection, storedSelection, readItems, checkAmount } = require("../helpers/splitPaymentItems");
 
 const methodOptions = ["Espèces", "Carte bancaire", "Ticket restaurant", "Chèque", "TPE Stripe"];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -91,6 +92,7 @@ const view = (order, rows) => ({
   totalCents: cents(order.subtotal),
   remainingCents: cents(order.subtotal) - splitTotal(rows),
   parts: rows.map(row => ({ requestId: row.request_id, paymentMethod: row.payment_method,
+    ...(row.item_selection != null && { items: storedSelection(row) }),
     amountCents: Number(row.amount_cents), status: row.payment_status, canCancel: row.terminal_payment_id != null && isWaiting(row) })),
   ...(isPaidSplitCheckout(order) && { paid: true }),
 });
@@ -133,7 +135,15 @@ const buildCashRegisterSplit = ({
       order = await getOrder(context, connection) || await getArchive(context);
       rows = await readParts({ ...context, connection });
     }
-    return view(order, rows);
+    const snapshot = view(order, rows);
+    if (!snapshot.paid) {
+      snapshot.orderNumber = order.ordernumber;
+      snapshot.customer = order.customer;
+      snapshot.remark = order.remark;
+      snapshot.takeaway = Number(order.is_takeaway) === 1;
+      snapshot.items = await readItems(connection, context, rows);
+    }
+    return snapshot;
   };
   const list = async ({ shopId, cashierId }) => {
     const orders = await query(connection, `SELECT id, ordernumber, subtotal, counter_checkout_hold FROM orders
@@ -152,6 +162,7 @@ const buildCashRegisterSplit = ({
         !Number.isSafeInteger(amountCents) || amountCents <= 0 || !methodOptions.includes(paymentMethod) ||
         (paymentMethod === "TPE Stripe" && (amountCents < 50 || amountCents > 99999999))) invalid();
     const key = requestId.toLowerCase();
+    const items = selection(input.items);
     const part = await transaction(async db => {
       await lockShop(db, context.shopId);
       const order = await getOrder(context, db, true) || await getArchive(context, db);
@@ -159,19 +170,24 @@ const buildCashRegisterSplit = ({
       const rows = await readParts({ ...context, connection: db, lock: true });
       const prior = rows.find(row => row.request_id === key);
       if (prior) {
-        if (Number(prior.amount_cents) !== amountCents || prior.payment_method !== paymentMethod) {
+        if (Number(prior.amount_cents) !== amountCents || prior.payment_method !== paymentMethod ||
+            JSON.stringify(storedSelection(prior)) !== JSON.stringify(items)) {
           fail(409, "CASH_SPLIT_CONFLICT", "Cette tentative correspond à une autre part.");
         }
         return prior;
       }
       assertUnpaid(order);
       if (rows.some(isWaiting)) fail(409, "CASH_SPLIT_PENDING", "Attendez la réponse du terminal avant d’ajouter une part.");
-      if (amountCents > cents(order.subtotal) - splitTotal(rows)) invalid();
+      const balance = cents(order.subtotal) - splitTotal(rows);
+      if (items) checkAmount(await readItems(db, context, rows), items, amountCents, balance);
+      if (amountCents > balance) invalid();
       await assertNoActiveTerminalPayment({ connection: db, shopId: context.shopId, orderId: context.orderId, allowSplit: true });
       const terminalKey = paymentMethod === "TPE Stripe" ? `terminal:standalone:${context.shopId}:${context.cashierId}:${key}` : null;
       await query(db, `INSERT INTO cash_register_split_parts
-        (shopid, order_id, cashier_id, request_id, amount_cents, payment_method, terminal_key) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [context.shopId, context.orderId, context.cashierId, key, amountCents, paymentMethod, terminalKey]);
+        (shopid, order_id, cashier_id, request_id, amount_cents, payment_method, terminal_key, item_selection)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [context.shopId, context.orderId, context.cashierId, key, amountCents, paymentMethod, terminalKey,
+        items ? JSON.stringify(items) : null]);
       if (!terminalKey && isPendingSplitCheckout(order) && amountCents === cents(order.subtotal) - splitTotal(rows)) {
         await complete(context, db);
       }

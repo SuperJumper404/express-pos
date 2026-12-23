@@ -7,6 +7,7 @@ const { createImageCopy } = require("../helpers/catalogDuplication");
 const { envPUBLICIMAGEPATH } = require("../helpers/env");
 const { isMissing, parseMoney } = require("../helpers/money");
 const { toNonNegativeInteger } = require("../helpers/stockInventory");
+const { assertProductSaleUnit } = require("../helpers/weightedProducts");
 const { normalizeVatRate } = require("../helpers/vat");
 const { success, custom, failed } = require("../helpers/response");
 
@@ -23,6 +24,11 @@ const normalizeProductVisibility = (body) => {
   if (body.is_hidden === undefined) return;
   body.is_hidden = [true, 1, "1", "true"].includes(body.is_hidden) ? 1 : 0;
 };
+
+const servicePointProduct = (product) => product.super_rules ? {
+  ...product,
+  super_rules: product.super_rules.map(({ mode, price, conditions }) => ({ mode, price, conditions })),
+} : product;
 
 const parseArray = (value, code, message) => {
   if (value === undefined) return undefined;
@@ -90,6 +96,18 @@ const buildProductController = ({
 
   const normalizeWriteBody = (requestBody, { creation = false } = {}) => {
     const body = { ...(requestBody || {}) };
+    if (Object.prototype.hasOwnProperty.call(body, "super_order")) {
+      if (creation || body.super_rules === undefined) {
+        throw new DomainError(400, "SUPER_RULES_INVALID", "Ordre des étapes invalide.");
+      }
+      if (typeof body.super_order === "string") {
+        try {
+          body.super_order = JSON.parse(body.super_order);
+        } catch {
+          throw new DomainError(400, "SUPER_RULES_INVALID", "Ordre des étapes invalide.");
+        }
+      }
+    }
     normalizeProductVisibility(body);
     if (creation && Object.prototype.hasOwnProperty.call(body, "customization_order_mode")) {
       validateCustomizationOrderMode(body.customization_order_mode);
@@ -138,8 +156,10 @@ const buildProductController = ({
     const hasMinimumStock = Object.prototype.hasOwnProperty.call(body, "minimum_stock");
     const hasTargetStock = Object.prototype.hasOwnProperty.call(body, "target_stock");
 
-    if (creation && !hasTrackStock) body.track_stock = 1;
+    if (creation && body.sale_unit === undefined) body.sale_unit = "unit";
+    if (creation && !hasTrackStock) body.track_stock = body.sale_unit === "kg" ? 0 : 1;
     if (creation || hasTrackStock) body.track_stock = Number(body.track_stock) === 0 ? 0 : 1;
+    assertProductSaleUnit(body);
     if (creation && !hasZeroBehavior) body.stock_zero_behavior = "block";
     if (creation || hasZeroBehavior) {
       body.stock_zero_behavior = body.stock_zero_behavior === "warn" ? "warn" : "block";
@@ -223,7 +243,8 @@ const buildProductController = ({
   const allProduct = async (req, res) => {
     try {
       const response = await products.mAllProduct(req.shopid);
-      return success(res, "Produits récupérés.", null, response);
+      return success(res, "Produits récupérés.", null, req.sessionSubject === "service_point"
+        ? response.filter(product => product.sale_unit !== "kg").map(servicePointProduct) : response);
     } catch (error) {
       return failed(res, "Erreur serveur.", error.message);
     }
@@ -242,9 +263,10 @@ const buildProductController = ({
 
   const detailProduct = async (req, res) => {
     try {
-      const response = await products.mDetailProduct(req.params.id);
-      if (response.length > 0) {
-        return success(res, "Détail du produit récupéré.", null, response);
+      const response = await products.mDetailProduct(req.params.id, req.shopid);
+      if (response.length > 0 && !(req.sessionSubject === "service_point" && response[0].sale_unit === "kg")) {
+        return success(res, "Détail du produit récupéré.", null,
+          req.sessionSubject === "service_point" ? response.map(servicePointProduct) : response);
       }
       return custom(res, 404, "Produit introuvable.", null, []);
     } catch (error) {
@@ -259,14 +281,14 @@ const buildProductController = ({
       const body = normalizeWriteBody(req.body);
       body.updated = new Date();
       if (uploadedFilename) {
-        const detail = await products.mDetailProduct(req.params.id);
+        const detail = await products.mDetailProduct(req.params.id, req.shopid);
         if (detail.length === 0) {
           throw new DomainError(404, "PRODUCT_NOT_FOUND", "Produit introuvable.");
         }
         previousImage = detail[0].image;
         body.image = uploadedFilename;
       }
-      await products.mUpdateProduct(body, req.params.id);
+      await products.mUpdateProduct(body, req.params.id, req.shopid);
       if (previousImage && previousImage !== uploadedFilename) {
         removeImageBestEffort(previousImage);
       }

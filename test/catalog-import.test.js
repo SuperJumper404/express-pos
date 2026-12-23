@@ -41,6 +41,15 @@ const choice = (ref, extraPriceCents, additions = {}) => ({
   ...additions,
 });
 
+test("unit-only imports cannot reprice a product sold by weight", () => {
+  const plan = planCatalogImport({
+    catalog: catalog(product([size("standard", 1300)])),
+    snapshot: snapshot(existing({ ref: "reine", saleUnit: "kg" })),
+  });
+  assert.equal(plan.issues.length, 1);
+  assert.equal(plan.operations.products.length, 0);
+});
+
 test("creates categories and prices each size through the normal checkout rules", () => {
   const plan = planCatalogImport({
     catalog: catalog(product([size("junior", 900), size("senior", 1550), size("mega", 2050)])),
