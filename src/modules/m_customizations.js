@@ -106,6 +106,7 @@ const groupResolvedConfigurationRows = (rows, { stockCredit } = {}) => {
         position: row.step_position,
         minimum_choices: row.minimum_choices,
         maximum_choices: row.maximum_choices,
+        ...(row.included_choices > 0 && { included_choices: Number(row.included_choices) }),
         allow_repeated_choices: isEnabled(row.allow_repeated_choices),
         active: !isDisabled(row.product_step_active) && !isDisabled(row.step_active),
         choices: [],
@@ -181,6 +182,7 @@ const RESOLVED_PRODUCT_CONFIGURATIONS_SQL = `
     step.description AS step_description,
     product_step.minimum_choices,
     product_step.maximum_choices,
+    step.included_choices,
     step.allow_repeated_choices,
     product_step.position AS step_position,
     product_step.active AS product_step_active,
@@ -306,6 +308,7 @@ const LIST_CUSTOMIZATION_STEPS_SQL = `
     step.default_position AS step_default_position,
     step.default_minimum_choices,
     step.default_maximum_choices,
+    step.included_choices,
     step.allow_repeated_choices,
     step.created AS step_created,
     step.updated AS step_updated,
@@ -349,6 +352,7 @@ const groupCustomizationStepRows = (rows, ignoreStepActivity = false) => {
         default_position: row.step_default_position ?? null,
         default_minimum_choices: row.default_minimum_choices ?? null,
         default_maximum_choices: row.default_maximum_choices ?? null,
+        ...(row.included_choices > 0 && { included_choices: Number(row.included_choices) }),
         allow_repeated_choices: isEnabled(row.allow_repeated_choices),
         created: row.step_created,
         updated: row.step_updated,
@@ -430,11 +434,19 @@ const getCustomizationStep = async ({ shopId, stepId, connection, ignoreStepActi
   return steps[0] || null;
 };
 
+const validateIncludedChoices = (value, maximum) => {
+  if (!Number.isInteger(value) || value < 0 || value > 2147483647 || (maximum != null && value > maximum)) {
+    throw configurationError("CUSTOMIZATION_LIMITS_INVALID",
+      "Le nombre de choix inclus doit être un entier entre zéro et le maximum de l’étape.");
+  }
+  return value;
+};
+
 const createCustomizationStep = ({ shopId, data, choiceLimits, connection }) => queryRows(connection, `
   INSERT INTO customization_steps (
     shop_id, name, description, active, default_minimum_choices, default_maximum_choices,
-    allow_repeated_choices, created, updated
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NULL)
+    included_choices, allow_repeated_choices, created, updated
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), NULL)
 `, [
   shopId,
   data.name,
@@ -442,6 +454,7 @@ const createCustomizationStep = ({ shopId, data, choiceLimits, connection }) => 
   isDisabled(data.active) ? 0 : 1,
   choiceLimits?.minimum_choices ?? null,
   choiceLimits?.maximum_choices ?? null,
+  validateIncludedChoices(data.included_choices === undefined ? 0 : data.included_choices, choiceLimits?.maximum_choices),
   isEnabled(data.allow_repeated_choices) ? 1 : 0,
 ]);
 
@@ -450,7 +463,7 @@ const duplicateCustomizationStep = ({ shopId, stepId, copyImage, connection }) =
     await requireOwnedStep({ shopId, stepId, connection });
     const [source] = await queryRows(connection, `
       SELECT name, description, active, default_minimum_choices, default_maximum_choices,
-        allow_repeated_choices
+        included_choices, allow_repeated_choices
       FROM customization_steps
       WHERE id = ? AND shop_id = ?
     `, [stepId, shopId]);
@@ -765,6 +778,9 @@ const updateCustomizationStepInConnection = async ({ shopId, stepId, data, conne
     shopId, stepId, connection, ignoreStepActivity: updateLimits,
   });
   const allowRepeatedChoices = data.allow_repeated_choices ?? current.allow_repeated_choices;
+  const changeIncluded = data.included_choices !== undefined;
+  const included = validateIncludedChoices(changeIncluded ? data.included_choices : (current.included_choices || 0),
+    updateLimits ? maximum : current.default_maximum_choices);
   if (allowRepeatedChoices) {
     validateRepeatableMinimumBound(updateLimits ? minimum : current.default_minimum_choices);
   }
@@ -810,7 +826,8 @@ const updateCustomizationStepInConnection = async ({ shopId, stepId, data, conne
   }
   const result = await queryRows(connection, `
     UPDATE customization_steps
-    SET name = ?, description = ?, active = ?, allow_repeated_choices = ?, updated = NOW()${updateLimits
+    SET name = ?, description = ?, active = ?, allow_repeated_choices = ?, updated = NOW()${changeIncluded
+    ? ", included_choices = ?" : ""}${updateLimits
     ? ", default_minimum_choices = ?, default_maximum_choices = ?" : ""}
     WHERE id = ? AND shop_id = ?
   `, [
@@ -818,6 +835,7 @@ const updateCustomizationStepInConnection = async ({ shopId, stepId, data, conne
     data.description === undefined ? current.description : data.description,
     data.active === undefined ? (current.active ? 1 : 0) : (isDisabled(data.active) ? 0 : 1),
     allowRepeatedChoices ? 1 : 0,
+    ...(changeIncluded ? [included] : []),
     ...(updateLimits ? [minimum, maximum] : []),
     stepId,
     shopId,

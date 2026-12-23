@@ -65,7 +65,7 @@ const snapshotConfiguration = (snapshots) => {
     const linked = build(children);
     return [{
       choice_id: Number(id(snapshot)),
-      selected_product_step_choice_ids: children.map((child) => Number(id(child.snapshot))).sort((left, right) => left - right),
+      selected_product_step_choice_ids: children.map((child) => Number(id(child.snapshot))),
       ...(linked.length && { linked_choice_configurations: linked }),
     }];
   });

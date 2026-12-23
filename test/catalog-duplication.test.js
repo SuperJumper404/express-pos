@@ -15,7 +15,7 @@ test("a copied step gets new choice records and independent images", async () =>
       if (sql.includes("SELECT name, description, active")) {
         return [[{
           name: "Sauces", description: "Maison", active: 1,
-          default_minimum_choices: 1, default_maximum_choices: 2, allow_repeated_choices: 1,
+          default_minimum_choices: 1, default_maximum_choices: 2, included_choices: 2, allow_repeated_choices: 1,
         }]];
       }
       if (sql.includes("SELECT choice_type, name, image")) {
@@ -33,7 +33,7 @@ test("a copied step gets new choice records and independent images", async () =>
   });
   assert.equal(result.insertId, 100);
   assert.match(inserts[0][0], /allow_repeated_choices/);
-  assert.deepEqual(inserts[0][1], [7, "Sauces (copie)", "Maison", 1, 1, 2, 1]);
+  assert.deepEqual(inserts[0][1], [7, "Sauces (copie)", "Maison", 1, 1, 2, 2, 1]);
   assert.deepEqual(inserts.slice(1).map(([, params]) => params), [
     [100, "simple", "BBQ", "new-bbq.png", null, "0.70", 2, 0],
     [100, "linked_product", null, null, 23, "1.20", 3, 1],
