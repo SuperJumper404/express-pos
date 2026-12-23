@@ -132,6 +132,7 @@ const heldCheckout = (details = []) => {
   const loyalty = [];
   const connection = { async query(sql, values) {
     if (sql.includes("FROM orderdetail")) {
+      assert.match(sql, /\bp\.image\b/);
       assert.deepEqual(values, [7, 12]);
       return [details];
     }
@@ -182,8 +183,8 @@ const heldCheckout = (details = []) => {
 };
 
 const meal = [
-  { id: 1, name: "Burger", qty: 1, total: "8.00", choice_name: "Sauce" },
-  { id: 1, name: "Burger", qty: 1, total: "8.00", choice_name: "Fromage" },
+  { id: 1, name: "Burger", image: "burger.jpg", qty: 1, total: "8.00", choice_name: "Sauce" },
+  { id: 1, name: "Burger", image: "burger.jpg", qty: 1, total: "8.00", choice_name: "Fromage" },
   { id: 2, name: "Pizza", qty: 1, total: "5.00" },
   { id: 3, name: "Dessert", qty: 3, total: "12.00" },
 ];
@@ -197,6 +198,8 @@ test("records only selected units, resumes the same order and caps the final sel
   assert.equal(initial.remark, "Sans sel");
   assert.equal(initial.takeaway, true);
   assert.equal(initial.items.length, 3);
+  assert.equal(initial.items[0].image, "burger.jpg");
+  assert.equal(initial.items[1].image, null);
   assert.deepEqual(initial.items[0].choices, ["Sauce", "Fromage"]);
   const first = { ...part(1200), items: [pick(3), pick(1)] };
   await split.add(context, first);

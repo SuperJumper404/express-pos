@@ -25,7 +25,7 @@ const amountFor = (total, count, quantity) =>
 
 const readItems = async (db, { shopId, orderId }, parts) => {
   const [lines] = await db.query(
-    `SELECT od.id, od.qty, od.total, od.weight_grams, p.name, s.choice_name
+    `SELECT od.id, od.qty, od.total, od.weight_grams, p.name, p.image, s.choice_name
      FROM orderdetail od
      JOIN orders o ON o.id = od.orderid
      LEFT JOIN products p ON p.id = od.productid AND p.shopid = o.shopid
@@ -48,7 +48,7 @@ const readItems = async (db, { shopId, orderId }, parts) => {
       if (!Number.isSafeInteger(quantity) || quantity < 1 || !Number.isSafeInteger(totalCents) || totalCents < 0) return [];
       const paidQuantity = paid.get(id) || 0;
       byId.set(id, {
-        id, quantity, totalCents, name: line.name || `Article #${id}`, choices: [],
+        id, quantity, totalCents, name: line.name || `Article #${id}`, image: line.image || null, choices: [],
         weightGrams: Number(line.weight_grams) || null,
         remainingQuantity: quantity - paidQuantity,
         remainingCents: totalCents - amountFor(totalCents, quantity, paidQuantity),
