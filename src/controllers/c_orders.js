@@ -230,7 +230,11 @@ const readOrders = async (req, res, servicePointId) => {
       ? await mOrdersbyUserId(req.servicePointId, req.shopid, { ...options, tableQrOnly: true })
       : servicePointId !== undefined
         ? await mOrdersbyUserId(servicePointId, req.shopid, options)
-        : await mAllOrder(req.shopid, options);
+        : await mAllOrder(req.shopid, {
+          ...options,
+          includePendingSplits: req.query?.includePendingSplits === "1" &&
+            req.sessionSubject === "staff" && [0, 1].includes(req.access),
+        });
     return success(res, "Commandes récupérées.", null,
       rows.map(req.sessionSubject === "service_point" ? serializePublicOrder : withoutInternalCustomerProfile));
   } catch (error) {

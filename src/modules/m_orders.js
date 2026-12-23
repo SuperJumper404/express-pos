@@ -780,7 +780,7 @@ const buildOrderArchiveModule = ({
 const orderArchiveModule = buildOrderArchiveModule();
 
 module.exports = {
-  mAllOrder: (shopid, { omitNewDeliveries = false } = {}) => {
+  mAllOrder: (shopid, { omitNewDeliveries = false, includePendingSplits = false } = {}) => {
     return new Promise((resolve, reject) => {
       conn.query(
         `SELECT orders.*, CAST(orders.delivery_id AS CHAR) AS delivery_id,
@@ -788,6 +788,13 @@ module.exports = {
                 service_points.name AS service_point_name,
                 stock_reservations.stock_reservation_status,
                 ${openCashSplitSql("orders")} AS has_cash_split,
+                ${includePendingSplits ? `COALESCE((
+                  SELECT SUM(part.amount_cents) FROM cash_register_split_parts part
+                  LEFT JOIN stripe_terminal_payments split_payment ON split_payment.shopid = part.shopid
+                    AND split_payment.idempotency_key = part.terminal_key
+                  WHERE part.shopid = orders.shopid AND part.order_id = orders.id
+                    AND (part.terminal_key IS NULL OR split_payment.status = 'succeeded')
+                ), 0) AS split_paid_cents,` : ""}
                 pending_terminal.id AS pending_terminal_payment_id, pending_terminal.provider AS terminal_provider,
                 CASE WHEN orders.payment_status = 'paid'
                   AND (orders.payment_provider = 'stripe_terminal' OR orders.payment_provider = 'mollie_terminal')
@@ -813,7 +820,8 @@ module.exports = {
            FROM order_stock_reservations
            GROUP BY order_id
          ) stock_reservations ON stock_reservations.order_id = orders.id
-         WHERE orders.shopid = ? AND orders.status <> 0
+         WHERE orders.shopid = ? AND (orders.status <> 0
+           ${includePendingSplits ? "OR (orders.status = 0 AND orders.counter_checkout_hold = 'split' AND orders.payment_status = 'unpaid')" : ""})
            ${omitNewDeliveries ? "AND orders.delivery_id IS NULL AND COALESCE(orders.fulfillment_type,'') <> 'delivery'" : ""}
          ORDER BY orders.created DESC`,
         [shopid],
