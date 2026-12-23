@@ -25,6 +25,11 @@ const normalizeProductVisibility = (body) => {
   body.is_hidden = [true, 1, "1", "true"].includes(body.is_hidden) ? 1 : 0;
 };
 
+const servicePointProduct = (product) => product.super_rules ? {
+  ...product,
+  super_rules: product.super_rules.map(({ mode, price, conditions }) => ({ mode, price, conditions })),
+} : product;
+
 const parseArray = (value, code, message) => {
   if (value === undefined) return undefined;
   let parsed = value;
@@ -91,6 +96,18 @@ const buildProductController = ({
 
   const normalizeWriteBody = (requestBody, { creation = false } = {}) => {
     const body = { ...(requestBody || {}) };
+    if (Object.prototype.hasOwnProperty.call(body, "super_order")) {
+      if (creation || body.super_rules === undefined) {
+        throw new DomainError(400, "SUPER_RULES_INVALID", "Ordre des étapes invalide.");
+      }
+      if (typeof body.super_order === "string") {
+        try {
+          body.super_order = JSON.parse(body.super_order);
+        } catch {
+          throw new DomainError(400, "SUPER_RULES_INVALID", "Ordre des étapes invalide.");
+        }
+      }
+    }
     normalizeProductVisibility(body);
     if (creation && Object.prototype.hasOwnProperty.call(body, "customization_order_mode")) {
       validateCustomizationOrderMode(body.customization_order_mode);
@@ -227,7 +244,7 @@ const buildProductController = ({
     try {
       const response = await products.mAllProduct(req.shopid);
       return success(res, "Produits récupérés.", null, req.sessionSubject === "service_point"
-        ? response.filter(product => product.sale_unit !== "kg") : response);
+        ? response.filter(product => product.sale_unit !== "kg").map(servicePointProduct) : response);
     } catch (error) {
       return failed(res, "Erreur serveur.", error.message);
     }
@@ -248,7 +265,8 @@ const buildProductController = ({
     try {
       const response = await products.mDetailProduct(req.params.id, req.shopid);
       if (response.length > 0 && !(req.sessionSubject === "service_point" && response[0].sale_unit === "kg")) {
-        return success(res, "Détail du produit récupéré.", null, response);
+        return success(res, "Détail du produit récupéré.", null,
+          req.sessionSubject === "service_point" ? response.map(servicePointProduct) : response);
       }
       return custom(res, 404, "Produit introuvable.", null, []);
     } catch (error) {

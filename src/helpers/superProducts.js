@@ -1,0 +1,121 @@
+// Shared by the POS preview and the API. IDs refer to the step library,
+// never to the product assignments which can change on each save.
+const active = (item) => ![false, 0, '0'].includes(item.active)
+const cents = (price) => Math.round(Number(String(price).replace(',', '.')) * 100)
+const validPrice = (value) => ['number', 'string'].includes(typeof value) &&
+  /^\d{1,8}([.,]\d{1,2})?$/.test(String(value))
+const positiveInt = (value) => ['number', 'string'].includes(typeof value) &&
+  /^\d+$/.test(String(value)) && Number.isSafeInteger(Number(value)) && Number(value) > 0
+
+const validateRules = (rules, steps) => {
+  if (!Array.isArray(rules) || !rules.length) throw new Error('Ajoutez une règle de prix.')
+  for (const step of steps.filter(active)) {
+    if (step.choices.some((choice) => active(choice) && !validPrice(choice.extra_price))) {
+      throw new Error('Vérifiez les prix unitaires des choix. Chaque prix doit être positif ou nul.')
+    }
+  }
+  const signatures = new Set()
+  return rules.map((rule, index) => {
+    const fail = (message) => { throw new Error(`Règle ${index + 1} – ${message}`) }
+    if (!rule || typeof rule.name !== 'string' || !rule.name.trim()) fail('Indiquez un nom.')
+    if (!['bundle', 'threshold'].includes(rule.mode)) fail('Tarif inconnu.')
+    if (!validPrice(rule.price)) {
+      fail('Saisissez un prix positif ou nul avec deux décimales au maximum.')
+    }
+    if (!Array.isArray(rule.conditions) || !rule.conditions.length) fail('Ajoutez une condition.')
+    if (rule.mode === 'threshold' && rule.conditions.length !== 1) {
+      fail('Le prix unitaire à partir d’une quantité nécessite une seule condition.')
+    }
+    const counts = new Map()
+    const targets = new Set()
+    const conditions = rule.conditions.map((row) => {
+      if (!positiveInt(row?.step_id)) fail('Sélectionnez une étape.')
+      const stepId = Number(row.step_id)
+      const step = steps.find((s) => Number(s.step_id) === stepId && active(s))
+      if (!step) fail('Sélectionnez une étape active du produit.')
+      const choiceId = row.step_choice_id == null ? null : Number(row.step_choice_id)
+      const choices = step.choices.filter(active)
+      if (choiceId != null && (!positiveInt(row.step_choice_id) || !choices.some((c) => Number(c.step_choice_id) === choiceId))) {
+        fail('Sélectionnez un choix actif de cette étape.')
+      }
+      const target = JSON.stringify([stepId, choiceId])
+      if (targets.has(target)) fail('Cible en double. Regroupez les quantités sur une ligne.')
+      targets.add(target)
+      const quantity = Number(row.quantity)
+      if (!positiveInt(row.quantity)) {
+        fail('La quantité doit être un entier supérieur à zéro.')
+      }
+      const count = (counts.get(stepId) || 0) + quantity
+      counts.set(stepId, count)
+      if (count > Number(step.maximum_choices)) fail('Quantité supérieure au maximum de l’étape.')
+      if (!choices.length || (!step.allow_repeated_choices && (count > choices.length || (choiceId && quantity > 1)))) {
+        fail('Vérifiez les choix disponibles et les répétitions dans la fiche de l’étape.')
+      }
+      return { step_id: stepId, step_choice_id: choiceId, quantity }
+    })
+    const signature = JSON.stringify(conditions.map((c) => JSON.stringify(c)).sort())
+    if (signatures.has(signature)) fail('Une autre règle utilise déjà ces conditions.')
+    signatures.add(signature)
+    return { name: rule.name.trim(), mode: rule.mode, price: cents(rule.price) / 100, conditions }
+  })
+}
+
+const priority = (rule) => {
+  let total = 0
+  let precise = 0
+  for (const condition of rule.conditions) {
+    total += condition.quantity
+    if (condition.step_choice_id != null) precise += condition.quantity
+  }
+  return { rule, total, precise }
+}
+
+const matches = (item, condition) =>
+  Number(item.step_id) === condition.step_id &&
+  (condition.step_choice_id == null || Number(item.step_choice_id) === condition.step_choice_id)
+
+// Reserve precise choices first. For an entire step, include the most
+// expensive units first, independent of the order in which they were tapped.
+const takeBundle = (items, conditions) => {
+  const rest = items.slice()
+  for (const condition of conditions) {
+    for (let i = 0; i < condition.quantity; i++) {
+      const index = rest.findIndex((item) => matches(item, condition))
+      if (index < 0) return null
+      rest.splice(index, 1)
+    }
+  }
+  return rest
+}
+
+const compositionPrice = (rules, items) => {
+  let remaining = [...items].sort((a, b) =>
+    cents(b.extra_price) - cents(a.extra_price) || Number(a.step_choice_id) - Number(b.step_choice_id)
+  )
+  const ranked = rules.map(priority).sort((a, b) => b.total - a.total || b.precise - a.precise)
+  let amount = 0
+  for (const { rule, total } of ranked) {
+    if (!total || total > remaining.length) continue
+    if (rule.mode === 'threshold') {
+      const rest = remaining.filter((item) => !matches(item, rule.conditions[0]))
+      const count = remaining.length - rest.length
+      if (count >= total) {
+        amount += count * cents(rule.price)
+        remaining = rest
+      }
+      continue
+    }
+    const conditions = [...rule.conditions].sort((a, b) =>
+      Number(a.step_choice_id == null) - Number(b.step_choice_id == null)
+    )
+    while (remaining.length >= total) {
+      const rest = takeBundle(remaining, conditions)
+      if (!rest) break
+      remaining = rest
+      amount += cents(rule.price)
+    }
+  }
+  return remaining.reduce((sum, item) => sum + cents(item.extra_price), amount) / 100
+}
+
+module.exports = { compositionPrice, validateRules }

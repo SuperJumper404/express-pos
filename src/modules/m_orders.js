@@ -132,6 +132,7 @@ const archiveSqlRepository = {
     `SELECT *, orders.id AS id, orders.shopid AS shopid, orderdetail.id AS orderDetailsId,
             IF(orderdetail.weight_grams IS NULL, 'unit', 'kg') AS sale_unit,
             IF(orderdetail.weight_grams IS NULL, products.price, orderdetail.price) AS price,
+            orderdetail.price AS sold_unit_price,
             orderdetail.vat_rate AS vat_rate,
             orderdetail.unit_price_ht AS unit_price_ht,
             orderdetail.unit_vat AS unit_vat,
@@ -173,6 +174,7 @@ const archiveSqlRepository = {
     `SELECT *, archives.id AS id, archives.shopid AS shopid, archivesdetail.id AS archiveDetailsId,
             IF(archivesdetail.weight_grams IS NULL, 'unit', 'kg') AS sale_unit,
             IF(archivesdetail.weight_grams IS NULL, products.price, archivesdetail.price) AS price,
+            archivesdetail.price AS sold_unit_price,
             archivesdetail.vat_rate AS vat_rate,
             archivesdetail.unit_price_ht AS unit_price_ht,
             archivesdetail.unit_vat AS unit_vat,
@@ -198,6 +200,7 @@ const archiveSqlRepository = {
     `SELECT *, archives.id AS id, archivesdetail.id AS archiveDetailsId,
             IF(archivesdetail.weight_grams IS NULL, 'unit', 'kg') AS sale_unit,
             IF(archivesdetail.weight_grams IS NULL, products.price, archivesdetail.price) AS price,
+            archivesdetail.price AS sold_unit_price,
             archivesdetail.vat_rate AS vat_rate,
             archivesdetail.unit_price_ht AS unit_price_ht,
             archivesdetail.unit_vat AS unit_vat,
@@ -417,6 +420,17 @@ const mapLegacyCustomization = (row) => ({
   price: parseMoney(row.price),
 });
 
+const detailWithSnapshots = ({ super_rules, sold_unit_price, ...detail }, snapshots) => {
+  if (!snapshots?.length) return detail;
+  detail.customizationList = orderedCustomizationSnapshots(snapshots).map(mapSnapshotCustomization);
+  if (sold_unit_price != null) {
+    // History displays the base and the option supplements separately.
+    const extras = detail.customizationList.reduce((sum, choice) => sum + cents(choice.price), 0);
+    detail.price = (cents(sold_unit_price) - extras) / 100;
+  }
+  return detail;
+};
+
 const buildOrderArchiveModule = ({
   repository = archiveSqlRepository,
   withTransaction: runInTransaction = withTransaction,
@@ -438,11 +452,8 @@ const buildOrderArchiveModule = ({
     const legacyByDetail = groupBy(legacyRows, "order_details_id");
 
     return rows.map((row) => {
-      const result = { ...row };
-      if (snapshotsByDetail.has(row.orderDetailsId)) {
-        result.customizationList = orderedCustomizationSnapshots(snapshotsByDetail.get(row.orderDetailsId))
-          .map(mapSnapshotCustomization);
-      } else if (legacyByDetail.has(row.orderDetailsId)) {
+      const result = detailWithSnapshots(row, snapshotsByDetail.get(row.orderDetailsId));
+      if (!result.customizationList && legacyByDetail.has(row.orderDetailsId)) {
         result.customizationList = legacyByDetail
           .get(row.orderDetailsId)
           .map(mapLegacyCustomization);
@@ -457,11 +468,7 @@ const buildOrderArchiveModule = ({
     const snapshotsByDetail = groupBy(snapshots, "archivesdetail_id");
     return rows.map((row) => {
       const { counter_checkout_token_hash, counter_checkout_payload_hash, ...result } = row;
-      if (snapshotsByDetail.has(row.archiveDetailsId)) {
-        result.customizationList = orderedCustomizationSnapshots(snapshotsByDetail.get(row.archiveDetailsId))
-          .map(mapSnapshotCustomization);
-      }
-      return result;
+      return detailWithSnapshots(result, snapshotsByDetail.get(row.archiveDetailsId));
     });
   };
 

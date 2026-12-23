@@ -27,7 +27,7 @@ const sqlRepository = {
   getProducts: ({ shopId, productIds, connection }) => queryResult(
     connection,
     `SELECT id, shopid, name, price, vat_rate, vat_rate_dine_in, vat_rate_takeaway,
-            stock, track_stock, stock_zero_behavior, archived, is_hidden, sale_unit
+            stock, track_stock, stock_zero_behavior, archived, is_hidden, sale_unit, super_rules
      FROM products
      WHERE shopid = ? AND id IN (?)
      ORDER BY id`,

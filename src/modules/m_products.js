@@ -1,7 +1,8 @@
 const pool = require("../config/dbPool");
 const DomainError = require("../helpers/domainError");
 const { copyName } = require("../helpers/catalogDuplication");
-const { minimumConfigurationExtras } = require("../helpers/customizationRules");
+const { minimumConfigurationExtras, readSuperRules } = require("../helpers/customizationRules");
+const { validateRules } = require("../helpers/superProducts");
 const { withTransaction } = require("../helpers/withTransaction");
 const {
   getProductCustomizationState,
@@ -52,8 +53,10 @@ const minimumCommandablePrice = (price, steps, customizationAvailable) => {
 };
 
 const productConfiguration = (configurations, productId) => (
-  configurations.get(productId) || configurations.get(String(productId)) || []
+  configurations.get(productId) || configurations.get(Number(productId)) || configurations.get(String(productId)) || []
 );
+
+const decodeRules = (value) => typeof value === "string" ? JSON.parse(value) : value;
 
 const upsertProductStockItem = async (connection, productId, data) => {
   const products = await queryRows(connection, `
@@ -195,6 +198,26 @@ const buildProductModule = ({
   getProductCustomizationState: resolveCustomizationState = getProductCustomizationState,
   replaceProductConfiguration: replaceConfiguration = replaceProductConfiguration,
 } = {}) => {
+  // Read back effective limits, repeats and IDs in this transaction. Never trust
+  // a caller's copy of the step library or publish rules before the steps exist.
+  const saveRules = async (data, productId, shopId, connection) => {
+    if (data.super_rules === undefined) return;
+    const configurations = await resolveConfigurations({ shopId, productIds: [Number(productId)], connection });
+    const steps = productConfiguration(configurations, productId);
+    let rules;
+    try {
+      const input = decodeRules(data.super_rules);
+      if (input !== null && (data.sale_unit !== "unit" || Number(data.price) !== 0)) {
+        throw new Error("Une formule se vend à l’unité, sans prix de base.");
+      }
+      rules = input === null ? null : validateRules(input, steps);
+    } catch (error) {
+      throw new DomainError(400, "SUPER_RULES_INVALID", error.message);
+    }
+    await queryRows(connection, "UPDATE products SET super_rules = ? WHERE id = ? AND shopid = ?",
+      [rules && JSON.stringify(rules), productId, shopId]);
+  };
+
   const formatProducts = async (products, shopId) => {
     const configurations = await resolveConfigurations({
       shopId,
@@ -204,8 +227,18 @@ const buildProductModule = ({
     return products.map((product) => {
       const steps = productConfiguration(configurations, product.id);
       const state = resolveCustomizationState(steps);
+      if (product.super_rules) {
+        try {
+          readSuperRules(product, steps);
+        } catch (error) {
+          if (error.code !== "SUPER_RULES_INVALID") throw error;
+          state.customization_available = false;
+          state.reason = error.message;
+        }
+      }
       return {
         ...product,
+        ...(product.super_rules && { super_rules: decodeRules(product.super_rules) }),
         customization_steps: steps,
         product_customization: projectLegacyCustomizations(steps),
         customization_available: state.customization_available,
@@ -215,7 +248,7 @@ const buildProductModule = ({
         },
         blocking_product_step_id: state.product_step_id,
         customization_unavailable_reason: state.reason,
-        minimum_commandable_price: minimumCommandablePrice(
+        minimum_commandable_price: product.super_rules ? null : minimumCommandablePrice(
           product.price,
           steps,
           state.customization_available,
@@ -240,7 +273,9 @@ const buildProductModule = ({
 
   const mPublicClickAndCollectProducts = async (shopId) => {
     const products = await queryRows(connection, `
-      SELECT products.id, products.name, products.description, products.price,
+      SELECT products.id, products.name, products.description,
+        IF(products.super_rules IS NULL, products.price, NULL) AS price,
+        products.super_rules IS NOT NULL AS is_super_product,
         products.image, products.categoryId, products.stock,
         products.track_stock, products.stock_zero_behavior,
         category.name AS category, category.id AS categoryid,
@@ -277,6 +312,7 @@ const buildProductModule = ({
 
   const mAddProduct = (data) => runInTransaction(async (transactionConnection) => {
     const productData = { ...data };
+    delete productData.super_rules;
     delete productData.customization_config;
     delete productData.product_customization;
     delete productData.stock_unit;
@@ -303,6 +339,7 @@ const buildProductModule = ({
         customizations: data.product_customization || [],
       });
     }
+    await saveRules(data, result.insertId, data.shopid, transactionConnection);
     return result;
   });
 
@@ -310,7 +347,7 @@ const buildProductModule = ({
     const [source] = await queryRows(connection, `
       SELECT p.name, p.description, p.categoryid, p.price, p.image, p.track_stock, p.sale_unit,
         p.stock_zero_behavior, p.vat_rate, p.vat_rate_dine_in, p.vat_rate_takeaway,
-        p.customization_order_mode,
+        p.customization_order_mode, p.super_rules,
         si.unit AS stock_unit, COALESCE(si.minimum_stock, 1) AS minimum_stock,
         COALESCE(si.target_stock, p.stock) AS target_stock
       FROM products p LEFT JOIN stock_items si ON si.id = p.stock_item_id
@@ -324,6 +361,7 @@ const buildProductModule = ({
     const { stock_unit, minimum_stock, target_stock, ...product } = source;
     const result = await queryRows(connection, "INSERT INTO products SET ?, created = NOW()", {
       ...product,
+      ...(product.super_rules && { super_rules: JSON.stringify(decodeRules(product.super_rules)) }),
       name: copyName(product.name),
       image: copyImage(product.image) || "",
       stock: 0,
@@ -361,6 +399,8 @@ const buildProductModule = ({
 
   const mUpdateProduct = (data, id, shopId) => runInTransaction(async (transactionConnection) => {
     const productData = { ...data };
+    delete productData.super_rules;
+    delete productData.super_order;
     delete productData.shopid;
     delete productData.id;
     delete productData.customization_order_mode;
@@ -376,7 +416,7 @@ const buildProductModule = ({
     );
     if (shopId != null && !result.affectedRows) throw new DomainError(404, "PRODUCT_NOT_FOUND", "Produit introuvable.");
     await upsertProductStockItem(transactionConnection, id, data);
-    if (Object.prototype.hasOwnProperty.call(data, "customization_config")) {
+    if (Object.prototype.hasOwnProperty.call(data, "customization_config") || data.super_order) {
       const products = await queryRows(
         transactionConnection,
         "SELECT shopid FROM products WHERE id = ?",
@@ -387,6 +427,7 @@ const buildProductModule = ({
           shopId: products[0].shopid,
           productId: id,
           steps: data.customization_config,
+          ...(data.super_order && { order: data.super_order }),
           connection: transactionConnection,
         });
       }
@@ -406,6 +447,7 @@ const buildProductModule = ({
         });
       }
     }
+    await saveRules(data, id, shopId, transactionConnection);
     return result;
   });
 

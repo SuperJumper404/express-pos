@@ -819,7 +819,7 @@ const updateCustomizationStepInConnection = async ({ shopId, stepId, data, conne
       JOIN products product ON product.id = product_step.product_id
       SET product_choice.extra_price = ?
       WHERE product_step.step_id = ? AND product_choice.step_choice_id = ?
-        AND product.shopid = ?
+        AND product.shopid = ? AND product.super_rules IS NULL
     `, [price, stepId, choiceId, shopId]);
   }
   if (choiceOrder && choiceOrder.length > 0) {
