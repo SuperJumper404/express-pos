@@ -104,6 +104,7 @@ const completeBundles = (items, conditions) => {
 }
 
 const compositionBreakdown = (rules, items) => {
+  const applied = []
   let remaining = [...items].sort((a, b) =>
     cents(b.extra_price) - cents(a.extra_price) || Number(a.step_choice_id) - Number(b.step_choice_id)
   )
@@ -115,6 +116,7 @@ const compositionBreakdown = (rules, items) => {
       const rest = remaining.filter((item) => !matches(item, rule.conditions[0]))
       const count = remaining.length - rest.length
       if (count >= total) {
+        applied.push({ name: rule.name, count, price: cents(rule.price) / 100 })
         amount += count * cents(rule.price)
         remaining = rest
       }
@@ -133,11 +135,13 @@ const compositionBreakdown = (rules, items) => {
         return false
       })
     }
+    applied.push({ name: rule.name, count: bundles, price: cents(rule.price) / 100 })
     amount += bundles * cents(rule.price)
   }
   return {
     total: remaining.reduce((sum, item) => sum + cents(item.extra_price), amount) / 100,
     groupedPrice: amount / 100,
+    applied,
     ungrouped: new Set(remaining),
   }
 }

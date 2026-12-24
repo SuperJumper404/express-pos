@@ -38,7 +38,7 @@ const normalizeLinkedChoiceConfigurations = (value, invalid = () => new DomainEr
       const linked = normalize(entry.linked_choice_configurations, depth + 1);
       return {
         choice_id: Number(entry.choice_id),
-        selected_product_step_choice_ids: selected.map(Number).sort((left, right) => left - right),
+        selected_product_step_choice_ids: selected.map(Number),
         ...(linked.length && { linked_choice_configurations: linked }),
       };
     }).sort(compareConfigurations);

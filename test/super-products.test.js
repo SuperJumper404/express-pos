@@ -106,7 +106,7 @@ test('formules partagées, base conservée, aucun cumul entre produits ou compos
   }
   const model = buildProductModule({ connection, getResolvedProductConfigurations: configurations })
   const products = await model.mAllProduct(1)
-  assert.equal(products[0].choice_formulas[0].name, undefined)
+  assert.equal(products[0].choice_formulas[0].name, xyz.name)
   assert.equal(products[1].choice_formulas[0].price, 5)
   assert.equal(products[0].price, '8.00')
 })
@@ -142,7 +142,7 @@ test('étapes et choix du commerce uniquement, sauvegarde et suppression de la d
   await save([])
   assert.deepEqual(await read(7), [])
 })
-test('noms des tarifs réservés aux commerçants, y compris sur le détail', async () => {
+test('la borne et les clients retrouvent le nom de la formule dans la liste et le détail', async () => {
   const saved = [{ id: 42, super_rules: [box] }]
   const controller = buildProductController({ products: {
     mAllProduct: async () => saved, mDetailProduct: async () => saved,
@@ -151,7 +151,7 @@ test('noms des tarifs réservés aux commerçants, y compris sur le détail', as
     const res = { status() { return this }, json(body) { this.body = body } }
     const req = { shopid: 1, sessionSubject: 'service_point', params: { id: 42 } }
     await controller[action](req, res)
-    assert.equal(res.body.data[0].super_rules[0].name, undefined)
+    assert.equal(res.body.data[0].super_rules[0].name, 'Formule')
     assert.deepEqual(res.body.data[0].super_rules[0].conditions, box.conditions)
     await controller[action]({ ...req, sessionSubject: 'staff' }, res)
     assert.equal(res.body.data[0].super_rules[0].name, 'Formule')

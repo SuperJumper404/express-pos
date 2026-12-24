@@ -34,9 +34,43 @@ const minimumRepeatableExtraPrice = (choices, minimum) => {
   return remaining === 0 ? total : null;
 };
 
+// A linked option can have mandatory child supplements even when its own price
+// is included. Compute the cheapest valid selection, keeping those costs paired.
+const minimumWithIncluded = (choices, step) => {
+  const minimum = step.minimum_choices;
+  const paid = Math.max(0, minimum - step.included_choices);
+  if (!choices.some(choice => choice[minimumLinkedExtra])) {
+    if (step.allow_repeated_choices) return minimumRepeatableExtraPrice(choices, paid);
+    return choices.map(choiceMinimumPrice).sort((a, b) => a - b).slice(0, paid).reduce((a, b) => a + b, 0);
+  }
+  // For a fixed selection the lowest possible total includes the most expensive
+  // parent choices first. This order is only used for the catalog starting price.
+  const candidates = [...choices].sort((a, b) => Number(a.extra_price) - Number(b.extra_price));
+  const seen = new Set();
+  const options = candidates.filter(choice => {
+    if (!step.allow_repeated_choices || choice[repeatableStockLimit] === undefined) return true;
+    if (seen.has(choice.linked_product_id)) return false;
+    seen.add(choice.linked_product_id);
+    return true;
+  });
+  const costs = Array(minimum + 1).fill(Infinity);
+  costs[0] = 0;
+  for (const choice of options.reverse()) {
+    const limit = step.allow_repeated_choices ? Math.min(minimum, choice[repeatableStockLimit] ?? minimum) : 1;
+    for (let count = 0; count < limit; count++) {
+      for (let n = minimum; n > 0; n--) {
+        const cost = n <= step.included_choices ? (choice[minimumLinkedExtra] || 0) : choiceMinimumPrice(choice);
+        costs[n] = Math.min(costs[n], costs[n - 1] + cost);
+      }
+    }
+  }
+  return costs[minimum];
+};
+
 const minimumConfigurationExtras = (steps) => steps.reduce((total, step) => {
   if (step.active === false || step.minimum_choices <= 0) return total;
   const availableChoices = (step.choices || []).filter((choice) => choice.active !== false && choice.available !== false);
+  if (step.included_choices > 0) return total + minimumWithIncluded(availableChoices, step);
   if (step.allow_repeated_choices) return total + minimumRepeatableExtraPrice(availableChoices, step.minimum_choices);
   return total + availableChoices.map(choiceMinimumPrice).sort((left, right) => left - right)
     .slice(0, step.minimum_choices).reduce((stepTotal, price) => stepTotal + price, 0);
@@ -129,12 +163,15 @@ const validateLevel = (steps, selectedChoiceIds, linkedConfigurations, parentPat
   }
 
   const selectedChoices = [];
+  const taken = new Map();
   const normalizedConfigurations = [];
   selected.forEach(({ step, choice }, index) => {
     const choiceId = choice.product_step_choice_id;
     const configuration = configurationsByChoice.get(choiceId)?.shift();
     const path = [...parentPath, index];
-    selectedChoices.push({ step, choice, path });
+    const position = taken.get(step) || 0;
+    taken.set(step, position + 1);
+    selectedChoices.push({ step, choice, path, included: position < step.included_choices });
     if (skipLinked) return;
     const linkedSteps = choice.linked_product_customization_steps;
     if (!linkedSteps?.length && !configuration) return;
@@ -187,7 +224,7 @@ const applicableFormulas = (stored, steps) => {
   return rules.filter(rule => rule.conditions.every(condition => {
     const ids = choices.get(condition.step_id);
     return ids?.size && (condition.step_choice_id == null || ids.has(condition.step_choice_id));
-  })).map(({ price, mode, conditions }) => ({ price, mode, conditions }));
+  })).map(({ name, price, mode, conditions }) => ({ name, price, mode, conditions }));
 };
 
 const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoiceConfigurations, useStoredFlatConfiguration }) => {
@@ -201,17 +238,18 @@ const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoic
   }
   const rules = [...applicableFormulas(product.choice_formulas, validationSteps), ...(legacy || [])];
   const roots = configured.selectedChoices.filter(({ path }) => path.length === 1)
-    .map(({ step, choice }) => ({ ...choice, step_id: step.step_id }));
-  const pricing = compositionBreakdown(rules, roots);
+    .map(({ step, choice, included }) => included ? null : { ...choice, step_id: step.step_id });
+  const pricing = compositionBreakdown(rules, roots.filter(Boolean));
   const basePrice = parseMoney(product.price) + (legacy ? pricing.total : pricing.groupedPrice);
   const nested = configured.linkedConfigurations.length > 0;
-  const selectedChoices = configured.selectedChoices.map(({ step, choice, path }) => ({
+  const keepOrder = nested || configured.selectedChoices.some(({ included }) => included);
+  const selectedChoices = configured.selectedChoices.map(({ step, choice, path, included }) => ({
     product_step_choice_id: choice.product_step_choice_id,
     step_id: step.product_step_id,
     step_name: step.name,
     choice_type: choice.choice_type,
     choice_name: choice.choice_name,
-    extra_price: path.length === 1 && (legacy || !pricing.ungrouped.has(roots[path[0]]))
+    extra_price: included || (path.length === 1 && (legacy || !pricing.ungrouped.has(roots[path[0]])))
       ? 0 : parseMoney(choice.extra_price),
     linked_product_id: choice.linked_product_id,
     ...(choice.linked_product_track_stock !== undefined && {
@@ -220,7 +258,7 @@ const validateConfiguredItem = ({ product, steps, selectedChoiceIds, linkedChoic
     ...(choice.linked_product_stock_zero_behavior !== undefined && {
       linked_product_stock_zero_behavior: choice.linked_product_stock_zero_behavior,
     }),
-    ...(nested && { selection_path: path, step_position: step.position, choice_position: choice.position }),
+    ...(keepOrder && { selection_path: path, step_position: step.position, choice_position: choice.position }),
   }));
 
   const extraPrice = selectedChoices.reduce((total, choice) => total + choice.extra_price, 0);

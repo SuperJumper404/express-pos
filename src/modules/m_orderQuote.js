@@ -124,7 +124,8 @@ const buildOrderQuoteModule = ({
         product_id: item.productId,
         quantity: item.quantity,
         ...weightSnapshot(item),
-        selected_choice_ids: [...item.selectedChoiceIds].sort((a, b) => a - b),
+        selected_choice_ids: item.steps.some(step => step.included_choices > 0)
+          ? [...item.selectedChoiceIds] : [...item.selectedChoiceIds].sort((a, b) => a - b),
         ...(item.linkedChoiceConfigurations && {
           linked_choice_configurations: item.linkedChoiceConfigurations,
           base_price: parseMoney(item.product.price),

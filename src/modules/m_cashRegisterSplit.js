@@ -35,6 +35,13 @@ const checkoutCashier = order => Number(order.taken_by_user_id ?? order.operator
 const getOrder = async ({ shopId, orderId }, db, lock = false) => (await query(db,
   `SELECT * FROM orders WHERE shopid = ? AND id = ?${lock ? " FOR UPDATE" : ""}`, [shopId, orderId]))[0];
 const lockShop = (db, shopId) => query(db, "SELECT id FROM shop WHERE id = ? FOR UPDATE", [shopId]);
+const linkedTerminal = async (db, { shopId, orderId }, lock = false) => {
+  const [payment] = await query(db, `SELECT p.id, p.provider, p.status FROM stripe_terminal_payment_orders a
+    JOIN stripe_terminal_payments p ON p.id = a.terminal_payment_id AND p.shopid = a.shopid
+    WHERE a.shopid = ? AND a.order_id = ? AND p.status IN ('creating','processing','succeeded')
+    ORDER BY (p.status = 'succeeded') DESC, p.id DESC LIMIT 1${lock ? " FOR UPDATE" : ""}`, [shopId, orderId]);
+  return payment ? { id: Number(payment.id), provider: payment.provider, status: payment.status } : null;
+};
 const defaultFinalize = input => require("./m_checkout").finalizeReservations(input);
 const defaultLoyalty = () => require("./m_loyalty").buildLoyalty();
 
@@ -78,10 +85,10 @@ const assertOwner = (order, context) => {
   }
 };
 
-const assertAccess = (order, context) => isSplitCheckout(order) ? assertOwner(order, context) : assertOrderCanSplit(order);
+const assertAccess = (order, context) => isCounterPrepayment(order) ? assertOwner(order, context) : assertOrderCanSplit(order);
 
 const assertUnpaid = order => {
-  if (isSplitCheckout(order) && !isPendingSplitCheckout(order)) {
+  if (isCounterPrepayment(order) && !isPendingCheckout(order)) {
     fail(409, "CASH_SPLIT_INELIGIBLE", "Cette commande ne peut pas être divisée.");
   }
 };
@@ -136,6 +143,13 @@ const buildCashRegisterSplit = ({
       rows = await readParts({ ...context, connection });
     }
     const snapshot = view(order, rows);
+    if (order.counter_checkout_hold === "terminal") {
+      snapshot.terminalHold = true;
+      snapshot.activeTerminal = await linkedTerminal(connection, context);
+      if (!snapshot.activeTerminal && order.stripe_terminal_payment_id != null) {
+        fail(409, "CASH_SPLIT_PENDING", "Un paiement TPE est associé à cette commande. Vérifiez son état.");
+      }
+    }
     if (!snapshot.paid) {
       snapshot.orderNumber = order.ordernumber;
       snapshot.customer = order.customer;
@@ -181,7 +195,19 @@ const buildCashRegisterSplit = ({
       const balance = cents(order.subtotal) - splitTotal(rows);
       if (items) checkAmount(await readItems(db, context, rows), items, amountCents, balance);
       if (amountCents > balance) invalid();
-      await assertNoActiveTerminalPayment({ connection: db, shopId: context.shopId, orderId: context.orderId, allowSplit: true });
+      if (order.counter_checkout_hold === "terminal") {
+        // Only a committed first part changes the hold. A read or a failed attempt must not start a TPE.
+        if (order.stripe_terminal_payment_id != null || await linkedTerminal(db, context, true)) {
+          fail(409, "CASH_SPLIT_PENDING", "Vérifiez le paiement TPE avant de changer de moyen de paiement.");
+        }
+        const result = await query(db, `UPDATE orders SET counter_checkout_hold = 'split'
+          WHERE shopid = ? AND id = ? AND status = 0 AND counter_checkout_hold = 'terminal'
+          AND payment_status = 'unpaid' AND stripe_terminal_payment_id IS NULL`, [context.shopId, context.orderId]);
+        if (result.affectedRows !== 1) fail(409, "CASH_SPLIT_CONFLICT", "La commande a changé. Vérifiez le paiement.");
+        order.counter_checkout_hold = "split";
+      } else {
+        await assertNoActiveTerminalPayment({ connection: db, shopId: context.shopId, orderId: context.orderId, allowSplit: true });
+      }
       const terminalKey = paymentMethod === "TPE Stripe" ? `terminal:standalone:${context.shopId}:${context.cashierId}:${key}` : null;
       await query(db, `INSERT INTO cash_register_split_parts
         (shopid, order_id, cashier_id, request_id, amount_cents, payment_method, terminal_key, item_selection)
@@ -240,15 +266,11 @@ const buildCashRegisterSplit = ({
     }
     const notDiscardable = () => fail(409, "CASH_SPLIT_NOT_DISCARDABLE", "Reprenez le paiement de cette commande pour régler le solde.");
     if (!isCounterPrepayment(order) || !isPendingCheckout(order)) notDiscardable();
-    if (isSplitCheckout(order)) {
-      const rows = await readParts({ ...context, connection: db, lock: true });
-      if (splitTotal(rows) > 0 || rows.some(isWaiting)) notDiscardable();
+    const rows = await readParts({ ...context, connection: db, lock: true });
+    if (splitTotal(rows) > 0 || rows.some(isWaiting)) notDiscardable();
+    if (order.stripe_terminal_payment_id != null || await linkedTerminal(db, context, true)) {
+      fail(409, "CASH_SPLIT_NOT_DISCARDABLE", "Vérifiez le paiement TPE avant d’annuler cette commande.");
     }
-    const [activeTerminal] = await query(db, `SELECT p.id FROM stripe_terminal_payment_orders a
-      JOIN stripe_terminal_payments p ON p.id = a.terminal_payment_id AND p.shopid = a.shopid
-      WHERE a.shopid = ? AND a.order_id = ? AND p.status IN ('creating','processing','succeeded') LIMIT 1 FOR UPDATE`,
-    [context.shopId, context.orderId]);
-    if (activeTerminal) notDiscardable();
     await finalizeReservations({ connection: db, orderId: context.orderId, status: "release", operator: context.cashierId });
     await loyalty().release({ connection: db, shopId: context.shopId, orderId: context.orderId });
     await query(db, `UPDATE orders SET payment_status = 'canceled'

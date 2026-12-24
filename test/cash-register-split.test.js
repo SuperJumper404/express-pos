@@ -148,7 +148,15 @@ const heldCheckout = (details = []) => {
       return [order.status === 0 && order.payment_status === "unpaid" ? [order, terminalOrder] : [terminalOrder]];
     }
     if (sql.includes("p.status IN ('creating','processing','succeeded')")) {
-      return [[...(["creating", "processing", "succeeded"].includes(terminalAllocationStatus) ? [{ id: 12 }] : [])]];
+      assert.deepEqual(values, [7, 12]);
+      return [["creating", "processing", "succeeded"].includes(terminalAllocationStatus)
+        ? [{ id: 42, status: terminalAllocationStatus, provider: "mollie" }] : []];
+    }
+    if (sql.startsWith("UPDATE orders SET counter_checkout_hold = 'split'")) {
+      assert.equal(order.counter_checkout_hold, "terminal");
+      assert.deepEqual(values, [7, 12]);
+      order.counter_checkout_hold = "split";
+      return [{ affectedRows: 1 }];
     }
     if (sql.includes("FROM cash_register_split_parts p")) return [[...parts]];
     if (sql.startsWith("INSERT INTO cash_register_split_parts")) {
@@ -267,17 +275,53 @@ test("only discards a checkout when no part is confirmed or awaiting the termina
   assert.deepEqual(loyalty, ["released"]);
 });
 
-test("an express full-terminal checkout can be discarded only by its cashier after attempts end", async () => {
-  const { context, order, stock, split, setTerminalAllocationStatus } = heldCheckout();
+test("viewing a TPE hold never starts a card payment, and cancellation waits for any pending payment", async () => {
+  const { context, order, stock, split, part, parts, setTerminalAllocationStatus } = heldCheckout(meal);
   order.counter_checkout_hold = "terminal";
+  await assert.rejects(split.get({ ...context, cashierId: 23 }), { code: "CASH_SPLIT_CASHIER" });
+  const snapshot = await split.get(context);
+  assert.equal(snapshot.terminalHold, true);
+  assert.equal(snapshot.items[0].name, "Burger");
+  assert.equal(snapshot.activeTerminal, null);
+  assert.equal(parts.length, 0);
+  assert.equal(order.counter_checkout_hold, "terminal");
   await assert.rejects(split.discard({ ...context, cashierId: 23 }), { code: "CASH_SPLIT_CASHIER" });
-  for (const status of ["processing", "succeeded"]) {
+  for (const status of ["creating", "processing", "succeeded"]) {
     setTerminalAllocationStatus(status);
+    assert.deepEqual((await split.get(context)).activeTerminal, { id: 42, provider: "mollie", status });
+    await assert.rejects(split.add(context, part(2500)), { code: "CASH_SPLIT_PENDING" });
     await assert.rejects(split.discard(context), { code: "CASH_SPLIT_NOT_DISCARDABLE" });
+    assert.equal(order.counter_checkout_hold, "terminal");
+    assert.equal(parts.length, 0);
   }
   setTerminalAllocationStatus("failed");
   assert.deepEqual(await split.discard(context), { discarded: true });
   assert.deepEqual(stock, ["release"]);
+  await assert.rejects(split.get(context), { code: "CASH_SPLIT_INELIGIBLE" });
+});
+
+test("a former TPE hold accepts cash or partial amounts exactly once on the same order", async () => {
+  for (const amount of [800, 2500]) {
+    const { context, order, stock, split, part, parts, setTerminalAllocationStatus } = heldCheckout(meal);
+    order.counter_checkout_hold = "terminal";
+    setTerminalAllocationStatus("canceled");
+    await assert.rejects(split.add({ ...context, cashierId: 23 }, part(amount)), { code: "CASH_SPLIT_CASHIER" });
+    const first = { ...part(amount, "Espèces"), ...(amount === 800 && { items: [pick(1)] }) };
+    const saved = await split.add(context, first);
+    assert.equal(saved.orderId, 12);
+    assert.equal(order.counter_checkout_hold, "split");
+    assert.equal(saved.remainingCents, 2500 - amount);
+    await split.add(context, first);
+    assert.equal(parts.length, 1);
+    await assert.rejects(split.discard(context), { code: "CASH_SPLIT_NOT_DISCARDABLE" });
+    if (amount === 800) {
+      assert.deepEqual(stock, []);
+      assert.equal(saved.items[0].remainingQuantity, 0);
+      await split.add(context, part(1700));
+    }
+    assert.equal(order.payment_status, "paid");
+    assert.deepEqual(stock, ["commit"]);
+  }
 });
 
 test("the terminal callback releases a fully paid checkout with distinct references even after the cashier leaves", async () => {

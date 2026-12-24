@@ -27,7 +27,7 @@ const normalizeProductVisibility = (body) => {
 
 const servicePointProduct = (product) => product.super_rules ? {
   ...product,
-  super_rules: product.super_rules.map(({ mode, price, conditions }) => ({ mode, price, conditions })),
+  super_rules: product.super_rules.map(({ name, mode, price, conditions }) => ({ name, mode, price, conditions })),
 } : product;
 
 const parseArray = (value, code, message) => {

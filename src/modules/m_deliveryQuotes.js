@@ -18,7 +18,7 @@ const normalizeQuoteItems = items => {
     const linked = normalizeLinkedChoiceConfigurations(item.linkedChoiceConfigurations, invalidRequest);
     return {
       productId: Number(item.productId), quantity: item.quantity,
-      selectedChoiceIds: item.selectedChoiceIds.map(Number).sort((a, b) => a - b),
+      selectedChoiceIds: item.selectedChoiceIds.map(Number),
       ...(linked.length && { linkedChoiceConfigurations: linked }),
     };
   });
